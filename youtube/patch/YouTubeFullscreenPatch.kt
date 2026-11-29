@@ -317,7 +317,7 @@ val scrollAwayHomeToolbarPatch = patch(
 @Suppress("unused")
 val swapProfileWithLibraryPatch = patch(
     name = "Swap profile photo with Library icon",
-    description = "Replaces the channel profile photo on the You tab in YouTube's navigation bar with a crisp Library icon that adapts to selection and dark/light themes.",
+    description = "Replaces the channel profile photo on the You tab in YouTube's navigation bar with a clean vector person icon (outlined when unselected, solid filled when selected) that adapts to dark and light themes.",
     default = false
 ) {
     compatibleWith(COMPATIBILITY_YOUTUBE_ANY)
