@@ -2689,20 +2689,6 @@ public final class YouTubeFullscreenFilter {
         return false;
     }
 
-    private static boolean isAppBarLayoutClass(View v) {
-        if (!(v instanceof ViewGroup)) {
-            return false;
-        }
-        Class<?> cls = v.getClass();
-        for (int depth = 0; depth < 5 && cls != null && cls != ViewGroup.class && cls != Object.class; depth++) {
-            if (cls.getName().contains("AppBarLayout")) {
-                return true;
-            }
-            cls = cls.getSuperclass();
-        }
-        return false;
-    }
-
     private static void clearStatusBarScrimsInTree(
             View view,
             int screenWidth,
