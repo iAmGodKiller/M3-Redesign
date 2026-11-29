@@ -13,7 +13,6 @@ import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
-import android.graphics.RectF;
 import android.graphics.RenderEffect;
 import android.graphics.RenderNode;
 import android.graphics.Shader;
@@ -1077,16 +1076,16 @@ public final class YouTubeFullscreenFilter {
     }
 
     /**
-     * Crisp hardware-accelerated vector Video Library icon (24dp grid):
-     * - Unselected: outlined stacked media card with crisp play triangle & bottom-left shelf.
-     * - Selected: solid filled rounded card with EVEN_ODD transparent cut-out play triangle & shelf.
+     * Crisp hardware-accelerated vector profile/person icon (24dp grid):
+     * - Unselected: clean outlined circular head + smooth rounded-shoulder bowl torso matching
+     *   YouTube's native navigation bar stroke weight.
+     * - Selected: solid filled circular head + smooth rounded-shoulder bowl torso with identical
+     *   outer silhouette bounds so switching tabs has zero size shift.
      */
     private static final class LibraryIconView extends View {
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path workPath = new Path();
-        private final Path shelfPath = new Path();
-        private final RectF cardRect = new RectF();
+        private final Path torsoPath = new Path();
         private WeakReference<TextView> siblingLabelRef;
         private boolean selectedState = false;
 
@@ -1135,6 +1134,47 @@ public final class YouTubeFullscreenFilter {
             return dark ? Color.WHITE : 0xFF0F0F0F;
         }
 
+        private static void buildTorsoBowlPath(
+                Path path,
+                float left,
+                float top,
+                float right,
+                float bottom,
+                float scale
+        ) {
+            float w = right - left;
+            float h = bottom - top;
+            float cx = (left + right) * 0.5f;
+            float shoulderR = Math.min(w * 0.215f, h * 0.39f);
+            float sideMidY = top + shoulderR;
+
+            path.reset();
+            // Flat horizontal top shoulder edge -> smooth G1-continuous rounded shoulders & curved bowl base.
+            path.moveTo((left + shoulderR) * scale, top * scale);
+            path.lineTo((right - shoulderR) * scale, top * scale);
+            path.cubicTo(
+                    (right - shoulderR * 0.38f) * scale, top * scale,
+                    right * scale, (top + shoulderR * 0.40f) * scale,
+                    right * scale, sideMidY * scale
+            );
+            path.cubicTo(
+                    right * scale, (sideMidY + (bottom - sideMidY) * 0.62f) * scale,
+                    (cx + (right - cx) * 0.56f) * scale, bottom * scale,
+                    cx * scale, bottom * scale
+            );
+            path.cubicTo(
+                    (cx - (cx - left) * 0.56f) * scale, bottom * scale,
+                    left * scale, (sideMidY + (bottom - sideMidY) * 0.62f) * scale,
+                    left * scale, sideMidY * scale
+            );
+            path.cubicTo(
+                    left * scale, (top + shoulderR * 0.40f) * scale,
+                    (left + shoulderR * 0.38f) * scale, top * scale,
+                    (left + shoulderR) * scale, top * scale
+            );
+            path.close();
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             int w = getWidth();
@@ -1155,43 +1195,38 @@ public final class YouTubeFullscreenFilter {
             canvas.save();
             canvas.translate(ox, oy);
 
-            // Front rounded media card bounds in 24x24 coordinates: (5.2, 3.2) .. (20.8, 16.8)
-            cardRect.set(5.2f * scale, 3.2f * scale, 20.8f * scale, 16.8f * scale);
-            float cornerR = 2.1f * scale;
-
-            // Bottom-left stacked library shelf L-curve: (2.8, 7.2) -> (2.8, 18.6) -> (17.2, 20.4)
-            shelfPath.reset();
-            shelfPath.moveTo(2.8f * scale, 7.4f * scale);
-            shelfPath.lineTo(2.8f * scale, 18.2f * scale);
-            shelfPath.quadTo(2.8f * scale, 20.4f * scale, 5.0f * scale, 20.4f * scale);
-            shelfPath.lineTo(17.2f * scale, 20.4f * scale);
+            // Outer silhouette coordinates on a 24x24 grid:
+            // Circular head centered at (12.0, 6.90) with radius 4.25 -> y = 2.65 .. 11.15
+            // Crisp 1.90dp gap -> torso bowl from x = 4.20 .. 19.80, y = 13.05 .. 21.45
+            final float cx = 12.0f;
+            final float headCy = 6.90f;
+            final float headR = 4.25f;
+            final float tLeft = 4.20f;
+            final float tTop = 13.05f;
+            final float tRight = 19.80f;
+            final float tBottom = 21.45f;
 
             if (selectedState || isSelected()) {
-                // Filled card with EVEN_ODD transparent cut-out play triangle so glass shines through.
-                workPath.reset();
-                workPath.setFillType(Path.FillType.EVEN_ODD);
-                workPath.addRoundRect(cardRect, cornerR, cornerR, Path.Direction.CW);
-                workPath.moveTo(11.0f * scale, 6.9f * scale);
-                workPath.lineTo(11.0f * scale, 13.1f * scale);
-                workPath.lineTo(16.2f * scale, 10.0f * scale);
-                workPath.close();
-                canvas.drawPath(workPath, fillPaint);
-
-                strokePaint.setStrokeWidth(1.85f * scale);
-                canvas.drawPath(shelfPath, strokePaint);
+                canvas.drawCircle(cx * scale, headCy * scale, headR * scale, fillPaint);
+                buildTorsoBowlPath(torsoPath, tLeft, tTop, tRight, tBottom, scale);
+                canvas.drawPath(torsoPath, fillPaint);
             } else {
-                // Outlined card + crisp filled play triangle + stacked shelf stroke.
-                strokePaint.setStrokeWidth(1.65f * scale);
-                canvas.drawRoundRect(cardRect, cornerR, cornerR, strokePaint);
-                canvas.drawPath(shelfPath, strokePaint);
+                // Inset outline by half-stroke so the unselected icon matches the exact outer bounds
+                // of the selected filled silhouette with zero size shift on tab switch.
+                final float strokeDp = 1.75f;
+                final float half = strokeDp * 0.5f;
+                strokePaint.setStrokeWidth(strokeDp * scale);
 
-                workPath.reset();
-                workPath.setFillType(Path.FillType.WINDING);
-                workPath.moveTo(11.2f * scale, 7.2f * scale);
-                workPath.lineTo(11.2f * scale, 12.8f * scale);
-                workPath.lineTo(15.9f * scale, 10.0f * scale);
-                workPath.close();
-                canvas.drawPath(workPath, fillPaint);
+                canvas.drawCircle(cx * scale, headCy * scale, (headR - half) * scale, strokePaint);
+                buildTorsoBowlPath(
+                        torsoPath,
+                        tLeft + half,
+                        tTop + half,
+                        tRight - half,
+                        tBottom - half,
+                        scale
+                );
+                canvas.drawPath(torsoPath, strokePaint);
             }
 
             canvas.restore();
