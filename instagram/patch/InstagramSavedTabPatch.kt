@@ -34,6 +34,11 @@ private val SAVED_TAB_DEFAULT_ENABLED_VALUES = mapOf(
     "Disabled (turn on in Settings)" to "false",
 )
 
+private val FEATURE_TOGGLE_VALUES = mapOf(
+    "Enabled" to "true",
+    "Disabled" to "false",
+)
+
 private val SAVED_TAB_POSITION_VALUES = mapOf(
     "Before Profile (default)" to "before_profile",
     "After Home" to "after_home",
@@ -76,6 +81,20 @@ private object SavedTabDefaultPositionFingerprint : Fingerprint(
     parameters = listOf(),
 )
 
+private object SwapProfileIconDefaultFingerprint : Fingerprint(
+    definingClass = EXTENSION_CLASS,
+    name = "defaultSwapProfileIcon",
+    returnType = "Z",
+    parameters = listOf(),
+)
+
+private object ReelsHandleOnTopDefaultFingerprint : Fingerprint(
+    definingClass = EXTENSION_CLASS,
+    name = "defaultReelsHandleOnTop",
+    returnType = "Z",
+    parameters = listOf(),
+)
+
 private object HushgramTabBarCategoryAddFingerprint : Fingerprint(
     definingClass = HUSHGRAM_TAB_BAR_CATEGORY_CLASS,
     name = "add",
@@ -91,7 +110,7 @@ private object HushgramTabBarCategoryAddFingerprint : Fingerprint(
 @Suppress("unused")
 val savedTabOnTabBarPatch = patch(
     name = "Saved tab on tab bar",
-    description = "Adds an option to place a Saved bookmark button directly on Instagram's bottom tab bar for one-tap access to your Saved posts and collections. Integrates cleanly with HushGram Settings > Tab bar (plus long-press quick settings) and matches HushGram's Glass/Liquid Glass tab bar, icon sizing, and accent colors.",
+    description = "Adds a Saved bookmark tab to Instagram's bottom tab bar (including a persistent tab bar while viewing Saved), replaces the profile tab avatar with a crisp vector profile icon, and moves the creator @handle to the top while watching Reels. Integrates live toggles into HushGram Settings > Tab bar and aligns cleanly with HushGram's Glass / Liquid Glass split-Search tab bar.",
     default = false,
 ) {
     compatibleWith(COMPATIBILITY_INSTAGRAM_ANY)
@@ -117,15 +136,43 @@ val savedTabOnTabBarPatch = patch(
         it == null || SAVED_TAB_POSITION_VALUES.containsValue(it)
     }
 
+    val swapProfilePhotoIcon by stringOption(
+        key = "swapProfilePhotoIcon",
+        default = "true",
+        values = FEATURE_TOGGLE_VALUES,
+        title = "Replace profile photo with icon",
+        description = "Replaces your profile photo on Instagram's bottom tab bar with a clean vector profile icon matching the other tab icons. Can be toggled live inside HushGram Settings > Tab bar.",
+    ) {
+        it == null || FEATURE_TOGGLE_VALUES.containsValue(it)
+    }
+
+    val reelsHandleOnTop by stringOption(
+        key = "reelsHandleOnTop",
+        default = "true",
+        values = FEATURE_TOGGLE_VALUES,
+        title = "Move Reels handle to top",
+        description = "Moves the creator's @handle row from the bottom of Reels to the top of the screen while keeping taps and Follow working natively. Can be toggled live inside HushGram Settings > Tab bar.",
+    ) {
+        it == null || FEATURE_TOGGLE_VALUES.containsValue(it)
+    }
+
     finalize {
         val initialEnabled = enabledByDefault != "false"
         val initialPosition = defaultTabPosition ?: "before_profile"
+        val initialSwapProfile = swapProfilePhotoIcon != "false"
+        val initialReelsHandleTop = reelsHandleOnTop != "false"
 
         SavedTabDefaultEnabledFingerprint.clearMatch()
         SavedTabDefaultEnabledFingerprint.method.returnEarly(initialEnabled)
 
         SavedTabDefaultPositionFingerprint.clearMatch()
         SavedTabDefaultPositionFingerprint.method.returnEarly(initialPosition)
+
+        SwapProfileIconDefaultFingerprint.clearMatch()
+        SwapProfileIconDefaultFingerprint.method.returnEarly(initialSwapProfile)
+
+        ReelsHandleOnTopDefaultFingerprint.clearMatch()
+        ReelsHandleOnTopDefaultFingerprint.method.returnEarly(initialReelsHandleTop)
 
         // Hook InstagramAppShell.onCreate() before every return-void so we never collide
         // with HushGram's index-0 Application context hook.
