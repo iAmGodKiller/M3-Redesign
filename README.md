@@ -92,8 +92,8 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, and **I
 - **Master toggle** (off by default) & one-tap **Reset M3 Redesign settings**
 - **Miniplayer & Now Playing**: Show album art (rounded & auto-scaled to bar height), show animated wave seekbar, automatic album colour palette, Now Playing ambient mode & intensity slider
 - **Library & FABs**: Swap Library icon with `+` / Shuffle while in Library, hide redundant playlist Play FAB
-- **Wavy Search button**: Rotate toggle, invert colours, size scale, lobe depth, rotation speed, opacity
-- **Layout & Glass**: Navigation bar height, max width, bar opacity, backdrop blur radius (`0` = off), auto-hide on scroll (`Both`, `Search only`, `Nav only`, `Off`), tablet/landscape left-right split
+- **Wavy Search button**: Rotate toggle, invert colours, size scale, lobe depth, rotation speed, independent opacity & backdrop blur (`0` = off)
+- **Layout & Glass**: Navigation bar height, max width, independent navigation bar opacity & backdrop blur (`0` = off), auto-hide on scroll (`Both`, `Search only`, `Nav only`, `Off`), tablet/landscape left-right split
 
 ### Instagram (`HushGram Settings → Tab bar` or long-press Saved tab)
 - **Show Saved tab on tab bar**: Enable or hide the Saved bookmark tab live
