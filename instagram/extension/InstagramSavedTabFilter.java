@@ -51,7 +51,6 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
-import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
 import android.widget.Toast;
 
@@ -75,11 +74,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Instagram Tab Bar & Reels Enhancements Extension:
  * <ul>
  *   <li><b>Saved tab on tab bar</b>: Non-destructively adds a Saved bookmark tab to Instagram's
- *       bottom tab bar ({@code tab_bar}) without ever mutating {@code tab_bar}'s child list.
- *       Calibrates native tab widths and shifts to HushGram's exact {@code GlassTabBar}
- *       {@code holder}/{@code circle} geometry so Liquid Glass split-Search stays dead-center in
- *       its floating circle, active capsule pills match exact slot width, and icon colors mirror
- *       {@code GlassTabBar.iconColorNow()} / {@code glassDrawn}.</li>
+ *       bottom tab bar ({@code tab_bar}) without ever mutating {@code tab_bar}'s child list or
+ *       child {@code LayoutParams}. Positions native tabs strictly via {@code translationX} using
+ *       HushGram's exact {@code GlassTabBar} {@code holder}/{@code circle} geometry so Liquid Glass
+ *       pill shape, size, active capsule, split-Search circle, and Reels layout stay 100% intact.</li>
  *   <li><b>Native persistent tab bar inside Saved (zero fake bar, zero bottom black bar)</b>:
  *       Pushes Instagram's native Tabbed Saved fragment directly onto the active tab inside
  *       {@code InstagramMainActivity} via Instagram's own {@code FragmentNavigator} and keeps
@@ -1241,24 +1239,40 @@ public final class InstagramSavedTabFilter {
                 out.compact = compactField.getFloat(barObj);
             }
 
-            // Fallback: if holder/circle weren't populated yet on an early frame but pillRect is valid
-            // under Liquid Glass with Search split off, mirror GlassTabBar.splitOffSearch() directly.
-            if (out.isLiquid && !out.searchInPill && out.circle.isEmpty() && !out.pillRect.isEmpty()) {
-                float density = tabBar.getResources().getDisplayMetrics().density;
-                float size = out.pillRect.height();
-                float gap = GLASS_SEARCH_GAP_DP * density;
-                if (size > 0f && out.pillRect.width() - size - gap >= 2f * size) {
-                    boolean rtl = tabBar.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
-                    if (rtl) {
-                        out.circle.set(out.pillRect.left, out.pillRect.top,
-                                out.pillRect.left + size, out.pillRect.bottom);
-                        out.holder.set(out.circle.right + gap, out.pillRect.top,
-                                out.pillRect.right, out.pillRect.bottom);
-                    } else {
-                        out.circle.set(out.pillRect.right - size, out.pillRect.top,
-                                out.pillRect.right, out.pillRect.bottom);
-                        out.holder.set(out.pillRect.left, out.pillRect.top,
-                                out.circle.left - gap, out.pillRect.bottom);
+            // Fallback: only on a very early frame where GlassTabBar hasn't run arrangeTabs() yet
+            // (BOTH holder and circle are still empty) AND search_tab is visible, mirror
+            // GlassTabBar.splitOffSearch() directly. If GlassTabBar already populated holder with
+            // an empty circle (e.g. Search hidden or kept in pill), trust GlassTabBar verbatim.
+            if (out.isLiquid && !out.searchInPill && out.holder.isEmpty() && out.circle.isEmpty()
+                    && !out.pillRect.isEmpty()) {
+                int searchId = resolveId(tabBar.getContext(), ID_SEARCH_TAB);
+                boolean hasVisibleSearch = false;
+                if (searchId != 0) {
+                    for (int i = 0; i < tabBar.getChildCount(); i++) {
+                        View c = tabBar.getChildAt(i);
+                        if (c.getId() == searchId && c.getVisibility() == View.VISIBLE) {
+                            hasVisibleSearch = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasVisibleSearch) {
+                    float density = tabBar.getResources().getDisplayMetrics().density;
+                    float size = out.pillRect.height();
+                    float gap = GLASS_SEARCH_GAP_DP * density;
+                    if (size > 0f && out.pillRect.width() - size - gap >= 2f * size) {
+                        boolean rtl = tabBar.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+                        if (rtl) {
+                            out.circle.set(out.pillRect.left, out.pillRect.top,
+                                    out.pillRect.left + size, out.pillRect.bottom);
+                            out.holder.set(out.circle.right + gap, out.pillRect.top,
+                                    out.pillRect.right, out.pillRect.bottom);
+                        } else {
+                            out.circle.set(out.pillRect.right - size, out.pillRect.top,
+                                    out.pillRect.right, out.pillRect.bottom);
+                            out.holder.set(out.pillRect.left, out.pillRect.top,
+                                    out.circle.left - gap, out.pillRect.bottom);
+                        }
                     }
                 }
             }
@@ -1395,23 +1409,10 @@ public final class InstagramSavedTabFilter {
         }
     }
 
-    private static final class SavedTabWidthSpec {
-        final int origWidth;
-        final float origWeight;
-        final boolean isLinear;
-
-        SavedTabWidthSpec(int origWidth, float origWeight, boolean isLinear) {
-            this.origWidth = origWidth;
-            this.origWeight = origWeight;
-            this.isLinear = isLinear;
-        }
-    }
-
     private static final class TabBarAttachment {
         final WeakReference<Activity> activityRef;
         final WeakReference<ViewGroup> tabBarRef;
         final Map<View, Float> appliedShifts = new WeakHashMap<>();
-        final Map<View, SavedTabWidthSpec> savedTabWidths = new WeakHashMap<>();
         final Map<View, Float> hiddenAvatarAlphas = new WeakHashMap<>();
         final GlassGeometry glass = new GlassGeometry();
 
@@ -1430,6 +1431,7 @@ public final class InstagramSavedTabFilter {
         @Nullable
         Drawable lastObservedBarBg;
         boolean reorderedListener;
+        boolean pendingOverlayReorder;
 
         final ViewTreeObserver.OnPreDrawListener preDrawListener = () -> {
             syncFrame();
@@ -1573,7 +1575,6 @@ public final class InstagramSavedTabFilter {
 
                 if (!isEnabled(activity)) {
                     restoreNativeShifts();
-                    restoreTabWidths();
                     removeOverlayButton();
                     return;
                 }
@@ -1682,18 +1683,12 @@ public final class InstagramSavedTabFilter {
                 String position = getPosition(activity);
                 int targetSlot = computeTargetSlot(activity, pillTabs, position);
 
-                // When NOT in compact-scroll animation, calibrate native tab widths & positions.
-                // During compacting, let HushGram's compact animation tuck native tabs undisturbed,
-                // while we still keep overlayButton moving and fading smoothly with tabBar below!
+                // Position native tabs strictly via translationX ONLY (NEVER mutate child LayoutParams
+                // width/weight, which breaks GlassTabBar's pill shape/size and triggers requestLayout()
+                // across tabBar's parent container and Reels viewers — matching GlassTabBar.arrangeTabs()).
+                // During compacting, let HushGram's compact animation tuck native tabs undisturbed.
                 if (!compacting) {
-                    for (int k = 0; k < n; k++) {
-                        applyTabSlotWidth(pillTabs.get(k), slotWInt);
-                    }
                     if (splitSearch != null && !glass.circle.isEmpty()) {
-                        int circleW = Math.max(1, Math.round(glass.circle.width()));
-                        applyTabSlotWidth(splitSearch, circleW);
-                        // Explicitly lock splitSearch dead-center inside glass.circle so resizing
-                        // pillTabs in the parent LinearLayout never leaves Search shifted left.
                         float rawSearchCenter = (splitSearch.getLeft() + splitSearch.getRight()) * 0.5f;
                         float searchShift = Math.round(glass.circle.centerX() - rawSearchCenter);
                         if (Math.abs(splitSearch.getTranslationX() - searchShift) > 0.5f) {
@@ -1701,7 +1696,7 @@ public final class InstagramSavedTabFilter {
                         }
                     }
 
-                    // Shift ONLY native pillTabs via translationX (ZERO tabBar child mutations!).
+                    // Shift ONLY native pillTabs via translationX (ZERO tabBar layout mutations!).
                     for (int k = 0; k < n; k++) {
                         View tab = pillTabs.get(k);
                         int slot = k < targetSlot ? k : k + 1;
@@ -1726,11 +1721,13 @@ public final class InstagramSavedTabFilter {
                 View button = ensureOverlayButton(activity, tabBar, btnW, btnH);
                 if (button == null) return;
 
-                ViewGroup.LayoutParams lp = button.getLayoutParams();
-                if (lp != null && (lp.width != btnW || lp.height != btnH)) {
-                    lp.width = btnW;
-                    lp.height = btnH;
-                    button.setLayoutParams(lp);
+                if (!compacting) {
+                    ViewGroup.LayoutParams lp = button.getLayoutParams();
+                    if (lp != null && (Math.abs(lp.width - btnW) > 2 || Math.abs(lp.height - btnH) > 2)) {
+                        lp.width = btnW;
+                        lp.height = btnH;
+                        button.setLayoutParams(lp);
+                    }
                 }
 
                 float localLeft = spanLeft + targetSlot * slotW;
@@ -1791,50 +1788,6 @@ public final class InstagramSavedTabFilter {
                 syncOverlayIconStyle(resolvedIconPx, resolvedIconColor, siblingLayerPaint, savedVisible);
             } catch (Throwable ignored) {
             }
-        }
-
-        private void applyTabSlotWidth(@NonNull View tab, int targetW) {
-            ViewGroup.LayoutParams lp = tab.getLayoutParams();
-            if (lp == null) return;
-            if (!savedTabWidths.containsKey(tab)) {
-                if (lp instanceof LinearLayout.LayoutParams) {
-                    LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
-                    savedTabWidths.put(tab, new SavedTabWidthSpec(llp.width, llp.weight, true));
-                } else {
-                    savedTabWidths.put(tab, new SavedTabWidthSpec(lp.width, 0f, false));
-                }
-            }
-            if (lp instanceof LinearLayout.LayoutParams) {
-                LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
-                if (Math.abs(llp.width - targetW) > 1 || llp.weight != 0f) {
-                    llp.width = targetW;
-                    llp.weight = 0f;
-                    tab.setLayoutParams(llp);
-                }
-            } else if (Math.abs(lp.width - targetW) > 1) {
-                lp.width = targetW;
-                tab.setLayoutParams(lp);
-            }
-        }
-
-        void restoreTabWidths() {
-            for (Map.Entry<View, SavedTabWidthSpec> entry : new ArrayList<>(savedTabWidths.entrySet())) {
-                View tab = entry.getKey();
-                SavedTabWidthSpec spec = entry.getValue();
-                if (tab == null || spec == null) continue;
-                ViewGroup.LayoutParams lp = tab.getLayoutParams();
-                if (lp == null) continue;
-                if (spec.isLinear && lp instanceof LinearLayout.LayoutParams) {
-                    LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
-                    llp.width = spec.origWidth;
-                    llp.weight = spec.origWeight;
-                    tab.setLayoutParams(llp);
-                } else {
-                    lp.width = spec.origWidth;
-                    tab.setLayoutParams(lp);
-                }
-            }
-            savedTabWidths.clear();
         }
 
         private void syncProfileIconSwap(
@@ -2036,19 +1989,25 @@ public final class InstagramSavedTabFilter {
             if (host == null) return null;
 
             if (overlayButton != null && overlayButton.getParent() == host) {
-                // Keep our overlay button at exact index barIdx + 1 (immediately above tabBar,
-                // strictly below bottom sheets & modals, and excluded from GlassTabBar's blur).
-                if (host == tabBar.getParent()) {
+                // Only if overlayButton somehow fell BEHIND tabBar, schedule a post() reorder
+                // outside onPreDraw() so we never call host.requestLayout() mid-frame.
+                if (host == tabBar.getParent() && !pendingOverlayReorder) {
                     int barIdx = host.indexOfChild(tabBar);
                     int btnIdx = host.indexOfChild(overlayButton);
-                    if (barIdx >= 0 && btnIdx != barIdx + 1) {
-                        host.removeView(overlayButton);
-                        int newBarIdx = host.indexOfChild(tabBar);
-                        if (newBarIdx >= 0) {
-                            host.addView(overlayButton, Math.min(newBarIdx + 1, host.getChildCount()));
-                        } else {
-                            host.addView(overlayButton);
-                        }
+                    if (barIdx >= 0 && btnIdx >= 0 && btnIdx < barIdx) {
+                        pendingOverlayReorder = true;
+                        final View btnToMove = overlayButton;
+                        host.post(() -> {
+                            pendingOverlayReorder = false;
+                            if (btnToMove.getParent() != host || tabBar.getParent() != host) return;
+                            int bi = host.indexOfChild(tabBar);
+                            int oi = host.indexOfChild(btnToMove);
+                            if (bi >= 0 && oi >= 0 && oi < bi) {
+                                host.removeView(btnToMove);
+                                int nbi = host.indexOfChild(tabBar);
+                                host.addView(btnToMove, nbi >= 0 ? Math.min(nbi + 1, host.getChildCount()) : host.getChildCount());
+                            }
+                        });
                     }
                 }
                 return overlayButton;
@@ -2117,7 +2076,10 @@ public final class InstagramSavedTabFilter {
                     insertIdx = Math.min(barIdx + 1, host.getChildCount());
                 }
             }
-            host.addView(container, insertIdx, new ViewGroup.LayoutParams(btnW, btnH));
+            ViewGroup.LayoutParams addLp = host instanceof FrameLayout
+                    ? new FrameLayout.LayoutParams(btnW, btnH, Gravity.TOP | Gravity.START)
+                    : new ViewGroup.LayoutParams(btnW, btnH);
+            host.addView(container, insertIdx, addLp);
 
             overlayButton = container;
             iconView = iv;
@@ -2263,7 +2225,6 @@ public final class InstagramSavedTabFilter {
                 }
             }
             restoreNativeShifts();
-            restoreTabWidths();
             restoreProfileAvatar();
             removeOverlayButton();
         }
@@ -2512,10 +2473,11 @@ public final class InstagramSavedTabFilter {
 
         @Nullable
         private static ViewGroup resolveProxyHost(@NonNull ViewGroup page, @NonNull View author) {
-            if (page instanceof FrameLayout || page instanceof RelativeLayout) {
+            if (page instanceof FrameLayout) {
                 return page;
             }
-            // Walk up from author toward page for the highest full-page FrameLayout/RelativeLayout.
+            // Walk up from author toward page for the highest full-page FrameLayout (matching
+            // HushGram's ReelButtonRow, which only adds top-left stand-ins to a FrameLayout).
             ViewGroup best = null;
             ViewParent p = author.getParent();
             int minW = Math.round(page.getWidth() * 0.7f);
@@ -2523,14 +2485,13 @@ public final class InstagramSavedTabFilter {
             int guard = 0;
             while (p instanceof ViewGroup && p != page && guard++ < 20) {
                 ViewGroup vg = (ViewGroup) p;
-                if ((vg instanceof FrameLayout || vg instanceof RelativeLayout)
-                        && vg.getWidth() >= minW && vg.getHeight() >= minH) {
+                if (vg instanceof FrameLayout && vg.getWidth() >= minW && vg.getHeight() >= minH) {
                     best = vg;
                 }
                 p = vg.getParent();
             }
             if (best != null) return best;
-            if (!(page instanceof LinearLayout) && !page.getClass().getName().contains("RecyclerView")) {
+            if (page instanceof RelativeLayout) {
                 return page;
             }
             return null;
@@ -2658,17 +2619,15 @@ public final class InstagramSavedTabFilter {
                 }
                 proxy = new ReelsTopHeaderProxyView(act);
                 proxy.setTag(REELS_TOP_HANDLE_TAG);
-                proxy.setElevation(12f * density);
-                proxy.setTranslationZ(12f * density);
-                host.addView(proxy, new ViewGroup.LayoutParams(totalW, totalH));
+                // Match HushGram ReelButtonRow: explicit TOP|START FrameLayout.LayoutParams,
+                // zero forced elevation/translationZ, and NEVER bringToFront() in onPreDraw()
+                // so we never trigger page/parent requestLayout() loops against GlassTabBar!
+                ViewGroup.LayoutParams addLp = host instanceof FrameLayout
+                        ? new FrameLayout.LayoutParams(totalW, totalH, Gravity.TOP | Gravity.START)
+                        : new ViewGroup.LayoutParams(totalW, totalH);
+                host.addView(proxy, addLp);
                 pageProxies.put(host, proxy);
                 needsInvalidate = true;
-            } else {
-                // Keep proxy on top of host children so video overlays never swallow touches.
-                int idx = host.indexOfChild(proxy);
-                if (idx >= 0 && idx < host.getChildCount() - 1) {
-                    proxy.bringToFront();
-                }
             }
 
             boolean targetsChanged = proxy.bindTargets(headerViews, offsetXs, offsetYs, page.getTop());
@@ -2686,7 +2645,7 @@ public final class InstagramSavedTabFilter {
             }
 
             ViewGroup.LayoutParams lp = proxy.getLayoutParams();
-            if (lp != null && (lp.width != totalW || lp.height != totalH)) {
+            if (lp != null && (Math.abs(lp.width - totalW) > 2 || Math.abs(lp.height - totalH) > 2)) {
                 lp.width = totalW;
                 lp.height = totalH;
                 proxy.setLayoutParams(lp);
@@ -2732,8 +2691,10 @@ public final class InstagramSavedTabFilter {
                     topInWindow - pagerTopInWin - hostOffsetInPageY
             );
 
-            if (Math.abs(proxy.getX() - leftX) > 0.5f) proxy.setX(leftX);
-            if (Math.abs(proxy.getY() - topY) > 0.5f) proxy.setY(topY);
+            float moveX = leftX - proxy.getLeft();
+            float moveY = topY - proxy.getTop();
+            if (Math.abs(proxy.getTranslationX() - moveX) > 0.5f) proxy.setTranslationX(moveX);
+            if (Math.abs(proxy.getTranslationY() - moveY) > 0.5f) proxy.setTranslationY(moveY);
             if (proxy.getAlpha() != effectiveAlpha) proxy.setAlpha(effectiveAlpha);
             boolean visible = effectiveAlpha > 0.02f;
             int wantedVis = visible ? View.VISIBLE : View.INVISIBLE;
@@ -2762,10 +2723,15 @@ public final class InstagramSavedTabFilter {
             int authorTop = tmpLocC[1];
             int authorRight = authorLeft + author.getWidth();
             int authorBottom = authorTop + author.getHeight();
-            int maxRowH = Math.max(author.getHeight() + Math.round(24f * density), Math.round(68f * density));
+            int maxRowH = Math.min(
+                    Math.max(author.getHeight() + Math.round(20f * density), Math.round(64f * density)),
+                    Math.max(Math.round(48f * density), Math.round(author.getHeight() * 1.6f))
+            );
             int maxGapX = Math.round(96f * density);
-            int maxSibW = Math.round(host.getWidth() * 0.75f);
+            int maxSibW = Math.round(host.getWidth() * 0.65f);
             boolean rtl = host.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+            int infoId = resolveId(host.getContext(), "clips_media_info_component");
+            int scrubberId = resolveId(host.getContext(), "scrubber");
 
             // Walk up to 2 ancestor levels (author.getParent() and its parent if tightly wrapping)
             // to pick up Follow / Subscribe buttons sitting right beside clips_author_info_component.
@@ -2776,6 +2742,7 @@ public final class InstagramSavedTabFilter {
                 ViewGroup container = (ViewGroup) vp;
                 if (ufiId != 0 && container.getId() == ufiId) break;
                 if (mediaId != 0 && container.getId() == mediaId) break;
+                if (infoId != 0 && container.getId() == infoId) break;
 
                 boolean foundSiblingOnRow = false;
                 for (int i = 0; i < container.getChildCount(); i++) {
@@ -2784,8 +2751,11 @@ public final class InstagramSavedTabFilter {
                     if (REELS_TOP_HANDLE_TAG.equals(sib.getTag())) continue;
                     if (ufiId != 0 && (sib.getId() == ufiId || sib.findViewById(ufiId) != null)) continue;
                     if (mediaId != 0 && (sib.getId() == mediaId || sib.findViewById(mediaId) != null)) continue;
-                    // Never grab HushGram's ReelButtonRow stand-in buttons.
-                    if (sib.getClass().getName().contains("ReelButtonRow")) continue;
+                    if (infoId != 0 && (sib.getId() == infoId || sib.findViewById(infoId) != null)) continue;
+                    if (scrubberId != 0 && (sib.getId() == scrubberId || sib.findViewById(scrubberId) != null)) continue;
+                    // Never grab HushGram's ReelButtonRow stand-in buttons or video layouts.
+                    String sibCls = sib.getClass().getName();
+                    if (sibCls.contains("ReelButtonRow") || sibCls.contains("SimpleVideoLayout")) continue;
 
                     // Accept visible siblings OR siblings we already hid on an earlier frame!
                     if (sib.getVisibility() != View.VISIBLE && !hiddenOriginals.containsKey(sib)) {
