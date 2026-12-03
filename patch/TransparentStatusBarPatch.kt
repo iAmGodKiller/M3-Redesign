@@ -49,7 +49,7 @@ private val COMPATIBILITY_YOUTUBE_MUSIC_TRANSPARENT_STATUS_BAR = Compatibility(
 @Suppress("unused")
 val transparentStatusBarPatch = patch(
     name = "Transparent status bar",
-    description = "[Pre-release] Makes the status bar completely transparent with no status bar layer so scrolled content flows edge-to-edge behind the status bar icons.",
+    description = "Makes the status bar completely transparent with true edge-to-edge scrolling across YouTube Music (Home, Samples, Explore, Library, Playlists, Albums, Artists, Search, and Now Playing) while keeping the status bar clock and icons visible.",
     default = false
 ) {
     compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC_TRANSPARENT_STATUS_BAR)
@@ -64,7 +64,7 @@ val transparentStatusBarPatch = patch(
 
                 addInstruction(
                     findViewByIdIndex,
-                    "invoke-static { v$parentViewRegister }, " +
+                    "invoke-static/range { v$parentViewRegister .. v$parentViewRegister }, " +
                         "$TRANSPARENT_STATUS_BAR_CLASS->onAttach(Landroid/view/View;)V"
                 )
             }
