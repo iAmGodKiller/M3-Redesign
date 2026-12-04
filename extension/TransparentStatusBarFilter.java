@@ -928,7 +928,7 @@ public final class TransparentStatusBarFilter {
 
         Class<?> cls = view.getClass();
         String clsName = cls.getName();
-        if (clsName.contains("M3NavigationFilter$")) return;
+        if (clsName.startsWith("app.morphe.extension.music.patches.miniplayer.")) return;
 
         // Never mutate views inside non-Samples scrolling item rows
         if (insideScrollable && !insideFullBleedFeed) return;
@@ -1587,7 +1587,7 @@ public final class TransparentStatusBarFilter {
         if (view == null || depth > MAX_TREE_DEPTH || view.getVisibility() != View.VISIBLE) return null;
         if (view == playerPage) return null;
         Class<?> cls = view.getClass();
-        if (cls.getName().contains("M3NavigationFilter$")) return null;
+        if (cls.getName().startsWith("app.morphe.extension.music.patches.miniplayer.")) return null;
         if (isSubclassOf(cls, "RecyclerView")) return null;
 
         if (view instanceof EditText et) {
