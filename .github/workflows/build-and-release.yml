@@ -10,6 +10,8 @@ on:
       - "patches-list.json"
       - "README.md"
       - "LICENSE"
+      - "package.json"
+      - "server.mjs"
     tags:
       - "v*"
   workflow_dispatch:
