@@ -141,14 +141,15 @@ for cand in candidates:
     has_yt_patch_cls = any("YouTubeFullscreenPatch" in n and n.endswith(".class") for n in names)
     has_ig_patch_cls = any("InstagramSavedTabPatch" in n and n.endswith(".class") for n in names)
     has_tsb_cls = any("TransparentStatusBarPatch" in n and n.endswith(".class") for n in names)
+    has_asi_cls = any("AudioStreamInfoPatch" in n and n.endswith(".class") for n in names)
     print(
         f"Candidate: {cand.name} (size={cand.stat().st_size}, "
         f"root_classes_dex={has_root_dex}, m3_ext={has_ext}, yt_ext={has_yt_ext}, ig_ext={has_ig_ext}, "
         f"m3_patch_cls={has_patch_cls}, yt_patch_cls={has_yt_patch_cls}, ig_patch_cls={has_ig_patch_cls}, "
-        f"tsb_patch_cls={has_tsb_cls}, prerelease={include_prerelease})",
+        f"tsb_patch_cls={has_tsb_cls}, asi_patch_cls={has_asi_cls}, prerelease={include_prerelease})",
         file=sys.stderr,
     )
-    if has_root_dex and has_ext and has_yt_ext and has_ig_ext and has_patch_cls and has_yt_patch_cls and has_ig_patch_cls and has_tsb_cls:
+    if has_root_dex and has_ext and has_yt_ext and has_ig_ext and has_patch_cls and has_yt_patch_cls and has_ig_patch_cls and has_tsb_cls and has_asi_cls:
         chosen = cand
         break
 

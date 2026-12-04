@@ -32,7 +32,8 @@ tasks.withType<JavaCompile>().configureEach {
             .filter {
                 !it.name.startsWith("M3NavigationFilter") &&
                     !it.name.startsWith("M3NavigationPreference") &&
-                    !it.name.startsWith("TransparentStatusBarFilter")
+                    !it.name.startsWith("TransparentStatusBarFilter") &&
+                    !it.name.startsWith("AudioStreamInfoFilter")
             }
             .forEach { it.delete() }
     }
