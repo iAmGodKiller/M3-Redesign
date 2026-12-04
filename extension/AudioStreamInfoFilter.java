@@ -983,7 +983,7 @@ public final class AudioStreamInfoFilter {
 
         Class<?> cls = view.getClass();
         String clsName = cls.getName();
-        if (clsName.contains("M3NavigationFilter$")) return;
+        if (clsName.startsWith("app.morphe.extension.music.patches.miniplayer.")) return;
         // Skip queue / lyrics / comments lists so we never pick a queue track title
         if (isSubclassOf(cls, "RecyclerView")) return;
 

@@ -11,6 +11,18 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, and **I
 
 ---
 
+## Compatibility & Recommended Targets
+
+| Component | Recommended / Tested Version |
+| --- | --- |
+| **Morphe Manager** | `v2.10.2` (or newer) |
+| **Official Morphe Patches** | `v2.5.0` (or newer) |
+| **YouTube Music** (`com.google.android.apps.youtube.music`) | `v9.35.54` (patches target all compatible versions) |
+| **YouTube** (`com.google.android.apps.youtube`) | `v21.35.448` (patches target all compatible versions) |
+| **Instagram** (`com.instagram.android`) | Any modern version (`minSdk = 28`, standalone or alongside HushGram) |
+
+---
+
 ## Included Patches
 
 ### YouTube Music (`com.google.android.apps.youtube.music`)
@@ -133,11 +145,22 @@ The standalone bundle and patch list will be generated in `dist/`:
 ```text
 M3-Redesign/
 ├── .github/workflows/build-and-release.yml   # Automated CI build & GitHub Release / Pre-release workflow
-├── build-config/                             # Standalone Gradle & ProGuard overlays
-├── extension/                                # Stable YouTube Music Java extension (M3NavigationFilter, M3NavigationPreference, TransparentStatusBarFilter, AudioStreamInfoFilter)
-├── patch/                                    # Stable YouTube Music Kotlin Morphe patches & bytecode fingerprints
-├── youtube/                                  # Standalone YouTube patches & extension (fullscreen, scrolling toolbar, Library icon, glass blur, transparent status bar, tablet landscape watch layout)
-├── instagram/                                # Standalone Instagram patch & extension (Saved tab on tab bar, persistent in-tab Saved, profile icon swap, Reels handle + Follow at top)
+├── build-config/                             # Standalone Gradle & ProGuard overlays (package-level .mpe packaging)
+├── patch/                                    # YouTube Music Kotlin Morphe patches (MusicCompatibility, Fingerprints, M3NavigationPatch, TransparentStatusBarPatch, AudioStreamInfoPatch)
+├── extension/                                # YouTube Music Java extension modules
+│   ├── M3NavigationFilter.java               # Core M3 miniplayer, navbar & lifecycle coordinator
+│   ├── M3NavigationPreference.java           # Settings screen & official Morphe harmony controller
+│   ├── M3NavigationViews.java                # Custom M3 views (wavy search button, wave seekbar, frosted pills)
+│   ├── M3NowPlayingAmbientController.java    # Now Playing album-art ambient glow controller
+│   ├── M3AlbumArtCropHelper.java             # Album artwork extraction & rounded crop helper
+│   ├── TransparentStatusBarFilter.java       # True edge-to-edge transparent status bar engine
+│   └── AudioStreamInfoFilter.java            # Live active-stream codec/bitrate/sample-rate inspector
+├── youtube/
+│   ├── patch/                                # Modular YouTube Kotlin patches (YouTubeShared, YouTubeFullscreenPatch, YouTubeNavigationPatches, YouTubeTabletWatchPatch)
+│   └── extension/                            # Modular YouTube Java extensions (YouTubeFullscreenFilter, YouTubeTransparentStatusBarHelper, YouTubeScrollToolbarHelper, YouTubeLibraryIconHelper, YouTubeGlassBlurHelper, YouTubeGlassBlurPreference, YouTubeTabletWatchLayout, YouTubeTabletWatchViews)
+├── instagram/
+│   ├── patch/                                # Instagram Kotlin patch (InstagramSavedTabPatch)
+│   └── extension/                            # Modular Instagram Java extensions (InstagramSavedTabFilter, InstagramTabIcons, InstagramGlassGeometry, InstagramReelsTopHandle, InstagramSavedTabSettings)
 ├── prerelease/                               # Optional experimental patches & extensions for dev pre-release builds
 ├── scripts/
 │   ├── build-local.sh                        # One-command local build script (stable & pre-release)

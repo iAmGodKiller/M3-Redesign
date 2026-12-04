@@ -1,19 +1,12 @@
 package app.morphe.patches.music.layout.miniplayer.m3navigation
 
 import app.morphe.patcher.Fingerprint
-import app.morphe.patcher.InstructionLocation.MatchAfterWithin
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.methodCall
-import app.morphe.patcher.patch.ApkFileType
-import app.morphe.patcher.patch.AppTarget
-import app.morphe.patcher.patch.Compatibility
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.resource.ResourceType
-import app.morphe.patcher.resourceLiteral
 import app.morphe.patcher.string
-import app.morphe.patches.music.shared.Constants.COMPATIBILITY_YOUTUBE_MUSIC
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
@@ -35,19 +28,6 @@ private const val FORMAT_STREAM_MODEL_TYPE =
 private const val MEDIA_CODEC_TYPE = "Landroid/media/MediaCodec;"
 private const val MEDIA_FORMAT_TYPE = "Landroid/media/MediaFormat;"
 private const val AUDIO_TRACK_TYPE = "Landroid/media/AudioTrack;"
-
-private object AudioStreamInfoAttachFingerprint : Fingerprint(
-    name = "<init>",
-    filters = listOf(
-        resourceLiteral(ResourceType.ID, "mini_player_play_pause_replay_button"),
-        methodCall(
-            opcode = Opcode.INVOKE_VIRTUAL,
-            name = "findViewById",
-            location = MatchAfterWithin(12)
-        ),
-        string("sharedToggleMenuItemMutations")
-    )
-)
 
 // 1. Active FormatStreamModel via QoE / Stats-for-Nerds "afmt" methods
 private object ActiveAudioFormatAfmtFingerprint : Fingerprint(
@@ -106,32 +86,18 @@ private object AudioTrackPlayCallFingerprint : Fingerprint(
     )
 )
 
-private val COMPATIBILITY_YOUTUBE_MUSIC_AUDIO_STREAM_INFO = Compatibility(
-    name = "YouTube Music",
-    packageName = "com.google.android.apps.youtube.music",
-    apkFileType = ApkFileType.APK_REQUIRED,
-    appIconColor = 0xFF0000,
-    signatures = COMPATIBILITY_YOUTUBE_MUSIC.signatures,
-    targets = listOf(
-        AppTarget(
-            version = null,
-            minSdk = 26
-        )
-    )
-)
-
 @Suppress("unused")
 val audioStreamInfoPatch = patch(
     name = "Audio stream info",
     description = "Shows the active audio stream's actual codec, bitrate, and sample rate as a subtle line below the song title in the YouTube Music player screen.",
     default = false
 ) {
-    compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC_AUDIO_STREAM_INFO)
+    compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC_ANY)
     extendWith("extensions/m3navigation.mpe")
 
     finalize {
         // Attach player UI controller
-        AudioStreamInfoAttachFingerprint.let {
+        MusicPlayerAttachFingerprint.let {
             it.clearMatch()
             it.method.apply {
                 val findViewByIdIndex = it.instructionMatches[1].index
