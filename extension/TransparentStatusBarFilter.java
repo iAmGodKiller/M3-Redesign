@@ -68,11 +68,11 @@ import java.util.WeakHashMap;
 public final class TransparentStatusBarFilter {
 
     private static final int MAX_TREE_DEPTH = 24;
-    private static final long CALM_RESCAN_INTERVAL_MS = 1500L;
-    private static final long MIN_DIRTY_SCAN_INTERVAL_MS = 200L;
-    private static final long SCROLL_RESCAN_DEFER_MS = 260L;
-    private static final long SETTLED_RESCAN_DELAY_MS = 90L;
-    private static final long MIN_PREDRAW_CANCEL_INTERVAL_MS = 48L;
+    private static final long CALM_RESCAN_INTERVAL_MS = 2000L;
+    private static final long MIN_DIRTY_SCAN_INTERVAL_MS = 280L;
+    private static final long SCROLL_RESCAN_DEFER_MS = 320L;
+    private static final long SETTLED_RESCAN_DELAY_MS = 140L;
+    private static final long MIN_PREDRAW_CANCEL_INTERVAL_MS = 200L;
     private static final int MAX_ENTRY_NAME_CACHE = 512;
 
     private static volatile boolean idsResolved = false;
@@ -80,6 +80,7 @@ public final class TransparentStatusBarFilter {
     private static int pivotBarId = 0;
 
     private static volatile boolean lifecycleRegistered = false;
+    @Nullable private static volatile Class<?> mainActivityClass = null;
 
     private static final Set<View> hookedDecorViews =
             Collections.newSetFromMap(new WeakHashMap<>());
@@ -107,6 +108,8 @@ public final class TransparentStatusBarFilter {
             Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<View> clearedBrowseTopInsetViews =
             Collections.newSetFromMap(new WeakHashMap<>());
+    // Circuit breaker: stops fighting any view whose padding/margin YT Music restores repeatedly on Home launch
+    private static final Map<View, long[]> insetMutationStats = new WeakHashMap<>();
 
     // Orientation-aware safe top padding tracker: remembers exact px added to paddingTop (+ lp.height if fixed)
     private static final Map<View, Integer> appliedSafePadPx = new WeakHashMap<>();
@@ -140,6 +143,10 @@ public final class TransparentStatusBarFilter {
             ensureIdsResolved(anchorView.getContext());
             Activity activity = resolveActivity(anchorView.getContext());
             if (activity == null) return;
+            if (!isSettingsLikeActivity(activity) && mainActivityClass == null) {
+                mainActivityClass = activity.getClass();
+            }
+            if (isSkippedActivity(activity)) return;
             registerActivityLifecycle(activity);
             attachToActivity(activity);
         } catch (Throwable ignored) {}
@@ -169,6 +176,7 @@ public final class TransparentStatusBarFilter {
                 public void onActivityCreated(@NonNull Activity act, @Nullable Bundle savedInstanceState) {
                     try {
                         pausedActivities.remove(act);
+                        if (isSkippedActivity(act)) return;
                         attachToActivity(act);
                     } catch (Throwable ignored) {}
                 }
@@ -179,6 +187,7 @@ public final class TransparentStatusBarFilter {
                 public void onActivityResumed(@NonNull Activity act) {
                     try {
                         pausedActivities.remove(act);
+                        if (isSkippedActivity(act)) return;
                         attachToActivity(act);
                         Window w = act.getWindow();
                         View decor = (w != null) ? w.getDecorView() : null;
@@ -219,6 +228,7 @@ public final class TransparentStatusBarFilter {
         String name = activity.getClass().getName().toLowerCase(Locale.US);
         return name.contains("settings")
                 || name.contains("preference")
+                || name.contains("googleapiactivity")
                 || name.contains("license")
                 || name.contains("legal")
                 || name.contains("account")
@@ -226,8 +236,25 @@ public final class TransparentStatusBarFilter {
                 || name.contains("auth");
     }
 
+    /**
+     * Never hook Morphe Settings (GoogleApiActivity), YouTube Music Settings (SettingsCompatActivity),
+     * or any secondary/dialog/auth activity — only touch the main Watch/Browse activity.
+     */
+    private static boolean isSkippedActivity(@Nullable Activity activity) {
+        if (activity == null) return true;
+        if (isSettingsLikeActivity(activity)) return true;
+        Class<?> mainCls = mainActivityClass;
+        return mainCls != null && activity.getClass() != mainCls;
+    }
+
+    private static boolean isActivelyScrolling(View decorView, long now) {
+        Long lastScroll = lastScrollEventByDecor.get(decorView);
+        return lastScroll != null && (now - lastScroll) < SCROLL_RESCAN_DEFER_MS;
+    }
+
     private static void attachToActivity(@Nullable Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (isSkippedActivity(activity)) return;
         Window window = activity.getWindow();
         if (isSkippedWindow(window)) return;
         final View decorView = window.getDecorView();
@@ -248,9 +275,12 @@ public final class TransparentStatusBarFilter {
             Window win = winRef.get();
             if (act == null || win == null || pausedActivities.contains(act)) return;
             try {
-                // Coalesce rapid layout bursts (e.g. IME keyboard animation) instead of full-scanning every frame
+                // Coalesce rapid layout bursts (e.g. Home feed shelf hydration / IME) without mutating layout mid-scroll
                 dirtyDecorViews.put(decorView, Boolean.TRUE);
-                enforceTrackedViewsPerFrame();
+                long now = SystemClock.uptimeMillis();
+                if (!isActivelyScrolling(decorView, now)) {
+                    enforceTrackedViewsPerFrame(false, now);
+                }
                 scheduleSettledScan(actRef, winRef, decorView);
             } catch (Throwable ignored) {}
         });
@@ -278,13 +308,15 @@ public final class TransparentStatusBarFilter {
             try {
                 boolean mutated = syncTransparentStatusBar(act, win, decorView, false);
                 if (mutated) {
-                    dirtyDecorViews.put(decorView, Boolean.TRUE);
                     long now = SystemClock.uptimeMillis();
-                    Long lastCancel = lastPreDrawCancelMs.get(decorView);
-                    if (lastCancel == null || (now - lastCancel) >= MIN_PREDRAW_CANCEL_INTERVAL_MS) {
-                        lastPreDrawCancelMs.put(decorView, now);
-                        // Skip drawing this single stale pre-fix frame so Android immediately lays out & draws cleanly
-                        return false;
+                    // Never drop/cancel render frames while scrolling — that causes visible Home scroll stutter!
+                    if (!isActivelyScrolling(decorView, now)) {
+                        dirtyDecorViews.put(decorView, Boolean.TRUE);
+                        Long lastCancel = lastPreDrawCancelMs.get(decorView);
+                        if (lastCancel == null || (now - lastCancel) >= MIN_PREDRAW_CANCEL_INTERVAL_MS) {
+                            lastPreDrawCancelMs.put(decorView, now);
+                            return false;
+                        }
                     }
                 }
             } catch (Throwable ignored) {}
@@ -315,6 +347,11 @@ public final class TransparentStatusBarFilter {
             Window win = winRef.get();
             if (act == null || win == null || pausedActivities.contains(act)) return;
             try {
+                // If user is still actively scrolling/flinging, wait until scroll settles instead of hitching a frame!
+                if (isActivelyScrolling(decorView, SystemClock.uptimeMillis())) {
+                    scheduleSettledScan(actRef, winRef, decorView);
+                    return;
+                }
                 dirtyDecorViews.put(decorView, Boolean.TRUE);
                 syncTransparentStatusBar(act, win, decorView, true);
             } catch (Throwable ignored) {}
@@ -418,21 +455,24 @@ public final class TransparentStatusBarFilter {
 
         passLayoutMutated = false;
 
-        // Fast O(1)/O(k) per-frame enforcement (zero allocations, zero findViewById, smooth at 120Hz)
-        applyWindowEdgeToEdge(window, decorView, false);
+        long now = SystemClock.uptimeMillis();
+        boolean scrolling = isActivelyScrolling(decorView, now);
+
+        // Fast O(1)/O(k) per-frame enforcement (zero allocations, zero layout mutations while scrolling)
+        if (!scrolling || forceScan) {
+            applyWindowEdgeToEdge(window, decorView, false);
+        }
         suppressDecorStatusBarOverlays(window, decorView, false);
-        if (enforceTrackedViewsPerFrame()) {
+        if (enforceTrackedViewsPerFrame(scrolling, now)) {
             passLayoutMutated = true;
         }
 
-        boolean isDirty = Boolean.TRUE.equals(dirtyDecorViews.get(decorView));
-        long now = SystemClock.uptimeMillis();
-        if (!forceScan && !isDirty) {
-            Long lastScroll = lastScrollEventByDecor.get(decorView);
-            if (lastScroll != null && (now - lastScroll) < SCROLL_RESCAN_DEFER_MS) {
-                return passLayoutMutated;
-            }
+        // Never run 24-depth recursive tree walks during an active scroll/fling (even if Home shelves fire OnGlobalLayout!)
+        if (!forceScan && scrolling) {
+            return passLayoutMutated;
         }
+
+        boolean isDirty = Boolean.TRUE.equals(dirtyDecorViews.get(decorView));
         Long lastScan = lastFullScanByDecor.get(decorView);
         long minInterval = isDirty ? MIN_DIRTY_SCAN_INTERVAL_MS : CALM_RESCAN_INTERVAL_MS;
         if (!forceScan && lastScan != null && (now - lastScan) < minInterval) {
@@ -467,7 +507,7 @@ public final class TransparentStatusBarFilter {
         boolean settingsLike = isSettingsLikeActivity(activity);
 
         // Reconcile any padded views whose children temporarily became empty or got double-padded by YT Music
-        reconcileEmptyOrDoublePaddedViews(statusBarH);
+        reconcileEmptyOrDoublePaddedViews(decorView, statusBarH);
 
         // 1. Clear system top-inset padding/margin ONLY on mContentRoot -> android.R.id.content -> DecorView
         //    (never blindly clears WatchWhileLayout or player_page, so Now Playing & Lyrics stay 100% native!)
@@ -582,7 +622,7 @@ public final class TransparentStatusBarFilter {
      * (2) YouTube Music's own OnApplyWindowInsetsListener stacking a second statusBarH paddingTop on top of ours.
      * Also symmetrically restores padding if a temporarily emptied Toolbar regains visible content children.
      */
-    private static void reconcileEmptyOrDoublePaddedViews(int statusBarH) {
+    private static void reconcileEmptyOrDoublePaddedViews(View decorView, int statusBarH) {
         if (!appliedSafePadPx.isEmpty()) {
             Iterator<Map.Entry<View, Integer>> it = appliedSafePadPx.entrySet().iterator();
             while (it.hasNext()) {
@@ -592,6 +632,7 @@ public final class TransparentStatusBarFilter {
                 if (v == null || appliedObj == null || appliedObj <= 0) continue;
                 int applied = appliedObj;
                 if (!v.isAttachedToWindow() || v.getVisibility() != View.VISIBLE) continue;
+                if (hasActiveVerticalTranslation(v, decorView)) continue;
 
                 // Case 1: YT Music's own inset listener stacked another statusBarH on top of our paddingTop
                 int curPadTop = v.getPaddingTop();
@@ -718,7 +759,7 @@ public final class TransparentStatusBarFilter {
         }
     }
 
-    private static boolean enforceTrackedViewsPerFrame() {
+    private static boolean enforceTrackedViewsPerFrame(boolean isScrolling, long now) {
         boolean layoutChanged = false;
         if (!suppressedTopScrims.isEmpty()) {
             for (View v : suppressedTopScrims) {
@@ -753,10 +794,29 @@ public final class TransparentStatusBarFilter {
                 }
             }
         }
-        if (!clearedBrowseTopInsetViews.isEmpty()) {
-            for (View v : clearedBrowseTopInsetViews) {
+        // Never mutate padding/margins during active scroll flings, and stop fighting any view that YT Music resets repeatedly
+        if (!isScrolling && !clearedBrowseTopInsetViews.isEmpty()) {
+            Iterator<View> it = clearedBrowseTopInsetViews.iterator();
+            while (it.hasNext()) {
+                View v = it.next();
                 if (v == null || !v.isAttachedToWindow()) continue;
-                if (v.getPaddingTop() != 0) {
+                boolean needsPad = v.getPaddingTop() != 0;
+                boolean needsMargin = v.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp0 && mlp0.topMargin > 0;
+                if (!needsPad && !needsMargin) continue;
+
+                long[] stats = insetMutationStats.get(v);
+                if (stats == null || (now - stats[0]) > 1200L) {
+                    stats = new long[]{now, 1L};
+                    insetMutationStats.put(v, stats);
+                } else {
+                    stats[1]++;
+                    if (stats[1] > 3L) {
+                        // Circuit breaker: YT Music actively manages this view's inset — yield to avoid 120Hz layout jitter
+                        it.remove();
+                        continue;
+                    }
+                }
+                if (needsPad) {
                     v.setFitsSystemWindows(false);
                     v.setPadding(v.getPaddingLeft(), 0, v.getPaddingRight(), v.getPaddingBottom());
                     layoutChanged = true;
@@ -1475,7 +1535,7 @@ public final class TransparentStatusBarFilter {
 
         searchEdit.getLocationOnScreen(tmpLoc2);
         int editTop = tmpLoc2[1] - decorTop;
-        int deadSpaceTrigger = statusBarH + Math.round(dpToPx(24f));
+        int deadSpaceTrigger = Math.round(statusBarH * 1.80f);
         if (editTop < deadSpaceTrigger) return;
 
         int minSb = Math.max(8, statusBarH - Math.round(dpToPx(10f)));
@@ -1632,7 +1692,7 @@ public final class TransparentStatusBarFilter {
             if (et.isShown() && et.isLaidOut() && et.getHeight() > 0 && et.getWidth() >= screenW * 0.25f) {
                 et.getLocationOnScreen(tmpLoc2);
                 int top = tmpLoc2[1] - decorTop;
-                if (top >= statusBarH + Math.round(dpToPx(24f))
+                if (top >= Math.round(statusBarH * 1.80f)
                         && top <= statusBarH * 4 + Math.round(dpToPx(96f))
                         && isSearchInputBar(et)) {
                     return et;

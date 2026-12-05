@@ -244,8 +244,11 @@ public final class M3NavigationFilter {
     private static final Rect tmpMiniClipRect = new Rect();
 
     private static WeakReference<ViewGroup> pivotBarRef = new WeakReference<>(null);
+    private static WeakReference<View> playerPageRef = new WeakReference<>(null);
     static WeakReference<View> homeTabRef = new WeakReference<>(null);
     static WeakReference<View> searchTabRef = new WeakReference<>(null);
+    static WeakReference<View> explicitSearchTabRef = new WeakReference<>(null);
+    private static WeakReference<View> nativeToolbarSearchBtnRef = new WeakReference<>(null);
     static WeakReference<View> libraryTabRef = new WeakReference<>(null);
     static WeakReference<View> activeLibraryActionFabRef = new WeakReference<>(null);
 
@@ -305,15 +308,17 @@ public final class M3NavigationFilter {
     private static int lastParsedTotalSec = -1;
     private static long lastElapsedTickTimeMs = 0L;
 
-    static final int BLUR_DOWNSCALE = 4;
-    private static final long BLUR_ACTIVE_INTERVAL_MS = 32L;
-    private static final long BLUR_IDLE_REFRESH_MS = 650L;
-    private static final long FAB_SCAN_INTERVAL_MS = 280L;
-    private static final long RESIDUE_SCAN_INTERVAL_MS = 450L;
-    private static final long SWIPE_CLEAN_INTERVAL_MS = 260L;
-    private static final long COLOR_WALK_INTERVAL_MS = 320L;
-    private static final long PIVOT_SCAN_INTERVAL_MS = 350L;
+    static final int BLUR_DOWNSCALE = 6;
+    private static final long BLUR_ACTIVE_INTERVAL_MS = 50L;
+    private static final long BLUR_IDLE_REFRESH_MS = 800L;
+    private static final long SCROLL_SETTLE_MS = 280L;
+    private static final long FAB_SCAN_INTERVAL_MS = 320L;
+    private static final long RESIDUE_SCAN_INTERVAL_MS = 500L;
+    private static final long SWIPE_CLEAN_INTERVAL_MS = 320L;
+    private static final long COLOR_WALK_INTERVAL_MS = 400L;
+    private static final long PIVOT_SCAN_INTERVAL_MS = 400L;
     private static final long PROGRESS_BAR_SCAN_INTERVAL_MS = 500L;
+    private static final long LIST_PAD_SCAN_INTERVAL_MS = 240L;
     private static final Typeface MEDIUM_TYPEFACE = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
     private static final Set<View> hookedDecorViews =
@@ -348,7 +353,10 @@ public final class M3NavigationFilter {
     private static long lastColorHierarchyScanMs = 0L;
     private static long lastPivotScanMs = 0L;
     private static long lastProgressBarScanMs = 0L;
+    private static long lastListPadScanMs = 0L;
+    @Nullable private static Runnable pendingListPadTask = null;
 
+    static long lastScrollActivityMs = 0L;
     static boolean isScrollHidden = false;
     private static float scrollHideProgress = 0f;
     private static ValueAnimator activeScrollAnimator;
@@ -800,11 +808,40 @@ public final class M3NavigationFilter {
                         return;
                     }
                     if (!prefEnabled || Settings.HIDE_NAVIGATION_BAR.get()) return;
+                    long now = SystemClock.uptimeMillis();
+                    boolean scrolling = (now - lastScrollActivityMs) < SCROLL_SETTLE_MS;
+                    if (scrolling || (now - lastListPadScanMs) < LIST_PAD_SCAN_INTERVAL_MS) {
+                        scheduleDeferredListPadding(content, group);
+                        return;
+                    }
+                    lastListPadScanMs = now;
                     final int room = isKeyboardShown(content) ? 0 : getContentRoom(content);
                     updateListPaddingRecursive(group, group, room, 0);
                 } catch (Exception ignored) {}
             }
         });
+    }
+
+    private static void scheduleDeferredListPadding(View content, ViewGroup group) {
+        if (pendingListPadTask != null) {
+            content.removeCallbacks(pendingListPadTask);
+        }
+        pendingListPadTask = () -> {
+            pendingListPadTask = null;
+            try {
+                if (currentBrowseContentRef.get() != content || !content.isAttachedToWindow()) return;
+                if (!prefEnabled || Settings.HIDE_NAVIGATION_BAR.get()) return;
+                long now = SystemClock.uptimeMillis();
+                if ((now - lastScrollActivityMs) < SCROLL_SETTLE_MS) {
+                    scheduleDeferredListPadding(content, group);
+                    return;
+                }
+                lastListPadScanMs = now;
+                final int room = isKeyboardShown(content) ? 0 : getContentRoom(content);
+                updateListPaddingRecursive(group, group, room, 0);
+            } catch (Exception ignored) {}
+        };
+        content.postDelayed(pendingListPadTask, 200L);
     }
 
     private static boolean isRecyclerView(View view) {
@@ -944,6 +981,7 @@ public final class M3NavigationFilter {
 
         decorView.getViewTreeObserver().addOnScrollChangedListener(() -> {
             if (prefEnabled && !isRecordingBlur) {
+                lastScrollActivityMs = SystemClock.uptimeMillis();
                 backdropBlurDirty = true;
             }
         });
@@ -952,10 +990,13 @@ public final class M3NavigationFilter {
             try {
                 if (!prefEnabled || isRecordingBlur) return;
                 backdropBlurDirty = true;
-                lastFabScanMs = 0L;
-                lastResidueScanMs = 0L;
-                lastSwipeCleanMs = 0L;
-                lastPivotScanMs = 0L;
+                // Never defeat scan throttles during Home launch scroll flings when shelves lazily hydrate!
+                if ((SystemClock.uptimeMillis() - lastScrollActivityMs) >= SCROLL_SETTLE_MS) {
+                    lastFabScanMs = 0L;
+                    lastResidueScanMs = 0L;
+                    lastSwipeCleanMs = 0L;
+                    lastPivotScanMs = 0L;
+                }
             } catch (Throwable ignored) {}
         });
 
@@ -1028,7 +1069,14 @@ public final class M3NavigationFilter {
 
     @Nullable
     private static View getPlayerPageView(View decorView) {
-        return (PLAYER_PAGE_ID != 0) ? decorView.findViewById(PLAYER_PAGE_ID) : null;
+        View cached = playerPageRef.get();
+        if (cached != null && cached.isAttachedToWindow()) return cached;
+        if (PLAYER_PAGE_ID == 0) return null;
+        View found = decorView.findViewById(PLAYER_PAGE_ID);
+        if (found != null) {
+            playerPageRef = new WeakReference<>(found);
+        }
+        return found;
     }
 
     private static void ensureLastTrackLoaded(@Nullable Context context) {
@@ -1522,7 +1570,9 @@ public final class M3NavigationFilter {
         Drawable libActionIcon;
         if (isMinimized) {
             long nowMs = SystemClock.uptimeMillis();
-            if (isLibSelected != lastFabScanLibSelected || (nowMs - lastFabScanMs) >= FAB_SCAN_INTERVAL_MS) {
+            boolean scrollingNow = (nowMs - lastScrollActivityMs) < SCROLL_SETTLE_MS;
+            if (isLibSelected != lastFabScanLibSelected
+                    || (!scrollingNow && (nowMs - lastFabScanMs) >= FAB_SCAN_INTERVAL_MS)) {
                 lastFabScanMs = nowMs;
                 lastFabScanLibSelected = isLibSelected;
                 libraryActionFab = captureAndSuppressNativeFabs(decorView, browseContent, overlay);
@@ -2049,7 +2099,9 @@ public final class M3NavigationFilter {
         }
         long now = SystemClock.uptimeMillis();
         boolean transitioning = collapseRatio > 0.01f && collapseRatio < 0.99f;
-        if (!transitioning && !hiddenNativeBars.isEmpty() && (now - lastResidueScanMs) < RESIDUE_SCAN_INTERVAL_MS) {
+        boolean scrollingNow = (now - lastScrollActivityMs) < SCROLL_SETTLE_MS;
+        if (!transitioning && !hiddenNativeBars.isEmpty()
+                && (scrollingNow || (now - lastResidueScanMs) < RESIDUE_SCAN_INTERVAL_MS)) {
             return;
         }
         lastResidueScanMs = now;
@@ -2251,7 +2303,8 @@ public final class M3NavigationFilter {
         }
         long now = SystemClock.uptimeMillis();
         boolean transitioning = collapseRatio > 0.05f && collapseRatio < 0.99f;
-        if (!transitioning && (now - lastSwipeCleanMs) < SWIPE_CLEAN_INTERVAL_MS) {
+        boolean scrollingNow = (now - lastScrollActivityMs) < SCROLL_SETTLE_MS;
+        if (!transitioning && (scrollingNow || (now - lastSwipeCleanMs) < SWIPE_CLEAN_INTERVAL_MS)) {
             return;
         }
         lastSwipeCleanMs = now;
@@ -3222,22 +3275,27 @@ public final class M3NavigationFilter {
         boolean refsMissing = homeTabRef.get() == null || !homeTabRef.get().isAttachedToWindow()
                 || searchTabRef.get() == null || !searchTabRef.get().isAttachedToWindow()
                 || libraryTabRef.get() == null || !libraryTabRef.get().isAttachedToWindow();
-        if (refsMissing || (now - lastPivotScanMs) >= PIVOT_SCAN_INTERVAL_MS) {
+        boolean scrollingNow = (now - lastScrollActivityMs) < SCROLL_SETTLE_MS;
+        if (refsMissing || (!scrollingNow && (now - lastPivotScanMs) >= PIVOT_SCAN_INTERVAL_MS)) {
             lastPivotScanMs = now;
             if (pivotBar.getChildCount() > 0 && pivotBar.getChildAt(0) instanceof ViewGroup tabs) {
                 int count = tabs.getChildCount();
-                View homeTab = null, searchTab = null, libraryTab = null;
+                View homeTab = null, explicitSearchTab = null, exploreTab = null, libraryTab = null;
                 for (int i = 0; i < count; i++) {
                     View tab = tabs.getChildAt(i);
                     if (tab == null) continue;
                     String tag = getTabTextOrDesc(tab);
                     if (homeTab == null && (tag.contains("home") || i == 0)) homeTab = tab;
-                    else if (searchTab == null && (tag.contains("search") || tag.contains("explore"))) searchTab = tab;
+                    else if (explicitSearchTab == null && tag.contains("search")) explicitSearchTab = tab;
+                    else if (exploreTab == null && tag.contains("explore")) exploreTab = tab;
                     else if (libraryTab == null && (tag.contains("library") || tag.contains("bookmark"))) libraryTab = tab;
                 }
+                View searchTab = (explicitSearchTab != null) ? explicitSearchTab : exploreTab;
                 if (homeTab == null && count >= 1) homeTab = tabs.getChildAt(0);
                 if (searchTab == null && count >= 2) searchTab = tabs.getChildAt(Math.min((count >= 4) ? 2 : 1, count - 1));
                 if (libraryTab == null && count >= 3) libraryTab = tabs.getChildAt(Math.min((count == 5) ? 3 : (count - 1), count - 1));
+
+                explicitSearchTabRef = new WeakReference<>(explicitSearchTab);
 
                 if (homeTab != null) {
                     homeTabRef = new WeakReference<>(homeTab);
@@ -3246,7 +3304,16 @@ public final class M3NavigationFilter {
                 }
                 if (searchTab != null) {
                     searchTabRef = new WeakReference<>(searchTab);
-                    Drawable d = extractTabIconDrawable(searchTab);
+                    Drawable d = null;
+                    if (explicitSearchTab != null) {
+                        d = extractTabIconDrawable(explicitSearchTab);
+                    } else {
+                        View toolbarSearchBtn = findNativeToolbarSearchButton(decorView);
+                        if (toolbarSearchBtn != null) {
+                            d = extractTabIconDrawable(toolbarSearchBtn);
+                        }
+                    }
+                    if (d == null) d = extractTabIconDrawable(searchTab);
                     if (d != null) searchIconDrawableRef = new WeakReference<>(d);
                 }
                 if (libraryTab != null) {
@@ -3266,6 +3333,83 @@ public final class M3NavigationFilter {
             pivotBar.setClipBounds(EMPTY_CLIP);
         }
         if (pivotBar.getTranslationX() != 10000f) pivotBar.setTranslationX(10000f);
+    }
+
+    /**
+     * Fires YouTube Music's own native Search button click so tapping the wavy Cookie Search button
+     * always uses the app's native Search transition and path.
+     */
+    static void triggerNativeSearchClick(@Nullable View rootView) {
+        // 1. Prefer an explicit native Search tab in pivot_bar when present (YT Music v9.x)
+        View explicitSearchTab = explicitSearchTabRef.get();
+        if (explicitSearchTab != null && explicitSearchTab.isAttachedToWindow()) {
+            explicitSearchTab.performClick();
+            return;
+        }
+        // 2. Otherwise trigger YouTube Music's own top-toolbar Search button directly
+        View toolbarSearchBtn = (rootView != null) ? findNativeToolbarSearchButton(rootView) : nativeToolbarSearchBtnRef.get();
+        if (toolbarSearchBtn != null && toolbarSearchBtn.isAttachedToWindow()) {
+            toolbarSearchBtn.performClick();
+            return;
+        }
+        // 3. Final fallback to pivot_bar Explore/Search tab
+        View fallbackTab = searchTabRef.get();
+        if (fallbackTab != null && fallbackTab.isAttachedToWindow()) {
+            fallbackTab.performClick();
+        }
+    }
+
+    @Nullable
+    private static View findNativeToolbarSearchButton(@Nullable View root) {
+        View cached = nativeToolbarSearchBtnRef.get();
+        if (cached != null && cached.isAttachedToWindow() && cached.isShown() && cached.isClickable()) {
+            return cached;
+        }
+        if (root == null) return null;
+        int maxTopY = Math.round(Resources.getSystem().getDisplayMetrics().heightPixels * 0.22f);
+        View found = findToolbarSearchButtonRecursive(root, maxTopY, 0);
+        if (found != null) {
+            nativeToolbarSearchBtnRef = new WeakReference<>(found);
+        }
+        return found;
+    }
+
+    @Nullable
+    private static View findToolbarSearchButtonRecursive(View view, int maxTopY, int depth) {
+        if (view == null || depth > 14 || view.getVisibility() != View.VISIBLE) return null;
+        int id = view.getId();
+        if (id != View.NO_ID && (id == PLAYER_PAGE_ID || id == PIVOT_BAR_ID)) return null;
+        if (view instanceof M3NavigationViews.M3NavCapsulesView) return null;
+        String clsName = view.getClass().getName();
+        if (clsName.contains("RecyclerView") || clsName.contains("ListView")) return null;
+
+        if (view.isClickable() && view.isShown() && view.getWidth() > 0 && view.getHeight() > 0) {
+            String resName = getSafeResEntryName(view);
+            CharSequence cd = view.getContentDescription();
+            String desc = (cd != null) ? cd.toString().trim().toLowerCase() : "";
+            boolean isExcluded = resName.contains("voice") || resName.contains("clear") || resName.contains("close")
+                    || resName.contains("edit") || desc.contains("voice") || desc.contains("clear")
+                    || desc.contains("close") || desc.contains("song");
+            boolean isSearchId = !isExcluded && (resName.equals("action_search_button")
+                    || resName.equals("search_button")
+                    || resName.equals("menu_search")
+                    || resName.equals("action_search")
+                    || resName.equals("search_icon"));
+            boolean isSearchDesc = !isExcluded && (desc.equals("search") || desc.startsWith("search "));
+            if ((isSearchId || isSearchDesc) && !(view instanceof android.widget.EditText)) {
+                view.getLocationOnScreen(tmpLoc2);
+                if (tmpLoc2[1] >= 0 && tmpLoc2[1] <= maxTopY) {
+                    return view;
+                }
+            }
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View found = findToolbarSearchButtonRecursive(vg.getChildAt(i), maxTopY, depth + 1);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     private static String getTabTextOrDesc(View tab) {
