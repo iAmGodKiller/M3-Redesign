@@ -479,8 +479,7 @@ final class M3NavigationViews {
                             View tab = M3NavigationFilter.homeTabRef.get();
                             if (tab != null) tab.performClick();
                         } else if (target == TARGET_SEARCH) {
-                            View tab = M3NavigationFilter.searchTabRef.get();
-                            if (tab != null) tab.performClick();
+                            M3NavigationFilter.triggerNativeSearchClick(getRootView());
                         } else if (target == TARGET_LIBRARY) {
                             View fab = M3NavigationFilter.activeLibraryActionFabRef.get();
                             if (useLibraryActionInRightSlot && fab != null) fab.performClick();
@@ -666,6 +665,9 @@ final class M3NavigationViews {
                         float dy = anchorY - event.getRawY();
                         float dx = event.getRawX() - anchorX;
                         long now = SystemClock.uptimeMillis();
+                        if (Math.abs(dy) >= scrollTriggerPx * 0.35f && Math.abs(dy) > Math.abs(dx)) {
+                            M3NavigationFilter.lastScrollActivityMs = now;
+                        }
                         if (Math.abs(dy) >= scrollTriggerPx && Math.abs(dy) > Math.abs(dx) * 1.25f) {
                             if (now - M3NavigationFilter.lastScrollToggleTimeMs >= M3NavigationFilter.SCROLL_COOLDOWN_MS) {
                                 if (dy > 0 && !M3NavigationFilter.isScrollHidden) {

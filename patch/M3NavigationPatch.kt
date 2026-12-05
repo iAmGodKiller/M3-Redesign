@@ -6,8 +6,6 @@ import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourceFile
 import app.morphe.patcher.patch.resourceXml
-import app.morphe.patcher.patch.resourceXmlOrNull
-import app.morphe.patcher.xml.XmlElement
 import app.morphe.patches.music.misc.playservice.is_9_39_or_greater
 import app.morphe.patches.music.misc.playservice.versionCheckPatch
 import app.morphe.util.insertLiteralOverride
@@ -77,38 +75,6 @@ val m3NavigationPatch = patch(
     }
 
     finalize {
-        val addOnFile = resourceFile(ADD_ON_PREFERENCES_FILE_PATH)
-        if (addOnFile.exists()) {
-            arrayOf(
-                "res/xml/morphe_prefs.xml",
-                "res/xml/morphe_prefs_icons.xml",
-                "res/xml/morphe_prefs_icons_bold.xml"
-            ).forEach { prefPath ->
-                resourceXmlOrNull(prefPath)?.use { xml ->
-                    val rootNode = xml.elements("PreferenceScreen").firstOrNull() ?: return@use
-                    if (rootNode.findByKey(M3_PREFERENCE_KEY) == null) {
-                        val navScreen = rootNode.findByKey("morphe_navigation_screen")
-                        val appGroup = rootNode.findByKey("morphe_settings_group_app")
-                        val targetParent = navScreen?.parent ?: appGroup ?: rootNode
-                        val insertChild: XmlElement.() -> Unit = {
-                            setAttribute("android:key", M3_PREFERENCE_KEY)
-                            setAttribute("android:title", "M3 Redesign addon")
-                            if (prefPath != "res/xml/morphe_prefs.xml") {
-                                setAttribute("android:layout", "@layout/morphe_preference_with_icon")
-                            }
-                            setAttribute("android:selectable", "true")
-                        }
-                        if (navScreen != null) {
-                            targetParent.insertChild(navScreen.index + 1, M3_PREFERENCE_TAG, insertChild)
-                        } else {
-                            targetParent.appendChild(M3_PREFERENCE_TAG, insertChild)
-                        }
-                    }
-                }
-            }
-            addOnFile.delete()
-        }
-
         M3WatchWhileLayoutOnMeasureFingerprint.let {
             it.clearMatch()
             it.method.apply {
@@ -141,15 +107,4 @@ val m3NavigationPatch = patch(
             }
         }
     }
-}
-
-private fun XmlElement.findByKey(key: String): XmlElement? {
-    children.forEach { element ->
-        val elementKey = element.attribute("android:key").orEmpty()
-        if (elementKey == key || elementKey.startsWith("${key}_sort_by")) {
-            return element
-        }
-        element.findByKey(key)?.let { return it }
-    }
-    return null
 }
