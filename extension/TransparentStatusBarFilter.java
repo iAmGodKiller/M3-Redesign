@@ -68,8 +68,9 @@ import java.util.WeakHashMap;
 public final class TransparentStatusBarFilter {
 
     private static final int MAX_TREE_DEPTH = 24;
-    private static final long CALM_RESCAN_INTERVAL_MS = 600L;
-    private static final long MIN_DIRTY_SCAN_INTERVAL_MS = 120L;
+    private static final long CALM_RESCAN_INTERVAL_MS = 1500L;
+    private static final long MIN_DIRTY_SCAN_INTERVAL_MS = 200L;
+    private static final long SCROLL_RESCAN_DEFER_MS = 260L;
     private static final long SETTLED_RESCAN_DELAY_MS = 90L;
     private static final long MIN_PREDRAW_CANCEL_INTERVAL_MS = 48L;
     private static final int MAX_ENTRY_NAME_CACHE = 512;
@@ -92,9 +93,12 @@ public final class TransparentStatusBarFilter {
     private static final Map<View, Long> lastFullScanByDecor = new WeakHashMap<>();
     private static final Map<View, Long> lastPreDrawCancelMs = new WeakHashMap<>();
     private static final Map<View, Boolean> dirtyDecorViews = new WeakHashMap<>();
+    private static final Map<View, Long> lastScrollEventByDecor = new WeakHashMap<>();
     private static final Map<View, Runnable> pendingSettledScanByDecor = new WeakHashMap<>();
     private static final Map<View, WeakReference<View>> cachedContentByDecor = new WeakHashMap<>();
     private static final Map<View, WeakReference<View>> cachedSysStatusBgByDecor = new WeakHashMap<>();
+    private static final Map<View, WeakReference<View>> cachedPlayerPageByDecor = new WeakHashMap<>();
+    private static final Map<View, WeakReference<View>> cachedPivotBarByDecor = new WeakHashMap<>();
 
     // Enforced O(k) per frame in OnPreDrawListener so YT Music scroll/theme animations cannot re-darken them
     private static final Set<View> suppressedTopScrims =
@@ -249,6 +253,10 @@ public final class TransparentStatusBarFilter {
                 enforceTrackedViewsPerFrame();
                 scheduleSettledScan(actRef, winRef, decorView);
             } catch (Throwable ignored) {}
+        });
+
+        decorView.getViewTreeObserver().addOnScrollChangedListener(() -> {
+            lastScrollEventByDecor.put(decorView, SystemClock.uptimeMillis());
         });
 
         decorView.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
@@ -419,6 +427,12 @@ public final class TransparentStatusBarFilter {
 
         boolean isDirty = Boolean.TRUE.equals(dirtyDecorViews.get(decorView));
         long now = SystemClock.uptimeMillis();
+        if (!forceScan && !isDirty) {
+            Long lastScroll = lastScrollEventByDecor.get(decorView);
+            if (lastScroll != null && (now - lastScroll) < SCROLL_RESCAN_DEFER_MS) {
+                return passLayoutMutated;
+            }
+        }
         Long lastScan = lastFullScanByDecor.get(decorView);
         long minInterval = isDirty ? MIN_DIRTY_SCAN_INTERVAL_MS : CALM_RESCAN_INTERVAL_MS;
         if (!forceScan && lastScan != null && (now - lastScan) < minInterval) {
@@ -448,8 +462,8 @@ public final class TransparentStatusBarFilter {
         decorView.getLocationOnScreen(tmpLoc);
         int decorTop = tmpLoc[1];
 
-        View playerPage = (playerPageId != 0) ? decorView.findViewById(playerPageId) : null;
-        View pivotBar = (pivotBarId != 0) ? decorView.findViewById(pivotBarId) : null;
+        View playerPage = getCachedPlayerPageView(decorView);
+        View pivotBar = getCachedPivotBarView(decorView);
         boolean settingsLike = isSettingsLikeActivity(activity);
 
         // Reconcile any padded views whose children temporarily became empty or got double-padded by YT Music
@@ -499,6 +513,32 @@ public final class TransparentStatusBarFilter {
         View found = decorView.findViewById(android.R.id.statusBarBackground);
         if (found != null) {
             cachedSysStatusBgByDecor.put(decorView, new WeakReference<>(found));
+        }
+        return found;
+    }
+
+    @Nullable
+    private static View getCachedPlayerPageView(View decorView) {
+        if (playerPageId == 0) return null;
+        WeakReference<View> ref = cachedPlayerPageByDecor.get(decorView);
+        View cached = (ref != null) ? ref.get() : null;
+        if (cached != null && cached.isAttachedToWindow()) return cached;
+        View found = decorView.findViewById(playerPageId);
+        if (found != null) {
+            cachedPlayerPageByDecor.put(decorView, new WeakReference<>(found));
+        }
+        return found;
+    }
+
+    @Nullable
+    private static View getCachedPivotBarView(View decorView) {
+        if (pivotBarId == 0) return null;
+        WeakReference<View> ref = cachedPivotBarByDecor.get(decorView);
+        View cached = (ref != null) ? ref.get() : null;
+        if (cached != null && cached.isAttachedToWindow()) return cached;
+        View found = decorView.findViewById(pivotBarId);
+        if (found != null) {
+            cachedPivotBarByDecor.put(decorView, new WeakReference<>(found));
         }
         return found;
     }
@@ -690,8 +730,7 @@ public final class TransparentStatusBarFilter {
                     v.setScaleY(0f);
                 }
                 Drawable bg = v.getBackground();
-                if (bg != null && (!(bg instanceof ColorDrawable cd) || cd.getColor() != Color.TRANSPARENT)) {
-                    v.setBackgroundColor(Color.TRANSPARENT);
+                if (bg != null) {
                     v.setBackground(null);
                 }
                 if (v.getId() == android.R.id.statusBarBackground && v.getVisibility() != View.INVISIBLE) {
@@ -704,7 +743,7 @@ public final class TransparentStatusBarFilter {
                 if (v == null || !v.isAttachedToWindow()) continue;
                 Drawable bg = v.getBackground();
                 if (bg != null && (!(bg instanceof ColorDrawable cd) || cd.getColor() != Color.TRANSPARENT)) {
-                    v.setBackgroundColor(Color.TRANSPARENT);
+                    v.setBackground(null);
                 }
                 if (v.getForeground() != null) {
                     v.setForeground(null);
@@ -796,8 +835,7 @@ public final class TransparentStatusBarFilter {
             v.setScaleY(0f);
         }
         Drawable bg = v.getBackground();
-        if (bg != null && (!(bg instanceof ColorDrawable cd) || cd.getColor() != Color.TRANSPARENT)) {
-            v.setBackgroundColor(Color.TRANSPARENT);
+        if (bg != null) {
             v.setBackground(null);
         }
         if (hideVisibility && v.getVisibility() != View.INVISIBLE) {

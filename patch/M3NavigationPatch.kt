@@ -65,10 +65,11 @@ val m3NavigationPatch = patch(
 
         resourceXml(ADD_ON_PREFERENCES_FILE_PATH).use { xml ->
             xml.root.appendChild("screen") {
+                setAttribute("after", "morphe_navigation_screen")
+                setAttribute("key", "morphe_settings_group_app")
                 appendChild(M3_PREFERENCE_TAG) {
                     setAttribute("android:key", M3_PREFERENCE_KEY)
                     setAttribute("android:title", "M3 Redesign addon")
-                    setAttribute("android:layout", "@layout/morphe_preference_with_icon")
                     setAttribute("android:selectable", "true")
                 }
             }
@@ -86,13 +87,21 @@ val m3NavigationPatch = patch(
                 resourceXmlOrNull(prefPath)?.use { xml ->
                     val rootNode = xml.elements("PreferenceScreen").firstOrNull() ?: return@use
                     if (rootNode.findByKey(M3_PREFERENCE_KEY) == null) {
-                        rootNode.appendChild(M3_PREFERENCE_TAG) {
+                        val navScreen = rootNode.findByKey("morphe_navigation_screen")
+                        val appGroup = rootNode.findByKey("morphe_settings_group_app")
+                        val targetParent = navScreen?.parent ?: appGroup ?: rootNode
+                        val insertChild: XmlElement.() -> Unit = {
                             setAttribute("android:key", M3_PREFERENCE_KEY)
                             setAttribute("android:title", "M3 Redesign addon")
                             if (prefPath != "res/xml/morphe_prefs.xml") {
                                 setAttribute("android:layout", "@layout/morphe_preference_with_icon")
                             }
                             setAttribute("android:selectable", "true")
+                        }
+                        if (navScreen != null) {
+                            targetParent.insertChild(navScreen.index + 1, M3_PREFERENCE_TAG, insertChild)
+                        } else {
+                            targetParent.appendChild(M3_PREFERENCE_TAG, insertChild)
                         }
                     }
                 }
