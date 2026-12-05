@@ -21,7 +21,6 @@ import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
 import android.preference.SwitchPreference;
 import android.util.AttributeSet;
-import android.util.Pair;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -682,21 +681,12 @@ public class M3NavigationPreference extends Preference {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                "Auto-hide on scroll",
-                null,
-                null,
-                null,
-                () -> callback.onSelected(pending[0]),
-                () -> {},
-                null,
-                null,
-                false
-        );
-
-        dialogPair.second.addView(radioGroup, 1);
-        dialogPair.first.show();
+        new CustomDialog.Builder(context)
+                .setTitle("Auto-hide on scroll")
+                .addContent(radioGroup)
+                .setOkButton(() -> callback.onSelected(pending[0]))
+                .setCancelButton()
+                .show();
     }
 
     private static Preference addSliderPreference(
@@ -795,21 +785,15 @@ public class M3NavigationPreference extends Preference {
         sbParams.topMargin = Dim.dp8;
         content.addView(seekBar, sbParams);
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                title,
-                null,
-                null,
-                null,
-                () -> callback.onValueSelected(pending[0]),
-                () -> {},
-                "Reset",
-                () -> seekBar.setProgress(Math.max(0, Math.min(max - min, defaultVal - min))),
-                false
-        );
-
-        dialogPair.second.addView(content, 1);
-        dialogPair.first.show();
+        new CustomDialog.Builder(context)
+                .setTitle(title)
+                .addContent(content)
+                .setOkButton(() -> callback.onValueSelected(pending[0]))
+                .setCancelButton()
+                .setNeutralButton("Reset",
+                        () -> seekBar.setProgress(Math.max(0, Math.min(max - min, defaultVal - min))))
+                .keepOpenOnNeutralClick()
+                .show();
     }
 
     private interface OpacityBlurCallback {
@@ -1004,23 +988,16 @@ public class M3NavigationPreference extends Preference {
         blurSbParams.topMargin = Dim.dp8;
         content.addView(blurSeekBar, blurSbParams);
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                title,
-                null,
-                null,
-                null,
-                () -> callback.onValuesSelected(pendingOpacity[0], pendingBlur[0]),
-                () -> {},
-                "Reset",
-                () -> {
+        new CustomDialog.Builder(context)
+                .setTitle(title)
+                .addContent(content)
+                .setOkButton(() -> callback.onValuesSelected(pendingOpacity[0], pendingBlur[0]))
+                .setCancelButton()
+                .setNeutralButton("Reset", () -> {
                     opacitySeekBar.setProgress(Math.max(0, Math.min(opacityMax - opacityMin, defaultOpacity - opacityMin)));
                     blurSeekBar.setProgress(Math.max(0, Math.min(blurMax - blurMin, defaultBlur - blurMin)));
-                },
-                false
-        );
-
-        dialogPair.second.addView(content, 1);
-        dialogPair.first.show();
+                })
+                .keepOpenOnNeutralClick()
+                .show();
     }
 }
