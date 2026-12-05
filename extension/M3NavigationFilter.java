@@ -2,7 +2,6 @@ package app.morphe.extension.music.patches.miniplayer;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
-import android.app.Dialog;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
@@ -33,7 +32,6 @@ import android.preference.Preference;
 import android.preference.PreferenceGroup;
 import android.preference.TwoStatePreference;
 import android.text.TextUtils;
-import android.util.Pair;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -656,19 +654,12 @@ public final class M3NavigationFilter {
         final Context context = (activity != null) ? activity : rawContext;
         if (context == null) return;
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                "Restart required",
-                "Restart the app for this change to take effect.",
-                null,
-                "Restart",
-                () -> restartApp(context),
-                () -> {},
-                null,
-                null,
-                true
-        );
-        dialogPair.first.show();
+        new CustomDialog.Builder(context)
+                .setTitle("Restart required")
+                .setMessage("Restart the app for this change to take effect.")
+                .setOkButton("Restart", () -> restartApp(context))
+                .setCancelButton()
+                .show();
     }
 
     private static void restartApp(Context context) {
