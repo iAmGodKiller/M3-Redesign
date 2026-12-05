@@ -1,7 +1,9 @@
 package app.morphe.extension.music.patches.miniplayer;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
@@ -10,6 +12,7 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
@@ -119,6 +122,7 @@ public class M3NavigationPreference extends Preference {
     @Override
     protected void onAttachedToActivity() {
         super.onAttachedToActivity();
+        ensureOpaqueSettingsBackground(getContext());
         if (nestedScreenAdded) return;
         nestedScreenAdded = true;
 
@@ -147,6 +151,7 @@ public class M3NavigationPreference extends Preference {
 
             new Handler(Looper.getMainLooper()).postAtFrontOfQueue(() -> {
                 try {
+                    ensureOpaqueSettingsBackground(getContext());
                     parent.removePreference(this);
                     // Only attach our fallback toolbar if Morphe's ToolbarPreferenceFragment didn't wire its own.
                     if (nestedScreen.getOnPreferenceClickListener() == null) {
@@ -159,6 +164,54 @@ public class M3NavigationPreference extends Preference {
                 } catch (Throwable ignored) {}
             });
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Morphe hosts its settings inside GoogleApiActivity (declared Theme.Translucent.NoTitleBar in
+     * AndroidManifest.xml), and morphe_settings_with_toolbar.xml does not set an explicit background
+     * on its root container or morphe_settings_fragments. Paint an opaque app background so YouTube
+     * Music's SettingsCompatActivity underneath never bleeds through.
+     */
+    private static void ensureOpaqueSettingsBackground(@Nullable Context context) {
+        try {
+            Activity activity = resolveActivity(context);
+            if (activity == null) return;
+            Window window = activity.getWindow();
+            if (window == null) return;
+            int bgColor = ThemeUtils.getAppBackgroundColor() | 0xFF000000;
+            window.setBackgroundDrawable(new ColorDrawable(bgColor));
+            View decor = window.getDecorView();
+            if (decor != null) {
+                decor.setBackgroundColor(bgColor);
+            }
+            View content = activity.findViewById(android.R.id.content);
+            if (content != null) {
+                content.setBackgroundColor(bgColor);
+                if (content instanceof ViewGroup cg && cg.getChildCount() > 0 && cg.getChildAt(0) != null) {
+                    cg.getChildAt(0).setBackgroundColor(bgColor);
+                }
+            }
+            int fragContainerId = ResourceUtils.getIdentifier(ResourceType.ID, "morphe_settings_fragments");
+            if (fragContainerId != 0) {
+                View fragContainer = activity.findViewById(fragContainerId);
+                if (fragContainer != null) {
+                    fragContainer.setBackgroundColor(bgColor);
+                }
+            }
+            View listView = activity.findViewById(android.R.id.list);
+            if (listView != null) {
+                listView.setBackgroundColor(bgColor);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Nullable
+    private static Activity resolveActivity(@Nullable Context context) {
+        while (context instanceof ContextWrapper cw) {
+            if (cw instanceof Activity act) return act;
+            context = cw.getBaseContext();
+        }
+        return null;
     }
 
     @Nullable
