@@ -66,8 +66,9 @@ public final class TransparentStatusBarFilter {
 
     private static final int MAX_TREE_DEPTH = 24;
     private static final long MIN_SCAN_INTERVAL_MS = 450L;
-    private static final long SETTLED_RESCAN_DELAY_MS = 320L;
-    private static final long SELF_MUTATION_SUPPRESS_MS = 350L;
+    private static final long SETTLED_RESCAN_DELAY_MS = 260L;
+    private static final long SELF_MUTATION_SUPPRESS_MS = 200L;
+    private static final long INSETS_REAPPLY_COOLDOWN_MS = 1000L;
     private static final int MAX_ENTRY_NAME_CACHE = 512;
 
     private static volatile boolean idsResolved = false;
@@ -87,6 +88,7 @@ public final class TransparentStatusBarFilter {
     private static final Set<Activity> pausedActivities =
             Collections.newSetFromMap(new WeakHashMap<>());
 
+    private static final Map<Window, Long> lastInsetsApplyMs = new WeakHashMap<>();
     private static final Map<View, Integer> lastKnownStatusBarHeight = new WeakHashMap<>();
     private static final Map<View, Long> lastFullScanByDecor = new WeakHashMap<>();
     private static final Map<View, Runnable> pendingSettledScanByDecor = new WeakHashMap<>();
@@ -178,7 +180,7 @@ public final class TransparentStatusBarFilter {
                         Window w = act.getWindow();
                         View decor = (w != null) ? w.getDecorView() : null;
                         if (w != null && decor != null && !isSkippedWindow(w)) {
-                            applyWindowEdgeToEdge(w, decor, false);
+                            applyWindowEdgeToEdge(w, decor, true);
                             decor.post(() -> {
                                 try {
                                     syncTransparentStatusBar(act, w, decor, true);
@@ -291,8 +293,9 @@ public final class TransparentStatusBarFilter {
             } catch (Throwable ignored) {}
         };
         decorView.post(initialSync);
-        decorView.postDelayed(initialSync, 250L);
-        decorView.postDelayed(initialSync, 750L);
+        decorView.postDelayed(initialSync, 150L);
+        decorView.postDelayed(initialSync, 500L);
+        decorView.postDelayed(initialSync, 1200L);
     }
 
     private static void scheduleSettledScan(
@@ -355,22 +358,58 @@ public final class TransparentStatusBarFilter {
                 window.setStatusBarContrastEnforced(false);
             }
 
-            // Apply DecorView edge-to-edge & requestApplyInsets ONCE per DecorView (never in a 300ms loop!)
-            if (forceInsets || insetsAppliedDecorViews.add(decorView)) {
-                insetsAppliedDecorViews.add(decorView);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    window.setDecorFitsSystemWindows(false);
+            // Only mark edge-to-edge insets applied AFTER decorView is actually attached to the window;
+            // re-apply only if contentView / first DecorView child is still pushed down or flags were reset.
+            boolean attached = decorView.isAttachedToWindow();
+            int flags = decorView.getSystemUiVisibility();
+            int want = flags
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+
+            boolean needsEdgeToEdge = forceInsets
+                    || (attached && !insetsAppliedDecorViews.contains(decorView))
+                    || (want != flags);
+
+            if (!needsEdgeToEdge && attached) {
+                View contentView = getCachedContentView(decorView);
+                if (contentView != null) {
+                    decorView.getLocationOnScreen(tmpLoc);
+                    contentView.getLocationOnScreen(tmpLoc2);
+                    if (tmpLoc2[1] - tmpLoc[1] > 2) {
+                        needsEdgeToEdge = true;
+                    }
                 }
-                int flags = decorView.getSystemUiVisibility();
-                int want = flags
-                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
-                if (want != flags) {
-                    decorView.setSystemUiVisibility(want);
+            }
+            if (!needsEdgeToEdge && attached && decorView instanceof ViewGroup dvg && dvg.getChildCount() > 0) {
+                View first = dvg.getChildAt(0);
+                if (first != null && first.getId() != android.R.id.statusBarBackground
+                        && first.getId() != android.R.id.navigationBarBackground) {
+                    if (first.getTop() > 2 || first.getPaddingTop() > 2) {
+                        needsEdgeToEdge = true;
+                    } else if (first.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp
+                            && mlp.topMargin > 2) {
+                        needsEdgeToEdge = true;
+                    }
                 }
-                if (decorView.isAttachedToWindow()) {
-                    lastSelfMutationMs = SystemClock.uptimeMillis();
-                    decorView.requestApplyInsets();
+            }
+
+            if (needsEdgeToEdge) {
+                long now = SystemClock.uptimeMillis();
+                Long lastMs = lastInsetsApplyMs.get(window);
+                boolean firstAttachedApply = attached && !insetsAppliedDecorViews.contains(decorView);
+                if (forceInsets || firstAttachedApply || lastMs == null || (now - lastMs) >= INSETS_REAPPLY_COOLDOWN_MS) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        window.setDecorFitsSystemWindows(false);
+                    }
+                    if (want != flags) {
+                        decorView.setSystemUiVisibility(want);
+                    }
+                    if (attached) {
+                        insetsAppliedDecorViews.add(decorView);
+                        lastInsetsApplyMs.put(window, now);
+                        lastSelfMutationMs = now;
+                        decorView.requestApplyInsets();
+                    }
                 }
             }
         } catch (Throwable ignored) {}
