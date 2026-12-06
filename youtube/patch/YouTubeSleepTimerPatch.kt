@@ -13,7 +13,9 @@ import app.morphe.patcher.resourceLiteral
 import app.morphe.patcher.string
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
 
 private const val SLEEP_TIMER_DRAWABLE_PATH = "res/drawable/morphe_yt_sleep_timer_button.xml"
 
@@ -69,6 +71,36 @@ private object YtSleepTimerBottomSheetDialogFingerprint : Fingerprint(
     accessFlags = listOf(AccessFlags.PUBLIC),
     returnType = "Landroid/app/Dialog;",
     parameters = listOf("Landroid/os/Bundle;")
+)
+
+private object YtSleepTimerPopupWindowFlyoutFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf(),
+    filters = listOf(
+        methodCall(
+            opcode = Opcode.INVOKE_VIRTUAL,
+            smali = "Landroid/widget/PopupWindow;->setOnDismissListener(Landroid/widget/PopupWindow\$OnDismissListener;)V"
+        )
+    )
+)
+
+private object YtSleepTimerElementsTapHandlerFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf("Landroid/view/View;", "L", "Landroid/view/MotionEvent;"),
+    filters = listOf(
+        methodCall(smali = "Landroid/view/View;->getLocationInWindow([I)V"),
+        methodCall(
+            returnType = "Lcom/google/protos/youtube/elements/CommandOuterClass\$Command;",
+            parameters = listOf()
+        )
+    )
+)
+
+private object YtSleepTimerElementsTapHandlerConstructorFingerprint : Fingerprint(
+    classFingerprint = YtSleepTimerElementsTapHandlerFingerprint,
+    name = "<init>"
 )
 
 private object YtSleepTimerCommandRouterFragmentFingerprint : Fingerprint(
@@ -173,7 +205,7 @@ val sleepTimerPlayerButtonPatch = patch(
                 }
             }
 
-        // 4. Observe YouTube's BaseBottomSheetDialogFragment dialogs for seamless native Sleep timer opening.
+        // 4. Observe YouTube's BaseBottomSheetDialogFragment dialogs (portrait flyouts).
         YtSleepTimerBottomSheetDialogFingerprint.clearMatch()
         runCatching { YtSleepTimerBottomSheetDialogFingerprint.matchOrNull() }
             .getOrNull()
@@ -192,8 +224,48 @@ val sleepTimerPlayerButtonPatch = patch(
                 }
             }
 
-        // 5. Capture YouTube's native sleep_timer_sheet_content Command once triggered so subsequent
-        //    taps open YouTube's native Sleep timer sheet instantaneously via CommandRouter.
+        // 5. Observe YouTube's PopupWindow flyouts (landscape / tablet player settings menus).
+        YtSleepTimerPopupWindowFlyoutFingerprint.clearMatch()
+        runCatching { YtSleepTimerPopupWindowFlyoutFingerprint.matchAll() }
+            .getOrElse { emptyList() }
+            .forEach { match ->
+                match.method.apply {
+                    val idx = match.instructionMatches.last().index
+                    val popupRegister = when (val insn = getInstruction(idx)) {
+                        is FiveRegisterInstruction -> insn.registerC
+                        is RegisterRangeInstruction -> insn.startRegister
+                        else -> null
+                    } ?: return@apply
+                    addInstruction(
+                        idx,
+                        "invoke-static/range { v$popupRegister .. v$popupRegister }, " +
+                            "$SLEEP_TIMER_EXTENSION_CLASS->onPopupWindowFlyoutCreated(Landroid/widget/PopupWindow;)V"
+                    )
+                }
+            }
+
+        // 6. Hook Elements tap handler construction so YouTube's native sleep_timer_sheet_content
+        //    (and Additional settings submenu) tap handlers can be invoked directly with zero view guessing.
+        YtSleepTimerElementsTapHandlerFingerprint.clearMatch()
+        YtSleepTimerElementsTapHandlerConstructorFingerprint.clearMatch()
+        runCatching { YtSleepTimerElementsTapHandlerConstructorFingerprint.matchAll() }
+            .getOrElse { emptyList() }
+            .forEach { match ->
+                match.method.apply {
+                    val instrs = implementation?.instructions?.toList() ?: return@apply
+                    for (index in instrs.indices.reversed()) {
+                        if (instrs[index].opcode == Opcode.RETURN_VOID) {
+                            addInstruction(
+                                index,
+                                "invoke-static/range { p0 .. p0 }, " +
+                                    "$SLEEP_TIMER_EXTENSION_CLASS->onElementsTapHandlerCreated(Ljava/lang/Object;)V"
+                            )
+                        }
+                    }
+                }
+            }
+
+        // 7. Capture YouTube's native sleep_timer Command on CommandRouter as an additional instant-launch path.
         YtSleepTimerCommandRouterFragmentFingerprint.clearMatch()
         YtSleepTimerCommandRouterExecuteFingerprint.clearMatch()
         val activityRouterMatch = runCatching {

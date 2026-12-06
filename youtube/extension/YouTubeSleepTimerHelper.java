@@ -28,8 +28,10 @@ import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 import android.widget.AdapterView;
 import android.widget.ImageView;
+import android.widget.PopupWindow;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -39,6 +41,7 @@ import androidx.annotation.Nullable;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -60,20 +63,37 @@ import java.util.function.Consumer;
  *    player buttons" is enabled).
  * 3. Standalone stock YouTube without official Morphe (anchors cleanly beside fullscreen_button).
  *
- * Opening YouTube's native Sleep timer:
- * - First tap opens YouTube's native Settings bottom sheet invisibly (zero visual flash), locates
- *   the localized "Sleep timer" row (or "Additional settings" -> "Sleep timer"), clicks it, and
- *   captures YouTube's native {@code sleep_timer_sheet_content} Command via CommandRouter.
- * - Subsequent taps execute the captured Command directly on CommandRouter in 0ms (self-healing:
- *   automatically falls back to the Settings sheet traversal if a cached command ever fails).
+ * Opening YouTube's native Sleep timer directly:
+ * - Strategy 1 (0ms direct launch): Executes the captured YouTube Elements tap handler (or
+ *   CommandRouter Command) for {@code sleep_timer_sheet_content} directly — no Settings flyout
+ *   ever opens.
+ * - Strategy 2 (cold first-tap capture): Opens YouTube's Settings flyout invisibly (handling
+ *   both portrait {@code BottomSheetDialog} and landscape {@code PopupWindow}), intercepts the
+ *   native Elements tap handler for {@code sleep_timer_sheet_content} (or navigates via the
+ *   Additional settings submenu handler, field 469660771) as soon as it is instantiated, invokes
+ *   it directly, caches it for instant 0ms subsequent taps, and dismisses any leftover Settings
+ *   flyout so only YouTube's native Sleep timer sheet appears.
+ * - Strategy 3 (classic/non-Elements fallback): Scans visible menu rows via standard Android
+ *   {@code createAccessibilityNodeInfo()}, {@code AccessibilityNodeProvider}, {@code findViewsWithText()},
+ *   and mounted Drawable text inspection.
  */
 @SuppressWarnings("unused")
 public final class YouTubeSleepTimerHelper {
 
     private static final String DRAWABLE_NAME = "morphe_yt_sleep_timer_button";
     private static final String ADDON_BUTTON_SLOT_PREFIX = "morphe_addon_button_";
+
+    // Verified from YouTube Elements protobufs (language-independent).
     private static final byte[] SLEEP_TIMER_SHEET_TOKEN =
             "sleep_timer_sheet_content".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] SLEEP_TIMER_GENERIC_TOKEN =
+            "sleep_timer".getBytes(StandardCharsets.US_ASCII);
+    // Protobuf tag for field 469660771 wire type 2 (Additional settings submenu command in 21.x).
+    private static final byte[] ADDITIONAL_SETTINGS_FIELD_TAG = new byte[]{
+            (byte) 0x9A, (byte) 0xC6, (byte) 0xCE, (byte) 0xFF, 0x0D
+    };
+    private static final byte[] ADDITIONAL_SETTINGS_TOKEN =
+            "additional_settings".getBytes(StandardCharsets.US_ASCII);
 
     private static final String[] FALLBACK_SLEEP_TIMER_RES_NAMES = {
             "sleep_timer_content_title",
@@ -155,14 +175,17 @@ public final class YouTubeSleepTimerHelper {
     };
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+
     private static final int STATE_IDLE = 0;
     private static final int STATE_LOOKING_FOR_SLEEP_OR_MORE = 1;
     private static final int STATE_LOOKING_FOR_SLEEP_IN_SUBMENU = 2;
     private static final int STATE_WAITING_FOR_SLEEP_SHEET = 3;
 
-    private static final long NAV_POLL_INTERVAL_MS = 40L;
-    private static final long NAV_HARD_TIMEOUT_MS = 1600L;
-    private static final long COMMAND_VERIFY_DELAY_MS = 280L;
+    private static final long NAV_POLL_INTERVAL_MS = 35L;
+    private static final long NAV_HARD_TIMEOUT_MS = 850L;
+    private static final long ADDITIONAL_SETTINGS_DELAY_MS = 75L;
+    private static final long SLEEP_SHEET_SETTLE_DELAY_MS = 140L;
+    private static final long DIRECT_EXEC_VERIFY_DELAY_MS = 240L;
     private static final long COMMAND_CAPTURE_WINDOW_MS = 700L;
 
     private static final WeakHashMap<View, Boolean> hookedSourceButtons = new WeakHashMap<>();
@@ -175,35 +198,52 @@ public final class YouTubeSleepTimerHelper {
 
     private static volatile WeakReference<Activity> currentActivityRef = new WeakReference<>(null);
     private static volatile WeakReference<View> lastPlayerSourceButtonRef = new WeakReference<>(null);
+    private static volatile WeakReference<View> lastClickedButtonRef = new WeakReference<>(null);
 
     // Localized label sets (all lowercase, trimmed) resolved from YouTube's own Resources.
     private static final List<String> sleepTimerLabels = new ArrayList<>();
     private static final List<String> additionalSettingsLabels = new ArrayList<>();
     private static String primarySleepTimerContentDesc = "Sleep timer";
 
-    // Cached native sleep_timer_sheet_content Command & router for instant 0ms opens.
+    // Cached ElementsTapHandler reflection handles & captured Sleep timer tap handler (Strategy 1A).
+    private static volatile Class<?> cachedTapHandlerClass = null;
+    private static volatile Method cachedTapInvokeMethod = null;
+    private static volatile Field cachedCommandHolderField = null;
+    private static volatile Method cachedCommandHolderGetter = null;
+    private static volatile boolean cachedCommandFieldIsDirect = false;
+    private static volatile Object cachedSleepTimerTapHandler = null;
+
+    // Cached CommandRouter command & router (Strategy 1B).
     private static volatile boolean captureNextSleepTimerCommand = false;
     private static volatile Object cachedSleepTimerCommand = null;
     private static volatile WeakReference<Object> cachedCommandRouterRef = new WeakReference<>(null);
     private static volatile Method cachedRouterExecuteMethod = null;
     private static volatile Method cachedProtoToByteArrayMethod = null;
 
-    // Auto-navigation state machine for YouTube's native Settings bottom sheet.
-    private static int navState = STATE_IDLE;
+    // Auto-navigation state machine (volatile navState so Litho background threads see it immediately).
+    private static volatile int navState = STATE_IDLE;
     private static long navStartMs = 0L;
     private static int navPollCount = 0;
-    private static boolean clickedAdditionalSettings = false;
+    private static boolean additionalSettingsTriggered = false;
+    private static boolean sleepTimerTriggered = false;
     private static boolean scrolledSheetOnce = false;
-    private static long sleepRowClickedAtMs = 0L;
+    private static long sleepActionTriggeredAtMs = 0L;
+    private static WeakReference<Object> capturedAdditionalSettingsHandlerRef = new WeakReference<>(null);
     private static WeakReference<View> clickedSleepRowRef = new WeakReference<>(null);
-    private static WeakReference<Dialog> lastBottomSheetDialogRef = new WeakReference<>(null);
-    private static long lastBottomSheetCreatedMs = 0L;
 
-    // Cloak state so the intermediate Settings sheet does not flash during auto-traversal.
+    // Observed flyout dialogs & popup windows (portrait Dialog + landscape PopupWindow).
+    private static WeakReference<Dialog> lastBottomSheetDialogRef = new WeakReference<>(null);
+    private static WeakReference<PopupWindow> lastPopupWindowRef = new WeakReference<>(null);
+    private static volatile long lastFlyoutEventMs = 0L;
+
+    // Cloak state so the intermediate Settings flyout does not flash during cold capture.
     private static WeakReference<Dialog> cloakedDialogRef = new WeakReference<>(null);
+    private static WeakReference<PopupWindow> cloakedPopupRef = new WeakReference<>(null);
     private static float savedDimAmount = -1f;
     private static Runnable activePollRunnable = null;
     private static Runnable activeTimeoutRunnable = null;
+    private static Runnable activeAdditionalSettingsRunnable = null;
+    private static Runnable activeSettleRunnable = null;
     private static Runnable activeCaptureDisarmRunnable = null;
 
     private YouTubeSleepTimerHelper() {
@@ -294,21 +334,80 @@ public final class YouTubeSleepTimerHelper {
             return;
         }
         lastBottomSheetDialogRef = new WeakReference<>(dialog);
-        lastBottomSheetCreatedMs = SystemClock.uptimeMillis();
+        lastFlyoutEventMs = SystemClock.uptimeMillis();
 
-        if (navState == STATE_IDLE) {
+        int state = navState;
+        if (state == STATE_IDLE) {
             return;
         }
-        if (navState == STATE_WAITING_FOR_SLEEP_SHEET) {
-            // A brand-new Dialog just opened after clicking "Sleep timer" -> reveal cleanly!
-            MAIN_HANDLER.post(() -> finishNavigationAndReveal(dialog));
+        if (state == STATE_WAITING_FOR_SLEEP_SHEET) {
+            // Brand-new Dialog opened for the Sleep timer sheet!
+            MAIN_HANDLER.post(() -> onSleepSheetOpened(dialog, null));
             return;
         }
 
-        // Settings or Additional settings dialog just opened during auto-navigation:
-        // cloak it briefly while we immediately locate and tap Sleep timer.
+        // Settings or Additional settings dialog just opened during cold capture:
+        // cloak it while we immediately intercept and trigger the Sleep timer handler.
         cloakDialog(dialog);
-        scheduleSheetPoll(dialog);
+        scheduleSheetPoll(dialog, null);
+    }
+
+    /**
+     * Hooked right before PopupWindow.setOnDismissListener(...) for landscape / tablet flyouts.
+     */
+    public static void onPopupWindowFlyoutCreated(@Nullable PopupWindow popupWindow) {
+        if (!patchEnabled || popupWindow == null) {
+            return;
+        }
+        lastPopupWindowRef = new WeakReference<>(popupWindow);
+        lastFlyoutEventMs = SystemClock.uptimeMillis();
+
+        int state = navState;
+        if (state == STATE_IDLE) {
+            return;
+        }
+        if (state == STATE_WAITING_FOR_SLEEP_SHEET) {
+            MAIN_HANDLER.post(() -> onSleepSheetOpened(null, popupWindow));
+            return;
+        }
+
+        cloakPopupWindow(popupWindow);
+        // YouTube may call setContentView right after setOnDismissListener on the same frame.
+        MAIN_HANDLER.post(() -> {
+            if (navState == STATE_LOOKING_FOR_SLEEP_OR_MORE || navState == STATE_LOOKING_FOR_SLEEP_IN_SUBMENU) {
+                cloakPopupWindow(popupWindow);
+                scheduleSheetPoll(null, popupWindow);
+            }
+        });
+    }
+
+    /**
+     * Hooked at the end of YouTube's ElementsTapHandler constructor.
+     * Strictly O(1) zero-overhead no-op unless we are actively capturing the Sleep timer handler.
+     */
+    public static void onElementsTapHandlerCreated(@Nullable Object tapHandler) {
+        int state = navState;
+        if (state == STATE_IDLE
+                || state == STATE_WAITING_FOR_SLEEP_SHEET
+                || tapHandler == null) {
+            return;
+        }
+        try {
+            byte[] cmdBytes = extractTapHandlerCommandBytes(tapHandler);
+            if (cmdBytes == null || cmdBytes.length == 0) {
+                return;
+            }
+            if (isSleepTimerCommandBytes(cmdBytes)) {
+                cachedSleepTimerTapHandler = tapHandler;
+                MAIN_HANDLER.post(() -> triggerSleepTimerTapHandlerOnMain(tapHandler));
+                return;
+            }
+            if (state == STATE_LOOKING_FOR_SLEEP_OR_MORE && isAdditionalSettingsCommandBytes(cmdBytes)) {
+                capturedAdditionalSettingsHandlerRef = new WeakReference<>(tapHandler);
+                MAIN_HANDLER.post(YouTubeSleepTimerHelper::scheduleAdditionalSettingsHandlerTrigger);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -325,7 +424,7 @@ public final class YouTubeSleepTimerHelper {
         }
         try {
             byte[] bytes = serializeCommand(command);
-            if (bytes == null || !containsAsciiBytes(bytes, SLEEP_TIMER_SHEET_TOKEN)) {
+            if (bytes == null || !isSleepTimerCommandBytes(bytes)) {
                 return;
             }
             Method execMethod = findRouterExecuteMethod(router.getClass(), command.getClass());
@@ -586,13 +685,17 @@ public final class YouTubeSleepTimerHelper {
     }
 
     // -------------------------------------------------------------------------
-    // Click handling: Strategy 1 (instant CommandRouter) + Strategy 2 (native sheet traversal)
+    // Click handling: Strategy 1 (0ms direct Elements/CommandRouter) + Strategy 2/3 (seamless capture)
     // -------------------------------------------------------------------------
 
     private static void onSleepTimerButtonClicked(View buttonView) {
         try {
             if (buttonView != null) {
+                lastClickedButtonRef = new WeakReference<>(buttonView);
                 resolveLocalizedLabelsOnce(buttonView.getContext());
+            }
+            if (tryExecuteCachedTapHandler(buttonView)) {
+                return;
             }
             if (tryExecuteCachedSleepTimerCommand(buttonView)) {
                 return;
@@ -604,13 +707,40 @@ public final class YouTubeSleepTimerHelper {
 
     private static boolean onSleepTimerButtonLongClicked(View buttonView) {
         try {
-            // Long-press clears any cached Command and opens fresh via YouTube's Settings sheet.
+            if (buttonView != null) {
+                lastClickedButtonRef = new WeakReference<>(buttonView);
+            }
+            // Long-press clears caches and recaptures fresh from YouTube's Settings sheet.
+            cachedSleepTimerTapHandler = null;
             cachedSleepTimerCommand = null;
             openSleepTimerViaSettingsMenu(buttonView);
             return true;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean tryExecuteCachedTapHandler(@Nullable View buttonView) {
+        Object handler = cachedSleepTimerTapHandler;
+        if (handler == null) {
+            return false;
+        }
+        final long beforeEventMs = lastFlyoutEventMs;
+        if (!invokeElementsTapHandler(handler, buttonView)) {
+            cachedSleepTimerTapHandler = null;
+            return false;
+        }
+        final WeakReference<View> btnRef = new WeakReference<>(buttonView);
+        MAIN_HANDLER.postDelayed(() -> {
+            if (didSheetOpenSince(beforeEventMs)) {
+                return;
+            }
+            cachedSleepTimerTapHandler = null;
+            if (!tryExecuteCachedSleepTimerCommand(btnRef.get())) {
+                openSleepTimerViaSettingsMenu(btnRef.get());
+            }
+        }, DIRECT_EXEC_VERIFY_DELAY_MS);
+        return true;
     }
 
     private static boolean tryExecuteCachedSleepTimerCommand(@Nullable View buttonView) {
@@ -621,25 +751,45 @@ public final class YouTubeSleepTimerHelper {
             return false;
         }
         try {
-            final long beforeDialogMs = lastBottomSheetCreatedMs;
+            final long beforeEventMs = lastFlyoutEventMs;
             execMethod.invoke(router, cmd, new HashMap<String, Object>());
-            // Self-healing verification: if YouTube didn't open a sheet (e.g. account switched or
-            // router detached), clear cache and seamlessly fall back to Strategy 2.
             final WeakReference<View> btnRef = new WeakReference<>(buttonView);
             MAIN_HANDLER.postDelayed(() -> {
-                if (lastBottomSheetCreatedMs == beforeDialogMs) {
-                    Dialog existing = lastBottomSheetDialogRef.get();
-                    if (existing == null || !existing.isShowing()) {
-                        cachedSleepTimerCommand = null;
-                        openSleepTimerViaSettingsMenu(btnRef.get());
-                    }
+                if (didSheetOpenSince(beforeEventMs)) {
+                    return;
                 }
-            }, COMMAND_VERIFY_DELAY_MS);
+                cachedSleepTimerCommand = null;
+                openSleepTimerViaSettingsMenu(btnRef.get());
+            }, DIRECT_EXEC_VERIFY_DELAY_MS);
             return true;
         } catch (Throwable ignored) {
             cachedSleepTimerCommand = null;
             return false;
         }
+    }
+
+    private static boolean didSheetOpenSince(long beforeEventMs) {
+        if (lastFlyoutEventMs != beforeEventMs) {
+            return true;
+        }
+        Dialog dlg = lastBottomSheetDialogRef.get();
+        if (dlg != null && dlg.isShowing()) {
+            return true;
+        }
+        PopupWindow pw = lastPopupWindowRef.get();
+        if (pw != null && pw.isShowing()) {
+            return true;
+        }
+        // Modal sheet / dialog windows take focus away from MainActivity's decor view.
+        Activity act = currentActivityRef.get();
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            Window w = act.getWindow();
+            View decor = (w != null) ? w.getDecorView() : null;
+            if (decor != null && !decor.hasWindowFocus()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void openSleepTimerViaSettingsMenu(@Nullable View buttonView) {
@@ -657,42 +807,368 @@ public final class YouTubeSleepTimerHelper {
         navState = STATE_LOOKING_FOR_SLEEP_OR_MORE;
         navStartMs = SystemClock.uptimeMillis();
         navPollCount = 0;
-        clickedAdditionalSettings = false;
+        additionalSettingsTriggered = false;
+        sleepTimerTriggered = false;
         scrolledSheetOnce = false;
-        sleepRowClickedAtMs = 0L;
+        sleepActionTriggeredAtMs = 0L;
+        capturedAdditionalSettingsHandlerRef = new WeakReference<>(null);
         clickedSleepRowRef = new WeakReference<>(null);
 
-        // Hard failsafe timeout: NEVER leave any dialog cloaked.
+        // Hard failsafe timeout: NEVER leave any dialog or popup cloaked.
         activeTimeoutRunnable = () -> {
             if (navState != STATE_IDLE) {
-                finishNavigationAndReveal(cloakedDialogRef.get());
+                finishNavigationAndReveal(cloakedDialogRef.get(), cloakedPopupRef.get());
             }
         };
         MAIN_HANDLER.postDelayed(activeTimeoutRunnable, NAV_HARD_TIMEOUT_MS);
 
-        final long beforeDialogMs = lastBottomSheetCreatedMs;
+        final long beforeEventMs = lastFlyoutEventMs;
         boolean clicked = overflowBtn.performClick();
         if (!clicked) {
             dispatchSyntheticTap(overflowBtn);
         }
 
-        // Fallback in case YouTube reused an already-created Dialog without calling onCreateDialog again.
+        // Fallback in case YouTube reused an existing Dialog or PopupWindow without recreating it.
         MAIN_HANDLER.postDelayed(() -> {
-            if (navState == STATE_IDLE) {
+            if (navState == STATE_IDLE || navState == STATE_WAITING_FOR_SLEEP_SHEET) {
                 return;
             }
-            if (lastBottomSheetCreatedMs == beforeDialogMs) {
-                Dialog existing = lastBottomSheetDialogRef.get();
-                if (existing != null && existing.isShowing()) {
-                    cloakDialog(existing);
-                    scheduleSheetPoll(existing);
+            if (lastFlyoutEventMs == beforeEventMs) {
+                Dialog existingDlg = lastBottomSheetDialogRef.get();
+                if (existingDlg != null && existingDlg.isShowing()) {
+                    cloakDialog(existingDlg);
+                    scheduleSheetPoll(existingDlg, null);
+                    return;
+                }
+                PopupWindow existingPopup = lastPopupWindowRef.get();
+                if (existingPopup != null && existingPopup.isShowing()) {
+                    cloakPopupWindow(existingPopup);
+                    scheduleSheetPoll(null, existingPopup);
                 }
             }
-        }, 90L);
+        }, 70L);
     }
 
     // -------------------------------------------------------------------------
-    // Native Settings BottomSheet seamless auto-traversal
+    // ElementsTapHandler interception & direct invocation (Strategy 1A & 2)
+    // -------------------------------------------------------------------------
+
+    private static void triggerSleepTimerTapHandlerOnMain(Object tapHandler) {
+        if (navState == STATE_IDLE || sleepTimerTriggered) {
+            return;
+        }
+        sleepTimerTriggered = true;
+        navState = STATE_WAITING_FOR_SLEEP_SHEET;
+        sleepActionTriggeredAtMs = SystemClock.uptimeMillis();
+        cancelAdditionalSettingsTimer();
+        stopActiveSheetPoll();
+        armSleepTimerCommandCapture();
+
+        final Dialog oldDialog = cloakedDialogRef.get();
+        final PopupWindow oldPopup = cloakedPopupRef.get();
+        final long beforeInvokeEventMs = lastFlyoutEventMs;
+
+        boolean invoked = invokeElementsTapHandler(tapHandler, lastClickedButtonRef.get());
+        if (!invoked) {
+            // Fall back to view-tree click if invocation failed unexpectedly.
+            sleepTimerTriggered = false;
+            navState = additionalSettingsTriggered
+                    ? STATE_LOOKING_FOR_SLEEP_IN_SUBMENU
+                    : STATE_LOOKING_FOR_SLEEP_OR_MORE;
+            if (oldDialog != null || oldPopup != null) {
+                scheduleSheetPoll(oldDialog, oldPopup);
+            }
+            return;
+        }
+
+        scheduleSleepSheetSettleCheck(oldDialog, oldPopup, beforeInvokeEventMs);
+    }
+
+    private static void scheduleAdditionalSettingsHandlerTrigger() {
+        if (navState != STATE_LOOKING_FOR_SLEEP_OR_MORE
+                || sleepTimerTriggered
+                || additionalSettingsTriggered
+                || activeAdditionalSettingsRunnable != null) {
+            return;
+        }
+        activeAdditionalSettingsRunnable = () -> {
+            activeAdditionalSettingsRunnable = null;
+            if (navState != STATE_LOOKING_FOR_SLEEP_OR_MORE
+                    || sleepTimerTriggered
+                    || additionalSettingsTriggered) {
+                return;
+            }
+            Object moreHandler = capturedAdditionalSettingsHandlerRef.get();
+            if (moreHandler == null) {
+                return;
+            }
+            additionalSettingsTriggered = true;
+            scrolledSheetOnce = false;
+            navPollCount = 0;
+            navState = STATE_LOOKING_FOR_SLEEP_IN_SUBMENU;
+            invokeElementsTapHandler(moreHandler, lastClickedButtonRef.get());
+        };
+        MAIN_HANDLER.postDelayed(activeAdditionalSettingsRunnable, ADDITIONAL_SETTINGS_DELAY_MS);
+    }
+
+    private static void cancelAdditionalSettingsTimer() {
+        if (activeAdditionalSettingsRunnable != null) {
+            MAIN_HANDLER.removeCallbacks(activeAdditionalSettingsRunnable);
+            activeAdditionalSettingsRunnable = null;
+        }
+    }
+
+    private static void scheduleSleepSheetSettleCheck(
+            @Nullable final Dialog oldDialog,
+            @Nullable final PopupWindow oldPopup,
+            final long beforeEventMs
+    ) {
+        if (activeSettleRunnable != null) {
+            MAIN_HANDLER.removeCallbacks(activeSettleRunnable);
+        }
+        final WeakReference<Dialog> oldDialogRef = new WeakReference<>(oldDialog);
+        final WeakReference<PopupWindow> oldPopupRef = new WeakReference<>(oldPopup);
+        activeSettleRunnable = () -> {
+            activeSettleRunnable = null;
+            if (navState != STATE_WAITING_FOR_SLEEP_SHEET) {
+                return;
+            }
+            Dialog prevDlg = oldDialogRef.get();
+            PopupWindow prevPopup = oldPopupRef.get();
+
+            // If a brand-new sheet opened (not our old Settings dialog), dismiss old Settings cleanly.
+            Dialog latestDlg = lastBottomSheetDialogRef.get();
+            if (latestDlg != null && latestDlg != prevDlg && latestDlg.isShowing()) {
+                onSleepSheetOpened(latestDlg, null);
+                return;
+            }
+            PopupWindow latestPopup = lastPopupWindowRef.get();
+            if (latestPopup != null && latestPopup != prevPopup && latestPopup.isShowing()) {
+                onSleepSheetOpened(null, latestPopup);
+                return;
+            }
+
+            // If oldDialog is still showing:
+            // - If it still has window focus -> YouTube swapped Sleep timer content in-place -> reveal it!
+            // - If it lost window focus -> another modal sheet opened on top of it -> dismiss oldDialog quietly!
+            if (prevDlg != null && prevDlg.isShowing()) {
+                Window w = prevDlg.getWindow();
+                View decor = (w != null) ? w.getDecorView() : null;
+                boolean stillTopFocused = (decor == null || decor.hasWindowFocus());
+                if (stillTopFocused) {
+                    finishNavigationAndReveal(prevDlg, null);
+                } else {
+                    cancelPendingNavigation(false);
+                    dismissQuietly(prevDlg);
+                    clearCloakedDialogRef(prevDlg);
+                }
+                return;
+            }
+
+            if (prevPopup != null && prevPopup.isShowing()) {
+                finishNavigationAndReveal(null, prevPopup);
+                return;
+            }
+
+            // Old Settings sheet already dismissed itself and the Sleep timer sheet is open.
+            cancelPendingNavigation(false);
+        };
+        MAIN_HANDLER.postDelayed(activeSettleRunnable, SLEEP_SHEET_SETTLE_DELAY_MS);
+    }
+
+    private static void onSleepSheetOpened(@Nullable Dialog newDialog, @Nullable PopupWindow newPopup) {
+        Dialog oldCloakedDialog = cloakedDialogRef.get();
+        PopupWindow oldCloakedPopup = cloakedPopupRef.get();
+        cancelPendingNavigation(false);
+
+        if (newDialog != null) {
+            revealDialog(newDialog);
+        }
+        if (newPopup != null) {
+            revealPopupWindow(newPopup);
+        }
+
+        // Dismiss the old intermediate Settings flyout if it is still lingering behind the new Sleep timer sheet.
+        if (oldCloakedDialog != null && oldCloakedDialog != newDialog) {
+            if (oldCloakedDialog.isShowing()) {
+                dismissQuietly(oldCloakedDialog);
+            }
+            clearCloakedDialogRef(oldCloakedDialog);
+        }
+        if (oldCloakedPopup != null && oldCloakedPopup != newPopup) {
+            if (oldCloakedPopup.isShowing()) {
+                dismissQuietly(oldCloakedPopup);
+            }
+            clearCloakedPopupRef(oldCloakedPopup);
+        }
+    }
+
+    private static void ensureTapHandlerReflectionResolved(Class<?> handlerClass) {
+        if (cachedTapHandlerClass == handlerClass && cachedTapInvokeMethod != null) {
+            return;
+        }
+        synchronized (YouTubeSleepTimerHelper.class) {
+            if (cachedTapHandlerClass == handlerClass && cachedTapInvokeMethod != null) {
+                return;
+            }
+            Method tapMethod = null;
+            Field holderField = null;
+            Method holderGetter = null;
+            boolean directCmdField = false;
+
+            Class<?> cur = handlerClass;
+            while (cur != null && cur != Object.class && tapMethod == null) {
+                for (Method m : cur.getDeclaredMethods()) {
+                    if (m.getReturnType() != void.class) {
+                        continue;
+                    }
+                    Class<?>[] params = m.getParameterTypes();
+                    if (params.length == 3
+                            && params[0] == View.class
+                            && params[2] == MotionEvent.class) {
+                        m.setAccessible(true);
+                        tapMethod = m;
+                        break;
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+
+            cur = handlerClass;
+            while (cur != null && cur != Object.class && holderField == null) {
+                for (Field f : cur.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> ft = f.getType();
+                    if (ft.isPrimitive() || ft == String.class) {
+                        continue;
+                    }
+                    if (isElementsCommandClass(ft)) {
+                        f.setAccessible(true);
+                        holderField = f;
+                        directCmdField = true;
+                        break;
+                    }
+                    Method getter = findElementsCommandGetter(ft);
+                    if (getter != null) {
+                        f.setAccessible(true);
+                        holderField = f;
+                        holderGetter = getter;
+                        directCmdField = false;
+                        break;
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+
+            cachedTapInvokeMethod = tapMethod;
+            cachedCommandHolderField = holderField;
+            cachedCommandHolderGetter = holderGetter;
+            cachedCommandFieldIsDirect = directCmdField;
+            cachedTapHandlerClass = handlerClass;
+        }
+    }
+
+    private static boolean isElementsCommandClass(Class<?> cls) {
+        String name = cls.getName();
+        return name.endsWith("CommandOuterClass$Command")
+                || name.equals("com.google.protos.youtube.elements.CommandOuterClass$Command");
+    }
+
+    @Nullable
+    private static Method findElementsCommandGetter(Class<?> holderType) {
+        try {
+            for (Method m : holderType.getDeclaredMethods()) {
+                if (m.getParameterTypes().length == 0
+                        && !Modifier.isStatic(m.getModifiers())
+                        && isElementsCommandClass(m.getReturnType())) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            }
+            for (Method m : holderType.getMethods()) {
+                if (m.getParameterTypes().length == 0
+                        && !Modifier.isStatic(m.getModifiers())
+                        && isElementsCommandClass(m.getReturnType())) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    @Nullable
+    private static byte[] extractTapHandlerCommandBytes(Object tapHandler) {
+        try {
+            ensureTapHandlerReflectionResolved(tapHandler.getClass());
+            Field field = cachedCommandHolderField;
+            if (field == null) {
+                return null;
+            }
+            Object holderOrCmd = field.get(tapHandler);
+            if (holderOrCmd == null) {
+                return null;
+            }
+            Object commandObj;
+            if (cachedCommandFieldIsDirect) {
+                commandObj = holderOrCmd;
+            } else {
+                Method getter = cachedCommandHolderGetter;
+                if (getter == null) {
+                    return null;
+                }
+                commandObj = getter.invoke(holderOrCmd);
+            }
+            if (commandObj == null) {
+                return null;
+            }
+            return serializeCommand(commandObj);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean invokeElementsTapHandler(Object tapHandler, @Nullable View fallbackAnchor) {
+        try {
+            ensureTapHandlerReflectionResolved(tapHandler.getClass());
+            Method tapMethod = cachedTapInvokeMethod;
+            if (tapMethod == null) {
+                return false;
+            }
+            try {
+                tapMethod.invoke(tapHandler, null, null, null);
+                return true;
+            } catch (Throwable firstErr) {
+                // Retry with an attached anchor view in case a target YouTube build dereferences view.
+                View anchor = (fallbackAnchor != null && fallbackAnchor.isAttachedToWindow())
+                        ? fallbackAnchor
+                        : lastPlayerSourceButtonRef.get();
+                if (anchor != null) {
+                    tapMethod.invoke(tapHandler, anchor, null, null);
+                    return true;
+                }
+                return false;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isSleepTimerCommandBytes(byte[] bytes) {
+        return containsAsciiBytes(bytes, SLEEP_TIMER_SHEET_TOKEN)
+                || containsAsciiBytesIgnoreCase(bytes, SLEEP_TIMER_GENERIC_TOKEN);
+    }
+
+    private static boolean isAdditionalSettingsCommandBytes(byte[] bytes) {
+        return containsExactBytes(bytes, ADDITIONAL_SETTINGS_FIELD_TAG)
+                || containsAsciiBytesIgnoreCase(bytes, ADDITIONAL_SETTINGS_TOKEN);
+    }
+
+    // -------------------------------------------------------------------------
+    // Dialog & PopupWindow cloaking + clean reveal/dismiss
     // -------------------------------------------------------------------------
 
     private static void cloakDialog(@Nullable Dialog dialog) {
@@ -701,8 +1177,9 @@ public final class YouTubeSleepTimerHelper {
         }
         try {
             Dialog prev = cloakedDialogRef.get();
-            if (prev != null && prev != dialog) {
-                revealDialog(prev);
+            if (prev != null && prev != dialog && prev.isShowing()) {
+                // Previous Settings sheet replaced by submenu sheet: dismiss silently.
+                dismissQuietly(prev);
             }
             cloakedDialogRef = new WeakReference<>(dialog);
             Window w = dialog.getWindow();
@@ -716,6 +1193,24 @@ public final class YouTubeSleepTimerHelper {
                 if (decor != null) {
                     decor.setAlpha(0f);
                 }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void cloakPopupWindow(@Nullable PopupWindow popup) {
+        if (popup == null) {
+            return;
+        }
+        try {
+            PopupWindow prev = cloakedPopupRef.get();
+            if (prev != null && prev != popup && prev.isShowing()) {
+                dismissQuietly(prev);
+            }
+            cloakedPopupRef = new WeakReference<>(popup);
+            View content = popup.getContentView();
+            if (content != null) {
+                content.setAlpha(0f);
             }
         } catch (Throwable ignored) {
         }
@@ -740,131 +1235,206 @@ public final class YouTubeSleepTimerHelper {
             }
         } catch (Throwable ignored) {
         } finally {
-            if (cloakedDialogRef.get() == dialog) {
-                cloakedDialogRef = new WeakReference<>(null);
-                savedDimAmount = -1f;
-            }
+            clearCloakedDialogRef(dialog);
         }
     }
 
-    private static void finishNavigationAndReveal(@Nullable Dialog preferredDialog) {
-        Dialog cloaked = cloakedDialogRef.get();
-        cancelPendingNavigation(false);
-        if (cloaked != null) {
-            revealDialog(cloaked);
+    private static void revealPopupWindow(@Nullable PopupWindow popup) {
+        if (popup == null) {
+            return;
         }
-        if (preferredDialog != null && preferredDialog != cloaked) {
+        try {
+            View content = popup.getContentView();
+            if (content != null && content.getAlpha() < 1f) {
+                content.setAlpha(1f);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            clearCloakedPopupRef(popup);
+        }
+    }
+
+    private static void clearCloakedDialogRef(@Nullable Dialog dialog) {
+        if (cloakedDialogRef.get() == dialog) {
+            cloakedDialogRef = new WeakReference<>(null);
+            savedDimAmount = -1f;
+        }
+    }
+
+    private static void clearCloakedPopupRef(@Nullable PopupWindow popup) {
+        if (cloakedPopupRef.get() == popup) {
+            cloakedPopupRef = new WeakReference<>(null);
+        }
+    }
+
+    private static void dismissQuietly(@Nullable Dialog dialog) {
+        if (dialog == null) {
+            return;
+        }
+        try {
+            dialog.dismiss();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void dismissQuietly(@Nullable PopupWindow popup) {
+        if (popup == null) {
+            return;
+        }
+        try {
+            popup.dismiss();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void finishNavigationAndReveal(
+            @Nullable Dialog preferredDialog,
+            @Nullable PopupWindow preferredPopup
+    ) {
+        Dialog cloakedDlg = cloakedDialogRef.get();
+        PopupWindow cloakedPopup = cloakedPopupRef.get();
+        cancelPendingNavigation(false);
+        if (cloakedDlg != null) {
+            revealDialog(cloakedDlg);
+        }
+        if (preferredDialog != null && preferredDialog != cloakedDlg) {
             revealDialog(preferredDialog);
+        }
+        if (cloakedPopup != null) {
+            revealPopupWindow(cloakedPopup);
+        }
+        if (preferredPopup != null && preferredPopup != cloakedPopup) {
+            revealPopupWindow(preferredPopup);
+        }
+    }
+
+    private static void stopActiveSheetPoll() {
+        if (activePollRunnable != null) {
+            MAIN_HANDLER.removeCallbacks(activePollRunnable);
+            activePollRunnable = null;
         }
     }
 
     private static void cancelPendingNavigation(boolean revealCloaked) {
         navState = STATE_IDLE;
-        if (activePollRunnable != null) {
-            MAIN_HANDLER.removeCallbacks(activePollRunnable);
-            activePollRunnable = null;
-        }
+        stopActiveSheetPoll();
+        cancelAdditionalSettingsTimer();
         if (activeTimeoutRunnable != null) {
             MAIN_HANDLER.removeCallbacks(activeTimeoutRunnable);
             activeTimeoutRunnable = null;
         }
+        if (activeSettleRunnable != null) {
+            MAIN_HANDLER.removeCallbacks(activeSettleRunnable);
+            activeSettleRunnable = null;
+        }
         if (revealCloaked) {
-            Dialog cloaked = cloakedDialogRef.get();
-            if (cloaked != null) {
-                revealDialog(cloaked);
+            Dialog cloakedDlg = cloakedDialogRef.get();
+            if (cloakedDlg != null) {
+                revealDialog(cloakedDlg);
+            }
+            PopupWindow cloakedPopup = cloakedPopupRef.get();
+            if (cloakedPopup != null) {
+                revealPopupWindow(cloakedPopup);
             }
         }
     }
 
-    private static void scheduleSheetPoll(final Dialog dialog) {
-        if (activePollRunnable != null) {
-            MAIN_HANDLER.removeCallbacks(activePollRunnable);
-        }
+    // -------------------------------------------------------------------------
+    // Strategy 3: Upgraded View-Tree fallback (createAccessibilityNodeInfo + Provider + Drawables)
+    // -------------------------------------------------------------------------
+
+    private static void scheduleSheetPoll(@Nullable final Dialog dialog, @Nullable final PopupWindow popup) {
+        stopActiveSheetPoll();
         final WeakReference<Dialog> dialogRef = new WeakReference<>(dialog);
+        final WeakReference<PopupWindow> popupRef = new WeakReference<>(popup);
         activePollRunnable = new Runnable() {
             @Override
             public void run() {
-                if (navState == STATE_IDLE) {
+                if (navState == STATE_IDLE || navState == STATE_WAITING_FOR_SLEEP_SHEET) {
                     return;
                 }
                 if (SystemClock.uptimeMillis() - navStartMs > NAV_HARD_TIMEOUT_MS) {
-                    finishNavigationAndReveal(dialogRef.get());
+                    finishNavigationAndReveal(dialogRef.get(), popupRef.get());
                     return;
                 }
                 Dialog dlg = dialogRef.get();
-                if (dlg == null) {
-                    finishNavigationAndReveal(null);
+                PopupWindow pw = popupRef.get();
+                View root = null;
+                if (dlg != null) {
+                    Window w = dlg.getWindow();
+                    root = (w != null) ? w.getDecorView() : null;
+                } else if (pw != null) {
+                    root = pw.getContentView();
+                } else {
+                    finishNavigationAndReveal(null, null);
                     return;
                 }
-                Window w = dlg.getWindow();
-                View decor = (w != null) ? w.getDecorView() : null;
-                if (decor == null) {
+
+                if (root == null) {
                     MAIN_HANDLER.postDelayed(this, NAV_POLL_INTERVAL_MS);
                     return;
                 }
 
-                // Re-enforce alpha 0 on first few frames in case BottomSheetDialog animates alpha in.
-                if (navState != STATE_WAITING_FOR_SLEEP_SHEET && decor.getAlpha() > 0f) {
-                    decor.setAlpha(0f);
-                }
-
-                if (navState == STATE_WAITING_FOR_SLEEP_SHEET) {
-                    View clickedRow = clickedSleepRowRef.get();
-                    long elapsed = SystemClock.uptimeMillis() - sleepRowClickedAtMs;
-                    boolean rowGone = (clickedRow == null || !clickedRow.isAttachedToWindow() || !clickedRow.isShown());
-                    if (rowGone || elapsed >= 180L) {
-                        finishNavigationAndReveal(dlg);
-                        return;
-                    }
-                    MAIN_HANDLER.postDelayed(this, NAV_POLL_INTERVAL_MS);
-                    return;
+                // Keep intermediate Settings sheet invisible while scanning.
+                if (root.getAlpha() > 0f) {
+                    root.setAlpha(0f);
                 }
 
                 navPollCount++;
-                List<RowMatch> rows = collectVisibleMenuRows(decor);
 
-                // Priority 1: Look for the "Sleep timer" row across the entire visible sheet.
-                View sleepTimerRow = findMatchingRow(rows, sleepTimerLabels);
-                if (sleepTimerRow != null) {
-                    armSleepTimerCommandCapture();
-                    clickedSleepRowRef = new WeakReference<>(sleepTimerRow);
-                    sleepRowClickedAtMs = SystemClock.uptimeMillis();
+                // 1. Try Android's fast native recursive findViewsWithText first.
+                RowTarget sleepTarget = findRowByAndroidFindViewsWithText(root, sleepTimerLabels);
+                if (sleepTarget == null) {
+                    List<RowMatch> rows = collectVisibleMenuRows(root);
+                    sleepTarget = findMatchingRow(rows, sleepTimerLabels);
+
+                    if (sleepTarget == null
+                            && navState == STATE_LOOKING_FOR_SLEEP_OR_MORE
+                            && !additionalSettingsTriggered
+                            && (rows.size() >= 2 || navPollCount >= 3)) {
+                        RowTarget moreTarget = findRowByAndroidFindViewsWithText(root, additionalSettingsLabels);
+                        if (moreTarget == null) {
+                            moreTarget = findMatchingRow(rows, additionalSettingsLabels);
+                        }
+                        if (moreTarget != null) {
+                            additionalSettingsTriggered = true;
+                            scrolledSheetOnce = false;
+                            navPollCount = 0;
+                            cancelAdditionalSettingsTimer();
+                            navState = STATE_LOOKING_FOR_SLEEP_IN_SUBMENU;
+                            clickRowTarget(moreTarget);
+                            MAIN_HANDLER.postDelayed(this, 60L);
+                            return;
+                        }
+                    }
+
+                    if (sleepTarget == null && !scrolledSheetOnce && navPollCount >= 4 && !rows.isEmpty()) {
+                        if (scrollFirstScrollableContainerDown(root)) {
+                            scrolledSheetOnce = true;
+                            MAIN_HANDLER.postDelayed(this, 60L);
+                            return;
+                        }
+                    }
+                }
+
+                if (sleepTarget != null && !sleepTimerTriggered) {
+                    sleepTimerTriggered = true;
                     navState = STATE_WAITING_FOR_SLEEP_SHEET;
-                    clickMenuRow(sleepTimerRow);
-                    MAIN_HANDLER.postDelayed(this, 60L);
+                    sleepActionTriggeredAtMs = SystemClock.uptimeMillis();
+                    clickedSleepRowRef = new WeakReference<>(sleepTarget.view);
+                    cancelAdditionalSettingsTimer();
+                    stopActiveSheetPoll();
+                    armSleepTimerCommandCapture();
+                    long beforeEventMs = lastFlyoutEventMs;
+                    clickRowTarget(sleepTarget);
+                    scheduleSleepSheetSettleCheck(dlg, pw, beforeEventMs);
                     return;
-                }
-
-                // Priority 2: Wait until at least 3 menu rows are bound before clicking Additional settings
-                // so we never miss a Sleep timer row still binding on frame 1.
-                if (navState == STATE_LOOKING_FOR_SLEEP_OR_MORE
-                        && !clickedAdditionalSettings
-                        && (rows.size() >= 3 || navPollCount >= 4)) {
-                    View moreSettingsRow = findMatchingRow(rows, additionalSettingsLabels);
-                    if (moreSettingsRow != null) {
-                        clickedAdditionalSettings = true;
-                        scrolledSheetOnce = false;
-                        navPollCount = 0;
-                        navState = STATE_LOOKING_FOR_SLEEP_IN_SUBMENU;
-                        clickMenuRow(moreSettingsRow);
-                        MAIN_HANDLER.postDelayed(this, 70L);
-                        return;
-                    }
-                }
-
-                // Priority 3: If the sheet is scrollable and neither item was visible yet, scroll down once.
-                if (!scrolledSheetOnce && navPollCount >= 4 && !rows.isEmpty()) {
-                    if (scrollFirstScrollableContainerDown(decor)) {
-                        scrolledSheetOnce = true;
-                        MAIN_HANDLER.postDelayed(this, 70L);
-                        return;
-                    }
                 }
 
                 MAIN_HANDLER.postDelayed(this, NAV_POLL_INTERVAL_MS);
             }
         };
-        MAIN_HANDLER.postDelayed(activePollRunnable, 20L);
+        MAIN_HANDLER.postDelayed(activePollRunnable, 25L);
     }
 
     private static void armSleepTimerCommandCapture() {
@@ -879,11 +1449,55 @@ public final class YouTubeSleepTimerHelper {
     private static final class RowMatch {
         final View view;
         final String normalizedText;
+        final int virtualNodeId;
 
-        RowMatch(View view, String normalizedText) {
+        RowMatch(View view, String normalizedText, int virtualNodeId) {
             this.view = view;
             this.normalizedText = normalizedText;
+            this.virtualNodeId = virtualNodeId;
         }
+    }
+
+    private static final class RowTarget {
+        final View view;
+        final int virtualNodeId;
+
+        RowTarget(View view, int virtualNodeId) {
+            this.view = view;
+            this.virtualNodeId = virtualNodeId;
+        }
+    }
+
+    @Nullable
+    private static RowTarget findRowByAndroidFindViewsWithText(View root, List<String> targets) {
+        if (targets.isEmpty()) {
+            return null;
+        }
+        ArrayList<View> found = new ArrayList<>(4);
+        int flags = View.FIND_VIEWS_WITH_TEXT | View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION;
+        // Check the primary localized labels first (top 4 cover YouTube's own string resources + English).
+        int limit = Math.min(targets.size(), 6);
+        for (int i = 0; i < limit; i++) {
+            String query = targets.get(i);
+            if (query.isEmpty()) {
+                continue;
+            }
+            found.clear();
+            try {
+                root.findViewsWithText(found, query, flags);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            for (int j = 0; j < found.size(); j++) {
+                View candidate = found.get(j);
+                if (candidate == null || candidate.getVisibility() != View.VISIBLE) {
+                    continue;
+                }
+                View clickable = findClickableTarget(candidate);
+                return new RowTarget(clickable != null ? clickable : candidate, View.NO_ID);
+            }
+        }
+        return null;
     }
 
     private static List<RowMatch> collectVisibleMenuRows(View root) {
@@ -896,10 +1510,7 @@ public final class YouTubeSleepTimerHelper {
         if (view == null || depth > 22 || view.getVisibility() != View.VISIBLE) {
             return;
         }
-        String label = extractViewLabel(view);
-        if (!label.isEmpty()) {
-            out.add(new RowMatch(view, label));
-        }
+        extractViewLabels(view, out);
         if (view instanceof ViewGroup vg) {
             int count = vg.getChildCount();
             for (int i = 0; i < count; i++) {
@@ -909,10 +1520,13 @@ public final class YouTubeSleepTimerHelper {
     }
 
     /**
-     * Extracts text from classic TextViews, View contentDescriptions, AND Litho/Elements
-     * ComponentHost AccessibilityNodeInfo (where text is drawn directly via TextDrawable).
+     * Extracts text from:
+     * 1. Classic TextViews & View.getContentDescription()
+     * 2. View.createAccessibilityNodeInfo() (invokes AccessibilityDelegate / Litho ComponentAccessibilityDelegate!)
+     * 3. AccessibilityNodeProvider virtual nodes (Litho ExploreByTouchHelper)
+     * 4. Mounted Litho TextDrawables (fallback when accessibility metadata is absent)
      */
-    private static String extractViewLabel(View view) {
+    private static void extractViewLabels(View view, List<RowMatch> out) {
         StringBuilder sb = null;
         if (view instanceof TextView tv) {
             CharSequence t = tv.getText();
@@ -924,34 +1538,135 @@ public final class YouTubeSleepTimerHelper {
         if (!TextUtils.isEmpty(cd)) {
             sb = appendSegment(sb, cd);
         }
-        // Only query AccessibilityNodeInfo on leaf/clickable Litho/ComponentHost nodes when needed.
-        if (sb == null && (view.isClickable() || isLithoOrHostView(view))) {
+
+        // Properly invoke AccessibilityDelegate via createAccessibilityNodeInfo() on ALL visible views.
+        if (sb == null) {
             AccessibilityNodeInfo info = null;
             try {
-                info = AccessibilityNodeInfo.obtain();
-                view.onInitializeAccessibilityNodeInfo(info);
-                CharSequence infoText = info.getText();
-                if (!TextUtils.isEmpty(infoText)) {
-                    sb = appendSegment(sb, infoText);
-                }
-                CharSequence infoCd = info.getContentDescription();
-                if (!TextUtils.isEmpty(infoCd)) {
-                    sb = appendSegment(sb, infoCd);
+                info = view.createAccessibilityNodeInfo();
+                if (info != null) {
+                    CharSequence infoText = info.getText();
+                    if (!TextUtils.isEmpty(infoText)) {
+                        sb = appendSegment(sb, infoText);
+                    }
+                    CharSequence infoCd = info.getContentDescription();
+                    if (!TextUtils.isEmpty(infoCd)) {
+                        sb = appendSegment(sb, infoCd);
+                    }
                 }
             } catch (Throwable ignored) {
             } finally {
-                if (info != null) {
+                recycleQuietly(info);
+            }
+        }
+
+        // Inspect AccessibilityNodeProvider (Litho ExploreByTouchHelper virtual children).
+        if (sb == null) {
+            try {
+                AccessibilityNodeProvider provider = view.getAccessibilityNodeProvider();
+                if (provider != null) {
+                    AccessibilityNodeInfo hostInfo = null;
                     try {
-                        info.recycle();
-                    } catch (Throwable ignored) {
+                        hostInfo = provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID);
+                        if (hostInfo != null) {
+                            CharSequence t = hostInfo.getText();
+                            CharSequence d = hostInfo.getContentDescription();
+                            if (!TextUtils.isEmpty(t)) {
+                                sb = appendSegment(sb, t);
+                            }
+                            if (!TextUtils.isEmpty(d)) {
+                                sb = appendSegment(sb, d);
+                            }
+                            int childCount = Math.min(hostInfo.getChildCount(), 8);
+                            for (int vid = 0; vid < childCount; vid++) {
+                                AccessibilityNodeInfo childInfo = null;
+                                try {
+                                    childInfo = provider.createAccessibilityNodeInfo(vid);
+                                    if (childInfo != null) {
+                                        StringBuilder csb = null;
+                                        if (!TextUtils.isEmpty(childInfo.getText())) {
+                                            csb = appendSegment(csb, childInfo.getText());
+                                        }
+                                        if (!TextUtils.isEmpty(childInfo.getContentDescription())) {
+                                            csb = appendSegment(csb, childInfo.getContentDescription());
+                                        }
+                                        if (csb != null && csb.length() > 0) {
+                                            out.add(new RowMatch(
+                                                    view,
+                                                    csb.toString().trim().toLowerCase(Locale.ROOT),
+                                                    vid
+                                            ));
+                                        }
+                                    }
+                                } catch (Throwable ignored) {
+                                } finally {
+                                    recycleQuietly(childInfo);
+                                }
+                            }
+                        }
+                    } finally {
+                        recycleQuietly(hostInfo);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // Fallback: inspect Litho ComponentHost mounted TextDrawable / TextContent text.
+        if (sb == null && !(view instanceof TextView) && !(view instanceof ImageView)) {
+            CharSequence hostText = extractLithoHostDrawableText(view);
+            if (!TextUtils.isEmpty(hostText)) {
+                sb = appendSegment(sb, hostText);
+            }
+        }
+
+        if (sb != null && sb.length() > 0) {
+            out.add(new RowMatch(view, sb.toString().trim().toLowerCase(Locale.ROOT), View.NO_ID));
+        }
+    }
+
+    @Nullable
+    private static CharSequence extractLithoHostDrawableText(View view) {
+        try {
+            // Check Litho ComponentHost.getTextContent() if present (unobfuscated in some builds).
+            Method getTextContent = null;
+            try {
+                getTextContent = view.getClass().getMethod("getTextContent");
+            } catch (NoSuchMethodException ignored) {
+            }
+            if (getTextContent != null) {
+                Object tc = getTextContent.invoke(view);
+                if (tc != null) {
+                    Method getTextItems = tc.getClass().getMethod("getTextItems");
+                    Object items = getTextItems.invoke(tc);
+                    if (items instanceof List<?> list && !list.isEmpty()) {
+                        StringBuilder sb = new StringBuilder();
+                        for (Object item : list) {
+                            if (item instanceof CharSequence cs && !TextUtils.isEmpty(cs)) {
+                                if (sb.length() > 0) {
+                                    sb.append(' ');
+                                }
+                                sb.append(cs);
+                            }
+                        }
+                        if (sb.length() > 0) {
+                            return sb;
+                        }
                     }
                 }
             }
+        } catch (Throwable ignored) {
         }
-        if (sb == null || sb.length() == 0) {
-            return "";
+        return null;
+    }
+
+    private static void recycleQuietly(@Nullable AccessibilityNodeInfo info) {
+        if (info != null) {
+            try {
+                info.recycle();
+            } catch (Throwable ignored) {
+            }
         }
-        return sb.toString().trim().toLowerCase(Locale.ROOT);
     }
 
     private static StringBuilder appendSegment(@Nullable StringBuilder sb, CharSequence segment) {
@@ -964,29 +1679,27 @@ public final class YouTubeSleepTimerHelper {
         return sb;
     }
 
-    private static boolean isLithoOrHostView(View view) {
-        String name = view.getClass().getSimpleName();
-        return name.contains("Litho") || name.contains("ComponentHost") || name.contains("Elements");
-    }
-
     @Nullable
-    private static View findMatchingRow(List<RowMatch> rows, List<String> targets) {
+    private static RowTarget findMatchingRow(List<RowMatch> rows, List<String> targets) {
         if (rows.isEmpty() || targets.isEmpty()) {
             return null;
         }
-        View bestFallback = null;
+        RowTarget bestFallback = null;
         for (int i = 0; i < rows.size(); i++) {
             RowMatch row = rows.get(i);
             String text = row.normalizedText;
             for (int t = 0; t < targets.size(); t++) {
                 String target = targets.get(t);
                 if (matchesMenuLabel(text, target)) {
+                    if (row.virtualNodeId != View.NO_ID) {
+                        return new RowTarget(row.view, row.virtualNodeId);
+                    }
                     View clickable = findClickableTarget(row.view);
                     if (clickable != null) {
-                        return clickable;
+                        return new RowTarget(clickable, View.NO_ID);
                     }
                     if (bestFallback == null) {
-                        bestFallback = row.view;
+                        bestFallback = new RowTarget(row.view, View.NO_ID);
                     }
                 }
             }
@@ -998,8 +1711,6 @@ public final class YouTubeSleepTimerHelper {
         if (normalizedRowText.equals(target)) {
             return true;
         }
-        // Litho accessibility strings frequently combine title + current value, e.g.
-        // "sleep timer, off" or "sleep timer, 15 minutes" or "sleep timer off".
         if (normalizedRowText.startsWith(target)) {
             if (normalizedRowText.length() == target.length()) {
                 return true;
@@ -1027,11 +1738,24 @@ public final class YouTubeSleepTimerHelper {
         return null;
     }
 
-    private static void clickMenuRow(View target) {
+    private static void clickRowTarget(RowTarget rowTarget) {
+        View target = rowTarget.view;
         if (target == null) {
             return;
         }
         try {
+            // Case 0: Virtual AccessibilityNodeProvider action (Litho ExploreByTouchHelper).
+            if (rowTarget.virtualNodeId != View.NO_ID) {
+                AccessibilityNodeProvider provider = target.getAccessibilityNodeProvider();
+                if (provider != null && provider.performAction(
+                        rowTarget.virtualNodeId,
+                        AccessibilityNodeInfo.ACTION_CLICK,
+                        null
+                )) {
+                    return;
+                }
+            }
+
             // Case 1: Classic ListView / AdapterView row.
             View cur = target;
             for (int hops = 0; hops < 5 && cur != null; hops++) {
@@ -1170,7 +1894,7 @@ public final class YouTubeSleepTimerHelper {
     }
 
     // -------------------------------------------------------------------------
-    // CommandRouter serialization & reflection helpers
+    // Command serialization & byte-matching helpers
     // -------------------------------------------------------------------------
 
     @Nullable
@@ -1212,6 +1936,10 @@ public final class YouTubeSleepTimerHelper {
         return null;
     }
 
+    private static boolean containsExactBytes(byte[] haystack, byte[] needle) {
+        return containsAsciiBytes(haystack, needle);
+    }
+
     private static boolean containsAsciiBytes(byte[] haystack, byte[] needle) {
         int limit = haystack.length - needle.length;
         if (limit < 0) {
@@ -1229,8 +1957,29 @@ public final class YouTubeSleepTimerHelper {
         return false;
     }
 
+    private static boolean containsAsciiBytesIgnoreCase(byte[] haystack, byte[] lowerNeedle) {
+        int limit = haystack.length - lowerNeedle.length;
+        if (limit < 0) {
+            return false;
+        }
+        outer:
+        for (int i = 0; i <= limit; i++) {
+            for (int j = 0; j < lowerNeedle.length; j++) {
+                byte b = haystack[i + j];
+                if (b >= 'A' && b <= 'Z') {
+                    b = (byte) (b + 32);
+                }
+                if (b != lowerNeedle[j]) {
+                    continue outer;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     // -------------------------------------------------------------------------
-    // Localized string resolution (patch-time discovered IDs + fallbacks)
+    // Localized string resolution
     // -------------------------------------------------------------------------
 
     private static void resolveLocalizedLabelsOnce(@Nullable Context context) {
@@ -1247,7 +1996,6 @@ public final class YouTubeSleepTimerHelper {
                 Resources res = context.getResources();
                 String pkg = context.getPackageName();
 
-                // 1. Resolve YouTube's official localized string resources (works across all locales).
                 for (String resName : FALLBACK_SLEEP_TIMER_RES_NAMES) {
                     addStringByResName(res, pkg, resName, sleepSet, true);
                 }
@@ -1257,7 +2005,6 @@ public final class YouTubeSleepTimerHelper {
             } catch (Throwable ignored) {
             }
 
-            // 2. Built-in multilingual fallbacks.
             for (String s : FALLBACK_SLEEP_TIMER_LABELS) {
                 sleepSet.add(s);
             }
@@ -1358,6 +2105,7 @@ public final class YouTubeSleepTimerHelper {
                 @Override
                 public void onActivityDestroyed(@NonNull Activity act) {
                     if (currentActivityRef.get() == act) {
+                        cachedSleepTimerTapHandler = null;
                         cachedSleepTimerCommand = null;
                         cachedCommandRouterRef = new WeakReference<>(null);
                         cancelPendingNavigation(true);
@@ -1392,7 +2140,7 @@ public final class YouTubeSleepTimerHelper {
             strokePaint.setStyle(Paint.Style.STROKE);
             strokePaint.setColor(Color.WHITE);
             strokePaint.setStrokeCap(Paint.Cap.ROUND);
-            strokePaint.setStrokeJoin(Paint.Join.ROUND);
+            strokePaint.setStrokeJoin(Paint.Cap.ROUND);
         }
 
         @Override
@@ -1418,7 +2166,6 @@ public final class YouTubeSleepTimerHelper {
 
             strokePaint.setStrokeWidth(1.9f * scale);
 
-            // Crescent moon centered at (11.5, 13.0) with outer R=7.5 and inner cutout R=6.2
             moonPath.reset();
             RectF outer = new RectF(ox + 4.0f * scale, oy + 5.5f * scale, ox + 19.0f * scale, oy + 20.5f * scale);
             RectF inner = new RectF(ox + 11.36f * scale, oy + 3.01f * scale, ox + 23.76f * scale, oy + 15.41f * scale);
@@ -1427,7 +2174,6 @@ public final class YouTubeSleepTimerHelper {
             moonPath.close();
             canvas.drawPath(moonPath, strokePaint);
 
-            // Crisp "Z" in the upper-right cutout pocket
             zPath.reset();
             zPath.moveTo(ox + 15.0f * scale, oy + 4.2f * scale);
             zPath.lineTo(ox + 20.0f * scale, oy + 4.2f * scale);
