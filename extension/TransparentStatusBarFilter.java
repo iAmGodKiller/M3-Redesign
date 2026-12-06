@@ -94,6 +94,10 @@ public final class TransparentStatusBarFilter {
             Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<View> hookedSysStatusBgViews =
             Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<View> hookedClearedInsetViews =
+            Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<View> hookedSafePadViews =
+            Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<Activity> pausedActivities =
             Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -114,6 +118,7 @@ public final class TransparentStatusBarFilter {
 
     private static final class MonitorState {
         Runnable monitorRunnable;
+        Runnable pendingSettledDedupRunnable;
         WeakReference<ViewGroup> browseContainerRef = new WeakReference<>(null);
         WeakReference<View> topVisibleChildRef = new WeakReference<>(null);
         WeakReference<View> topNestedVisibleChildRef = new WeakReference<>(null);
@@ -509,6 +514,40 @@ public final class TransparentStatusBarFilter {
                             }
                         }
 
+                        if (!dirty && (!appliedSafePadPx.isEmpty() || !reclaimedSafePadPx.isEmpty())) {
+                            int sbH = resolveLiveStatusBarHeight(decor);
+                            if (sbH > 0) {
+                                for (Map.Entry<View, Integer> entry : appliedSafePadPx.entrySet()) {
+                                    View v = entry.getKey();
+                                    Integer applied = entry.getValue();
+                                    if (v == null || applied == null || applied <= 0
+                                            || !v.isAttachedToWindow() || v.getVisibility() != View.VISIBLE) {
+                                        continue;
+                                    }
+                                    int curPadTop = v.getPaddingTop();
+                                    if (curPadTop >= Math.round(sbH * 1.65f) && curPadTop >= applied + sbH / 2) {
+                                        dirty = true;
+                                        break;
+                                    }
+                                    if (v instanceof ViewGroup vg && vg.isLaidOut() && vg.getHeight() > 0
+                                            && !hasVisibleContentChild(vg, 0)) {
+                                        dirty = true;
+                                        break;
+                                    }
+                                }
+                                if (!dirty) {
+                                    for (View v : reclaimedSafePadPx.keySet()) {
+                                        if (v instanceof ViewGroup vg && v.isAttachedToWindow()
+                                                && v.getVisibility() == View.VISIBLE
+                                                && hasVisibleContentChild(vg, 0)) {
+                                            dirty = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if (dirty) {
                             applyWindowEdgeToEdge(win, decor, contentPushedDown);
                             syncTransparentStatusBar(act, win, decor, true);
@@ -535,6 +574,10 @@ public final class TransparentStatusBarFilter {
             if (state.monitorRunnable != null) {
                 MAIN_HANDLER.removeCallbacks(state.monitorRunnable);
                 state.monitorRunnable = null;
+            }
+            if (state.pendingSettledDedupRunnable != null) {
+                decor.removeCallbacks(state.pendingSettledDedupRunnable);
+                state.pendingSettledDedupRunnable = null;
             }
             cancelPendingTransitionSyncs(state);
         } catch (Throwable ignored) {}
@@ -801,6 +844,9 @@ public final class TransparentStatusBarFilter {
             View pivotBar = (pivotBarId != 0) ? decorView.findViewById(pivotBarId) : null;
             boolean settingsLike = isSettingsLikeActivity(activity);
 
+            // 0. Reconcile any double-padded or temporarily empty shared Toolbars BEFORE clearing/transferring insets
+            reconcileEmptyOrDoublePaddedViews(statusBarH);
+
             // 1. Clear system top-inset padding/margin ONLY on mContentRoot -> android.R.id.content -> DecorView
             int sysClearedPx = clearSystemContentFrameTopInsets(decorView, statusBarH);
 
@@ -811,8 +857,17 @@ public final class TransparentStatusBarFilter {
                     settingsLike, false, false, sysClearedPx, 0
             );
 
-            // 3. Keep O(1) foreground monitor synced to the active browse container & top bar
+            // 3. Deduplicate Search bar stacked status-bar insets once layout coordinates are settled
             MonitorState state = getMonitorState(decorView);
+            if (!settingsLike) {
+                if (!passLayoutMutated) {
+                    deduplicateSearchBarTopInset(decorView, playerPage, screenW, decorTop, statusBarH);
+                } else {
+                    scheduleOneShotSettledDedup(activity, decorView, state);
+                }
+            }
+
+            // 4. Keep O(1) foreground monitor synced to the active browse container & top bar
             state.cachedTopBarRef = new WeakReference<>(currentPassTopBar);
             state.lastScanHadTopBar = (currentPassTopBar != null);
             watchBrowseContainer(activity, window, decorView, playerPage, pivotBar);
@@ -821,6 +876,37 @@ public final class TransparentStatusBarFilter {
         } finally {
             currentPassTopBar = null;
         }
+    }
+
+    private static void scheduleOneShotSettledDedup(
+            Activity activity, final View decorView, final MonitorState state
+    ) {
+        if (state.pendingSettledDedupRunnable != null) {
+            decorView.removeCallbacks(state.pendingSettledDedupRunnable);
+        }
+        final WeakReference<Activity> actRef = new WeakReference<>(activity);
+        Runnable r = () -> {
+            state.pendingSettledDedupRunnable = null;
+            Activity act = actRef.get();
+            if (act == null || act.isFinishing() || act.isDestroyed()
+                    || pausedActivities.contains(act) || !decorView.isAttachedToWindow()) {
+                return;
+            }
+            try {
+                int sbH = resolveLiveStatusBarHeight(decorView);
+                int screenW = decorView.getWidth() > 0
+                        ? decorView.getWidth()
+                        : Resources.getSystem().getDisplayMetrics().widthPixels;
+                if (sbH <= 0 || screenW <= 0) return;
+                decorView.getLocationOnScreen(tmpLoc);
+                int dTop = tmpLoc[1];
+                View pPage = (playerPageId != 0) ? decorView.findViewById(playerPageId) : null;
+                reconcileEmptyOrDoublePaddedViews(sbH);
+                deduplicateSearchBarTopInset(decorView, pPage, screenW, dTop, sbH);
+            } catch (Throwable ignored) {}
+        };
+        state.pendingSettledDedupRunnable = r;
+        decorView.post(r);
     }
 
     @Nullable
@@ -1118,6 +1204,7 @@ public final class TransparentStatusBarFilter {
             view.setFitsSystemWindows(false);
             view.setPadding(view.getPaddingLeft(), 0, view.getPaddingRight(), view.getPaddingBottom());
             clearedBrowseTopInsetViews.add(view);
+            attachClearedInsetGuard(view, maxTol);
             cleared += padTop;
             passLayoutMutated = true;
         }
@@ -1127,10 +1214,48 @@ public final class TransparentStatusBarFilter {
             mlp.topMargin = 0;
             view.setLayoutParams(mlp);
             clearedBrowseTopInsetViews.add(view);
+            attachClearedInsetGuard(view, maxTol);
             cleared += mTop;
             passLayoutMutated = true;
         }
         return cleared;
+    }
+
+    /**
+     * Immediately zeroes re-applied status-bar top insets on a cleared browse container (e.g., when
+     * IME/keyboard opens on Search and Android re-dispatches WindowInsets) so a double-height gap
+     * never flashes for 650ms. Burst-capped per 500ms window to guarantee zero layout loops.
+     */
+    private static void attachClearedInsetGuard(View view, final int maxTol) {
+        if (!hookedClearedInsetViews.add(view)) return;
+        final long[] windowStartMs = {0L};
+        final int[] burstCount = {0};
+        view.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> {
+            try {
+                int pTop = v.getPaddingTop();
+                boolean hasPad = pTop > 0 && pTop <= maxTol;
+                boolean hasMargin = v.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp
+                        && mlp.topMargin > 0 && mlp.topMargin <= maxTol;
+                if (!hasPad && !hasMargin) return;
+
+                long now = SystemClock.uptimeMillis();
+                if (now - windowStartMs[0] > 500L) {
+                    windowStartMs[0] = now;
+                    burstCount[0] = 0;
+                }
+                if (burstCount[0] >= 4) return;
+                burstCount[0]++;
+
+                if (hasPad) {
+                    v.setFitsSystemWindows(false);
+                    v.setPadding(v.getPaddingLeft(), 0, v.getPaddingRight(), v.getPaddingBottom());
+                }
+                if (hasMargin && v.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp2) {
+                    mlp2.topMargin = 0;
+                    v.setLayoutParams(mlp2);
+                }
+            } catch (Throwable ignored) {}
+        });
     }
 
     private static void unclipContainer(View view, boolean preserveViewPagerChildrenClip) {
@@ -1226,7 +1351,33 @@ public final class TransparentStatusBarFilter {
         reclaimedSafePadAdjustedHeight.remove(padTarget);
         appliedSafePadPx.put(padTarget, needed);
         appliedSafePadAdjustedHeight.put(padTarget, adjustedHeight);
+        attachSafePadGuard(padTarget);
         passLayoutMutated = true;
+    }
+
+    /**
+     * Immediately reverts our added top padding if YouTube Music's own WindowInsets listener stacks
+     * a second status-bar inset on top of ours, preventing a visible 2x status-bar gap flash.
+     */
+    private static void attachSafePadGuard(View padTarget) {
+        if (!hookedSafePadViews.add(padTarget)) return;
+        padTarget.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> {
+            try {
+                Integer appliedObj = appliedSafePadPx.get(v);
+                if (appliedObj == null || appliedObj <= 0 || v.getVisibility() != View.VISIBLE) return;
+                int applied = appliedObj;
+                View root = v.getRootView();
+                int sbH = (root != null) ? resolveLiveStatusBarHeight(root) : applied;
+                if (sbH <= 0) sbH = applied;
+                int curPadTop = v.getPaddingTop();
+                if (curPadTop >= Math.round(sbH * 1.65f) && curPadTop >= applied + sbH / 2) {
+                    boolean adjH = Boolean.TRUE.equals(appliedSafePadAdjustedHeight.get(v));
+                    revertAppliedSafePaddingOnView(v, applied, adjH);
+                    appliedSafePadPx.remove(v);
+                    appliedSafePadAdjustedHeight.remove(v);
+                }
+            } catch (Throwable ignored) {}
+        });
     }
 
     /**
@@ -1979,9 +2130,11 @@ public final class TransparentStatusBarFilter {
     private static boolean isSearchInputBar(EditText et) {
         String name = getEntryNameLower(et);
         if (name.contains("search") || name.contains("query")) return true;
+        CharSequence hint = et.getHint();
+        if (hint != null && hint.toString().toLowerCase(Locale.US).contains("search")) return true;
         ViewParent p = et.getParent();
         int hops = 0;
-        while (p instanceof View pv && hops < 5) {
+        while (p instanceof View pv && hops < 8) {
             String pName = getEntryNameLower(pv);
             if (pName.contains("search") || pName.contains("query")) return true;
             Class<?> cls = pv.getClass();
