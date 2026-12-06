@@ -65,12 +65,9 @@ import java.util.WeakHashMap;
 public final class TransparentStatusBarFilter {
 
     private static final int MAX_TREE_DEPTH = 24;
-    private static final long CALM_RESCAN_INTERVAL_MS = 1800L;
-    private static final long MIN_DIRTY_SCAN_INTERVAL_MS = 220L;
-    private static final long SETTLED_RESCAN_DELAY_MS = 140L;
-    private static final long SCROLL_RESCAN_DEFER_MS = 300L;
-    private static final long INSET_FIGHT_WINDOW_MS = 2500L;
-    private static final int INSET_FIGHT_MAX_RETRIES = 3;
+    private static final long CALM_RESCAN_INTERVAL_MS = 1200L;
+    private static final long MIN_DIRTY_SCAN_INTERVAL_MS = 180L;
+    private static final long SETTLED_RESCAN_DELAY_MS = 100L;
     private static final int MAX_ENTRY_NAME_CACHE = 512;
 
     private static volatile boolean idsResolved = false;
@@ -78,7 +75,6 @@ public final class TransparentStatusBarFilter {
     private static int pivotBarId = 0;
 
     private static volatile boolean lifecycleRegistered = false;
-    @Nullable private static volatile Class<?> mainActivityClass = null;
 
     private static final Set<View> hookedDecorViews =
             Collections.newSetFromMap(new WeakHashMap<>());
@@ -90,8 +86,8 @@ public final class TransparentStatusBarFilter {
     private static final Map<Window, Long> lastInsetsApplyMs = new WeakHashMap<>();
     private static final Map<View, Integer> lastKnownStatusBarHeight = new WeakHashMap<>();
     private static final Map<View, Long> lastFullScanByDecor = new WeakHashMap<>();
-    private static final Map<View, Long> lastScrollEventByDecor = new WeakHashMap<>();
     private static final Map<View, Boolean> dirtyDecorViews = new WeakHashMap<>();
+    private static final Map<View, Boolean> pendingPostScanByDecor = new WeakHashMap<>();
     private static final Map<View, Runnable> pendingSettledScanByDecor = new WeakHashMap<>();
     private static final Map<View, WeakReference<View>> cachedContentByDecor = new WeakHashMap<>();
     private static final Map<View, WeakReference<View>> cachedSysStatusBgByDecor = new WeakHashMap<>();
@@ -103,9 +99,6 @@ public final class TransparentStatusBarFilter {
             Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<View> clearedBrowseTopInsetViews =
             Collections.newSetFromMap(new WeakHashMap<>());
-    private static final Set<View> abandonedInsetViews =
-            Collections.newSetFromMap(new WeakHashMap<>());
-    private static final Map<View, long[]> insetMutationStats = new WeakHashMap<>();
 
     // Orientation-aware safe top padding tracker: remembers exact px added to paddingTop (+ lp.height if fixed)
     private static final Map<View, Integer> appliedSafePadPx = new WeakHashMap<>();
@@ -138,11 +131,7 @@ public final class TransparentStatusBarFilter {
         try {
             ensureIdsResolved(anchorView.getContext());
             Activity activity = resolveActivity(anchorView.getContext());
-            if (activity == null) return;
-            if (!isSettingsLikeActivity(activity) && mainActivityClass == null) {
-                mainActivityClass = activity.getClass();
-            }
-            if (isSkippedActivity(activity)) return;
+            if (activity == null || isSkippedActivity(activity)) return;
             registerActivityLifecycle(activity);
             attachToActivity(activity);
         } catch (Throwable ignored) {}
@@ -233,14 +222,7 @@ public final class TransparentStatusBarFilter {
     }
 
     private static boolean isSkippedActivity(@Nullable Activity activity) {
-        if (activity == null || isSettingsLikeActivity(activity)) return true;
-        Class<?> mainCls = mainActivityClass;
-        return mainCls != null && activity.getClass() != mainCls;
-    }
-
-    private static boolean isActivelyScrolling(View decorView, long now) {
-        Long lastScroll = lastScrollEventByDecor.get(decorView);
-        return lastScroll != null && (now - lastScroll) < SCROLL_RESCAN_DEFER_MS;
+        return activity == null || isSettingsLikeActivity(activity);
     }
 
     private static void attachToActivity(@Nullable Activity activity) {
@@ -262,15 +244,13 @@ public final class TransparentStatusBarFilter {
         final WeakReference<Activity> actRef = new WeakReference<>(activity);
         final WeakReference<Window> winRef = new WeakReference<>(window);
 
-        decorView.getViewTreeObserver().addOnScrollChangedListener(() ->
-                lastScrollEventByDecor.put(decorView, SystemClock.uptimeMillis()));
-
         decorView.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
             Activity act = actRef.get();
             Window win = winRef.get();
             if (act == null || win == null || pausedActivities.contains(act)) return;
             try {
                 dirtyDecorViews.put(decorView, Boolean.TRUE);
+                enforceVisualScrimsPerFrame(win);
                 scheduleSettledScan(actRef, winRef, decorView);
             } catch (Throwable ignored) {}
         });
@@ -283,32 +263,51 @@ public final class TransparentStatusBarFilter {
             try {
                 applyWindowEdgeToEdge(win, decorView, true);
                 dirtyDecorViews.put(decorView, Boolean.TRUE);
-                scheduleSettledScan(actRef, winRef, decorView);
+                syncTransparentStatusBar(act, win, decorView, true);
             } catch (Throwable ignored) {}
         });
 
-        // Purely visual O(k) per-frame enforcement: keeps scrims & scrolling top-bar backgrounds
-        // transparent on every 120Hz scroll frame WITHOUT ever mutating padding/margins/layout
-        // or returning false (zero dropped frames, zero animation/scroll jitter).
+        // Purely visual O(k) per-frame enforcement + coalesced post-frame sync trigger:
+        // NEVER mutates layout inside onPreDraw and ALWAYS returns true (zero frame drops).
         decorView.getViewTreeObserver().addOnPreDrawListener(() -> {
             Activity act = actRef.get();
             Window win = winRef.get();
             if (act == null || win == null || pausedActivities.contains(act)) return true;
             try {
                 enforceVisualScrimsPerFrame(win);
+                boolean isDirty = Boolean.TRUE.equals(dirtyDecorViews.get(decorView));
+                long now = SystemClock.uptimeMillis();
+                Long lastScan = lastFullScanByDecor.get(decorView);
+                long minInterval = isDirty ? MIN_DIRTY_SCAN_INTERVAL_MS : CALM_RESCAN_INTERVAL_MS;
+                if ((lastScan == null || (now - lastScan) >= minInterval)
+                        && !Boolean.TRUE.equals(pendingPostScanByDecor.get(decorView))) {
+                    pendingPostScanByDecor.put(decorView, Boolean.TRUE);
+                    decorView.post(() -> {
+                        pendingPostScanByDecor.remove(decorView);
+                        Activity a = actRef.get();
+                        Window w = winRef.get();
+                        if (a == null || w == null || pausedActivities.contains(a)) return;
+                        try {
+                            syncTransparentStatusBar(a, w, decorView, false);
+                        } catch (Throwable ignored) {}
+                    });
+                }
             } catch (Throwable ignored) {}
             return true;
         });
 
-        decorView.post(() -> {
+        Runnable initialSync = () -> {
             Activity act = actRef.get();
             Window win = winRef.get();
-            if (act == null || win == null) return;
+            if (act == null || win == null || pausedActivities.contains(act)) return;
             try {
                 applyWindowEdgeToEdge(win, decorView, true);
                 syncTransparentStatusBar(act, win, decorView, true);
             } catch (Throwable ignored) {}
-        });
+        };
+        decorView.post(initialSync);
+        decorView.postDelayed(initialSync, 250L);
+        decorView.postDelayed(initialSync, 800L);
     }
 
     private static void scheduleSettledScan(
@@ -323,10 +322,6 @@ public final class TransparentStatusBarFilter {
             Activity act = actRef.get();
             Window win = winRef.get();
             if (act == null || win == null || pausedActivities.contains(act)) return;
-            if (isActivelyScrolling(decorView, SystemClock.uptimeMillis())) {
-                scheduleSettledScan(actRef, winRef, decorView);
-                return;
-            }
             try {
                 dirtyDecorViews.put(decorView, Boolean.TRUE);
                 syncTransparentStatusBar(act, win, decorView, true);
@@ -434,7 +429,7 @@ public final class TransparentStatusBarFilter {
         applyWindowEdgeToEdge(window, decorView, false);
         suppressDecorStatusBarOverlays(window, decorView, false);
         enforceVisualScrimsPerFrame(window);
-        if (!isActivelyScrolling(decorView, SystemClock.uptimeMillis()) && enforceClearedTopInsetsSettled()) {
+        if (enforceClearedTopInsetsSettled()) {
             passLayoutMutated = true;
         }
 
@@ -742,16 +737,8 @@ public final class TransparentStatusBarFilter {
     private static boolean enforceClearedTopInsetsSettled() {
         boolean layoutChanged = false;
         if (clearedBrowseTopInsetViews.isEmpty()) return false;
-        long now = SystemClock.uptimeMillis();
         for (View v : clearedBrowseTopInsetViews) {
-            if (v == null || !v.isAttachedToWindow() || abandonedInsetViews.contains(v)) continue;
-            boolean needsClear = v.getPaddingTop() != 0
-                    || (v.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp && mlp.topMargin > 0);
-            if (!needsClear) continue;
-            if (!recordAndAllowInsetMutation(v, now)) {
-                abandonedInsetViews.add(v);
-                continue;
-            }
+            if (v == null || !v.isAttachedToWindow()) continue;
             if (v.getPaddingTop() != 0) {
                 v.setFitsSystemWindows(false);
                 v.setPadding(v.getPaddingLeft(), 0, v.getPaddingRight(), v.getPaddingBottom());
@@ -764,16 +751,6 @@ public final class TransparentStatusBarFilter {
             }
         }
         return layoutChanged;
-    }
-
-    private static boolean recordAndAllowInsetMutation(View v, long now) {
-        long[] stats = insetMutationStats.get(v);
-        if (stats == null || (now - stats[0]) > INSET_FIGHT_WINDOW_MS) {
-            insetMutationStats.put(v, new long[]{now, 1L});
-            return true;
-        }
-        stats[1]++;
-        return stats[1] <= INSET_FIGHT_MAX_RETRIES;
     }
 
     private static int clearSystemContentFrameTopInsets(View decorView, int statusBarH) {
@@ -796,7 +773,6 @@ public final class TransparentStatusBarFilter {
     }
 
     private static int clearTopInsetOnContainer(View view, int maxTol) {
-        if (abandonedInsetViews.contains(view)) return 0;
         int cleared = 0;
         int padTop = view.getPaddingTop();
         if (padTop > 0 && padTop <= maxTol) {
