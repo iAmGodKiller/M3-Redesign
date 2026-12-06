@@ -51,18 +51,15 @@ import java.util.WeakHashMap;
  * Standalone runtime hook for YouTube Music's "Transparent status bar" patch.
  *
  * Native Android edge-to-edge architecture:
- * - Preserves REAL WindowInsets throughout the app (never lies with top = 0 at android.R.id.content),
- *   so Now Playing, Lyrics, Up Next, Search, Settings, and pinned Playlist/Podcast Toolbars ALWAYS
- *   keep their exact native top safe area below the status bar clock and camera cutout.
- * - Sets the window edge-to-edge (TRANSPARENT status bar, contrast scrim disabled, DecorView fits
- *   system windows false, cutout always) and silences android.R.id.statusBarBackground on its own
- *   layout pass for zero single-frame black flashes.
- * - Transfers any blocking status-bar-height paddingTop/topMargin on browse containers (never touching
- *   WatchWhileLayout or player_page) directly into the child Toolbar/AppBar's paddingTop so Playlist/
- *   Album/Home hero gradients start seamlessly at y = 0 with zero black status-bar gap.
- * - Distinguishes scrolling browse AppBarLayouts (Home/Explore/Library -> transparent & 100% scroll-away)
- *   from pinned detail Toolbars (Playlist/Podcast/Album/Settings -> stays at y = 0 with paddingTop =
- *   statusBarH and keeps its own native scroll-fade background so scrolled text never bleeds through).
+ * - Strictly attaches ONLY to YouTube Music's main Watch/Browse activity (never hooks Morphe
+ *   Settings / GoogleApiActivity, YouTube Music Settings, dialogs, or secondary activities).
+ * - Preserves REAL WindowInsets throughout the app so Now Playing, Lyrics, Up Next, Search, and
+ *   pinned Playlist/Podcast Toolbars keep their exact native top safe area below the status bar.
+ * - OnPreDrawListener is strictly visual-only (scrims & scrolling top-bar backgrounds) and ALWAYS
+ *   returns true — never mutating layout or dropping render frames during scroll/transitions.
+ * - Transfers blocking status-bar-height paddingTop/topMargin on browse containers (never touching
+ *   WatchWhileLayout or player_page) only when layout & scrolling settle, with a per-view circuit
+ *   breaker so Home/Explore/Library/Playlists draw seamlessly from y = 0 with zero scroll jitter.
  */
 @SuppressWarnings({"unused", "deprecation"})
 public final class TransparentStatusBarFilter {
