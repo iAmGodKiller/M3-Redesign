@@ -16,9 +16,6 @@ import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 
 private const val SLEEP_TIMER_DRAWABLE_PATH = "res/drawable/morphe_yt_sleep_timer_button.xml"
-private const val SLEEP_TIMER_STRINGS_PATH = "res/values/morphe_yt_sleep_timer_strings.xml"
-
-private val STRING_ENTRY_REGEX = Regex("""<string\s+[^>]*name="([^"]+)"[^>]*>([^<]+)</string>""")
 
 private val SLEEP_TIMER_ICON_VECTOR_XML = """
 <?xml version="1.0" encoding="utf-8"?>
@@ -111,13 +108,6 @@ private object YtSleepTimerAddOnManagerFingerprint : Fingerprint(
     parameters = listOf()
 )
 
-private fun escapeXml(value: String): String = value
-    .replace("&", "&amp;")
-    .replace("<", "&lt;")
-    .replace(">", "&gt;")
-    .replace("\"", "&quot;")
-    .replace("'", "\\'")
-
 @Suppress("unused")
 val sleepTimerPlayerButtonPatch = patch(
     name = "Sleep timer player button",
@@ -131,43 +121,6 @@ val sleepTimerPlayerButtonPatch = patch(
         val iconFile = resourceFile(SLEEP_TIMER_DRAWABLE_PATH)
         iconFile.parentFile?.mkdirs()
         iconFile.writeText(SLEEP_TIMER_ICON_VECTOR_XML)
-
-        // Discover YouTube's exact string resource names for "Sleep timer" and "Additional settings"
-        // at patch time so runtime lookup automatically uses YouTube's official translations in every locale.
-        val sleepTimerResNames = LinkedHashSet<String>()
-        val additionalSettingsResNames = LinkedHashSet<String>()
-        val stringsFile = resourceFile("res/values/strings.xml")
-        if (stringsFile.exists()) {
-            runCatching {
-                stringsFile.useLines { lines ->
-                    lines.forEach { line ->
-                        if (!line.contains("<string")) return@forEach
-                        val m = STRING_ENTRY_REGEX.find(line) ?: return@forEach
-                        val name = m.groupValues[1].trim()
-                        val value = m.groupValues[2].trim().lowercase()
-                        if (value == "sleep timer" && sleepTimerResNames.size < 8) {
-                            sleepTimerResNames.add(name)
-                        } else if ((value == "additional settings" || value == "more settings")
-                            && additionalSettingsResNames.size < 8
-                        ) {
-                            additionalSettingsResNames.add(name)
-                        }
-                    }
-                }
-            }
-        }
-
-        val stringsOut = resourceFile(SLEEP_TIMER_STRINGS_PATH)
-        stringsOut.parentFile?.mkdirs()
-        stringsOut.writeText(
-            """
-            <?xml version="1.0" encoding="utf-8"?>
-            <resources>
-                <string name="morphe_yt_sleep_timer_res_names">${escapeXml(sleepTimerResNames.joinToString(","))}</string>
-                <string name="morphe_yt_additional_settings_res_names">${escapeXml(additionalSettingsResNames.joinToString(","))}</string>
-            </resources>
-            """.trimIndent()
-        )
     }
 
     finalize {

@@ -76,10 +76,11 @@ public final class YouTubeSleepTimerHelper {
             "sleep_timer_sheet_content".getBytes(StandardCharsets.US_ASCII);
 
     private static final String[] FALLBACK_SLEEP_TIMER_RES_NAMES = {
+            "sleep_timer_content_title",
+            "sleep_timer_notification_channel_name",
             "sleep_timer",
             "sleep_timer_title",
             "sleep_timer_menu_title",
-            "sleep_timer_content_title",
             "sleep_timer_label",
             "sleep_timer_sheet_title",
             "overflow_sleep_timer",
@@ -88,8 +89,11 @@ public final class YouTubeSleepTimerHelper {
 
     private static final String[] FALLBACK_ADDITIONAL_SETTINGS_RES_NAMES = {
             "additional_settings",
+            "additional_settings_title",
+            "settings_additional_settings",
             "more_settings",
             "overflow_additional_settings",
+            "overflow_more_settings",
             "player_overflow_additional_settings",
             "player_additional_settings"
     };
@@ -1243,12 +1247,7 @@ public final class YouTubeSleepTimerHelper {
                 Resources res = context.getResources();
                 String pkg = context.getPackageName();
 
-                // 1. Exact resource names discovered at patch time from YouTube's res/values/strings.xml
-                //    (automatically translates into all 80+ languages YouTube supports).
-                addStringsFromCsvRes(res, pkg, "morphe_yt_sleep_timer_res_names", sleepSet, true);
-                addStringsFromCsvRes(res, pkg, "morphe_yt_additional_settings_res_names", moreSet, false);
-
-                // 2. Known candidate YouTube resource names.
+                // 1. Resolve YouTube's official localized string resources (works across all locales).
                 for (String resName : FALLBACK_SLEEP_TIMER_RES_NAMES) {
                     addStringByResName(res, pkg, resName, sleepSet, true);
                 }
@@ -1258,7 +1257,7 @@ public final class YouTubeSleepTimerHelper {
             } catch (Throwable ignored) {
             }
 
-            // 3. Built-in multilingual fallbacks.
+            // 2. Built-in multilingual fallbacks.
             for (String s : FALLBACK_SLEEP_TIMER_LABELS) {
                 sleepSet.add(s);
             }
@@ -1271,30 +1270,6 @@ public final class YouTubeSleepTimerHelper {
             additionalSettingsLabels.clear();
             additionalSettingsLabels.addAll(moreSet);
             stringsResolved = true;
-        }
-    }
-
-    private static void addStringsFromCsvRes(
-            Resources res,
-            String pkg,
-            String csvResName,
-            Set<String> target,
-            boolean updatePrimaryContentDesc
-    ) {
-        int csvId = res.getIdentifier(csvResName, "string", pkg);
-        if (csvId == 0) {
-            return;
-        }
-        String csv = res.getString(csvId);
-        if (TextUtils.isEmpty(csv)) {
-            return;
-        }
-        String[] names = csv.split(",");
-        for (String name : names) {
-            String trimmed = name.trim();
-            if (!trimmed.isEmpty()) {
-                addStringByResName(res, pkg, trimmed, target, updatePrimaryContentDesc);
-            }
         }
     }
 
