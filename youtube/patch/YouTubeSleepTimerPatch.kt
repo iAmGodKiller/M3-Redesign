@@ -231,7 +231,8 @@ val sleepTimerPlayerButtonPatch = patch(
             .forEach { match ->
                 match.method.apply {
                     val idx = match.instructionMatches.last().index
-                    val popupRegister = when (val insn = getInstruction(idx)) {
+                    val insn = implementation?.instructions?.elementAtOrNull(idx)
+                    val popupRegister = when (insn) {
                         is FiveRegisterInstruction -> insn.registerC
                         is RegisterRangeInstruction -> insn.startRegister
                         else -> null

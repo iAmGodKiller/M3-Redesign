@@ -1139,7 +1139,7 @@ public final class YouTubeSleepTimerHelper {
                 return false;
             }
             try {
-                tapMethod.invoke(tapHandler, null, null, null);
+                tapMethod.invoke(tapHandler, new Object[]{null, null, null});
                 return true;
             } catch (Throwable firstErr) {
                 // Retry with an attached anchor view in case a target YouTube build dereferences view.
@@ -1147,7 +1147,7 @@ public final class YouTubeSleepTimerHelper {
                         ? fallbackAnchor
                         : lastPlayerSourceButtonRef.get();
                 if (anchor != null) {
-                    tapMethod.invoke(tapHandler, anchor, null, null);
+                    tapMethod.invoke(tapHandler, new Object[]{anchor, null, null});
                     return true;
                 }
                 return false;
