@@ -207,6 +207,11 @@ final class M3NavigationViews {
         private static final int TARGET_LIBRARY = 2;
         private static final int TARGET_SEARCH = 3;
         private static final int TARGET_IDLE_MINI = 4;
+        private static final int TARGET_NATIVE_MINI = 5;
+
+        private static final int MINI_GESTURE_PENDING = 0;
+        private static final int MINI_GESTURE_HORIZONTAL = 1;
+        private static final int MINI_GESTURE_VERTICAL = 2;
 
         final RectF homeRect = new RectF();
         final RectF miniRect = new RectF();
@@ -263,7 +268,13 @@ final class M3NavigationViews {
 
         private final int touchSlop;
         private float downX, downY;
+        private long miniDownTimeMs;
         private int activeTouchTarget = TARGET_NONE;
+        private int miniGestureMode = MINI_GESTURE_PENDING;
+
+        boolean isTrackingNativeMiniTouch() {
+            return activeTouchTarget == TARGET_NATIVE_MINI;
+        }
 
         M3NavCapsulesView(Context context) {
             super(context);
@@ -447,14 +458,21 @@ final class M3NavigationViews {
         @SuppressLint("ClickableViewAccessibility")
         @Override
         public boolean onTouchEvent(MotionEvent event) {
-            if (getVisibility() != VISIBLE || !isMinimizedState) return false;
+            if (M3NavigationFilter.isForwardingMiniTouch) return false;
+            int action = event.getActionMasked();
+            if (activeTouchTarget == TARGET_NONE
+                    && (getVisibility() != VISIBLE || getAlpha() <= 0.01f || !isMinimizedState)) {
+                return false;
+            }
             float x = event.getX(), y = event.getY();
 
-            switch (event.getActionMasked()) {
+            switch (action) {
                 case MotionEvent.ACTION_DOWN:
                     downX = event.getRawX();
                     downY = event.getRawY();
+                    miniDownTimeMs = event.getDownTime();
                     activeTouchTarget = TARGET_NONE;
+                    miniGestureMode = MINI_GESTURE_PENDING;
                     if (searchAlpha > 0.35f && searchRect.contains(x, y)) {
                         activeTouchTarget = TARGET_SEARCH;
                         return true;
@@ -462,22 +480,60 @@ final class M3NavigationViews {
                     if (barAlpha > 0.35f) {
                         if (homeRect.contains(x, y)) { activeTouchTarget = TARGET_HOME; return true; }
                         if (libRect.contains(x, y)) { activeTouchTarget = TARGET_LIBRARY; return true; }
-                        if (!nativeMiniVisible && miniRect.contains(x, y)) {
-                            activeTouchTarget = TARGET_IDLE_MINI;
+                        if (miniRect.contains(x, y)) {
+                            activeTouchTarget = nativeMiniVisible ? TARGET_NATIVE_MINI : TARGET_IDLE_MINI;
                             return true;
                         }
                     }
                     return false;
 
                 case MotionEvent.ACTION_MOVE:
+                    if (activeTouchTarget == TARGET_NATIVE_MINI) {
+                        float dx = event.getRawX() - downX;
+                        float dy = event.getRawY() - downY;
+                        if (miniGestureMode == MINI_GESTURE_PENDING) {
+                            if (Math.abs(dx) > touchSlop && Math.abs(dx) > Math.abs(dy)) {
+                                miniGestureMode = MINI_GESTURE_HORIZONTAL;
+                                M3NavigationFilter.dispatchNativeMiniHorizontalSwipe(
+                                        event, miniDownTimeMs, downX, downY, true);
+                            } else if (Math.abs(dy) > touchSlop && Math.abs(dy) >= Math.abs(dx)) {
+                                miniGestureMode = MINI_GESTURE_VERTICAL;
+                                M3NavigationFilter.dispatchNativeMiniVerticalDrag(
+                                        event, miniDownTimeMs, downX, downY, true);
+                            }
+                        } else if (miniGestureMode == MINI_GESTURE_HORIZONTAL) {
+                            M3NavigationFilter.dispatchNativeMiniHorizontalSwipe(
+                                    event, miniDownTimeMs, downX, downY, false);
+                        } else if (miniGestureMode == MINI_GESTURE_VERTICAL) {
+                            M3NavigationFilter.dispatchNativeMiniVerticalDrag(
+                                    event, miniDownTimeMs, downX, downY, false);
+                        }
+                        return true;
+                    }
                     return activeTouchTarget != TARGET_NONE;
 
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     int target = activeTouchTarget;
+                    int gesture = miniGestureMode;
                     activeTouchTarget = TARGET_NONE;
+                    miniGestureMode = MINI_GESTURE_PENDING;
                     if (target == TARGET_NONE) return false;
-                    boolean isTap = event.getActionMasked() == MotionEvent.ACTION_UP
+                    if (target == TARGET_NATIVE_MINI) {
+                        if (gesture == MINI_GESTURE_HORIZONTAL) {
+                            M3NavigationFilter.dispatchNativeMiniHorizontalSwipe(
+                                    event, miniDownTimeMs, downX, downY, false);
+                        } else if (gesture == MINI_GESTURE_VERTICAL) {
+                            M3NavigationFilter.dispatchNativeMiniVerticalDrag(
+                                    event, miniDownTimeMs, downX, downY, false);
+                        } else if (action == MotionEvent.ACTION_UP) {
+                            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                            M3NavigationFilter.handleNativeMiniTap(event.getRawX(), event.getRawY());
+                        }
+                        M3NavigationFilter.resetNativeMiniGestureState();
+                        return true;
+                    }
+                    boolean isTap = action == MotionEvent.ACTION_UP
                             && Math.hypot(event.getRawX() - downX, event.getRawY() - downY) < touchSlop * 1.5f;
                     if (isTap) {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
