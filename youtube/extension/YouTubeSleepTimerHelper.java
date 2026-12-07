@@ -2140,7 +2140,7 @@ public final class YouTubeSleepTimerHelper {
             strokePaint.setStyle(Paint.Style.STROKE);
             strokePaint.setColor(Color.WHITE);
             strokePaint.setStrokeCap(Paint.Cap.ROUND);
-            strokePaint.setStrokeJoin(Paint.Cap.ROUND);
+            strokePaint.setStrokeJoin(Paint.Join.ROUND);
         }
 
         @Override
