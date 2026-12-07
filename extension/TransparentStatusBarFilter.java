@@ -23,6 +23,7 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -117,6 +118,8 @@ public final class TransparentStatusBarFilter {
     private static final Set<View> clearedScrollingTopBarBgViews =
             Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<View> collapsedSpacers =
+            Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<View> insetRefreshedAppBars =
             Collections.newSetFromMap(new WeakHashMap<>());
 
     // Idempotent safe top padding state (records original basePadTop & baseLpHeight once)
@@ -311,7 +314,7 @@ public final class TransparentStatusBarFilter {
         if (activity == null || isNonMainActivity(activity)) return false;
         if (activity == trackedMusicActivityRef.get()) return true;
         String name = activity.getClass().getName();
-        return name.endsWith(".MusicActivity");
+        return name.endsWith(".MusicActivity") || name.contains("MusicActivity");
     }
 
     private static boolean isTrackedMusicWindow(@Nullable Window window) {
@@ -691,12 +694,13 @@ public final class TransparentStatusBarFilter {
             return restoreTopInset(res, insets);
         }
 
-        // 2. CoordinatorLayout: let delegate run so behaviors get insets, clear any canvas
-        //    status-bar background & paddingTop, and forward real top inset to AppBar/Toolbar.
+        // 2. CoordinatorLayout: pass top=0 to CoordinatorLayout itself so mLastInsets.top == 0
+        //    (preventing mStatusBarBackground drawing AND preventing ScrollingViewBehavior from
+        //    shrinking #app:id/browse_content by statusBarH), while restoring topInset for children.
         if (isSubclassOf(cls, "CoordinatorLayout")) {
             clearCanvasStatusBarScrims(v, false, false);
             unclipContainer(v, true);
-            WindowInsets res = delegate.onApplyWindowInsets(v, insets);
+            WindowInsets res = delegate.onApplyWindowInsets(v, stripTopInset(insets));
             clearCanvasStatusBarScrims(v, false, false);
             zeroTopInsetOnView(v, topInset);
             return restoreTopInset(res, insets);
@@ -718,18 +722,27 @@ public final class TransparentStatusBarFilter {
             return restoreTopInset(res, insets);
         }
 
-        // 4. AppBarLayout:
-        //    - Scrolling browse AppBarLayout (Home/Explore/Library): strip AppBarLayout's own
-        //      top inset so MDC totalScrollRange stays 100%, and forward real top to Toolbar child.
-        //    - Pinned/collapsing AppBarLayout (Playlist/Podcast/Album/Search): apply at most ONCE
-        //      and consume top for children so inner Toolbar/Search box can never double-stack.
+        // 4. AppBarLayout (#app:id/app_bar):
+        //    - Non-CollapsingToolbarLayout AppBarLayout (Home, Explore, Library, Playlists, Albums):
+        //      Strip top inset from AppBarLayout itself so AppBarLayout.mLastInsets.top == 0,
+        //      mStatusBarForeground is never drawn, and totalScrollRange includes the full status bar
+        //      height (allowing #app:id/browse_content to grow to full screenH and scroll to y = 0).
+        //      Transfer exactly 1x statusBarH onto the first visible child (#app:id/toolbar) and
+        //      consume top for descendants so nothing inside AppBarLayout can double-stack.
+        //    - CollapsingToolbarLayout AppBarLayout: let it keep 1x inset and consume top.
         if (isSubclassOf(cls, "AppBarLayout")) {
             clearCanvasStatusBarScrims(v, true, false);
             unclipContainer(v, false);
-            if (v instanceof ViewGroup vg && isScrollingBrowseAppBar(vg, topInset)) {
+            if (v instanceof ViewGroup vg && !hasDirectCollapsingToolbarChild(vg)) {
+                insetRefreshedAppBars.add(v);
                 WindowInsets res = delegate.onApplyWindowInsets(v, stripTopInset(insets));
                 zeroTopInsetOnView(v, topInset);
-                return restoreTopInset(res, insets);
+                clearScrollingTopBarBackground(v);
+                applyAppBarFirstChildSafeInset(vg, topInset, minSb);
+                if (hasMainBrowseHeaderChild(vg)) {
+                    clearMainBrowseAppBarChildBackgrounds(vg);
+                }
+                return stripTopInset(res);
             }
             if (hasAncestorTopInsetBelowWatchWhile(v, topInset)) {
                 WindowInsets res = delegate.onApplyWindowInsets(v, stripTopInset(insets));
@@ -1262,7 +1275,9 @@ public final class TransparentStatusBarFilter {
 
     private static boolean handleAppBarLayout(ViewGroup appBar, int statusBarH) {
         boolean mutated = false;
+        int minSb = minStatusBarPx(statusBarH);
         unclipContainer(appBar, false);
+        clearCanvasStatusBarScrims(appBar, true, false);
 
         // Collapse any pure status-bar spacer child inside AppBarLayout
         for (int i = 0; i < appBar.getChildCount(); i++) {
@@ -1273,33 +1288,33 @@ public final class TransparentStatusBarFilter {
             }
         }
 
-        boolean scrollingBrowse = isScrollingBrowseAppBar(appBar, statusBarH);
-        if (scrollingBrowse) {
+        if (!hasDirectCollapsingToolbarChild(appBar)) {
             if (zeroTopInsetOnView(appBar, statusBarH)) {
                 mutated = true;
             }
             clearScrollingTopBarBackground(appBar);
-            for (int i = 0; i < appBar.getChildCount(); i++) {
-                View child = appBar.getChildAt(i);
-                if (child == null || child.getVisibility() == View.GONE) continue;
-                String resName = getEntryNameLower(child);
-                if (!isProtectedTopSurface(child, resName, appBar.getWidth())) {
-                    clearScrollingTopBarBackground(child);
+            if (applyAppBarFirstChildSafeInset(appBar, statusBarH, minSb)) {
+                mutated = true;
+            }
+            if (isMainBrowseAppBar(appBar)) {
+                clearMainBrowseAppBarChildBackgrounds(appBar);
+            }
+            // If CoordinatorLayout/AppBarLayout received initial insets before our listener wrapped
+            // them, trigger a one-shot requestApplyInsets() from the parent CoordinatorLayout (or
+            // AppBarLayout) so both mLastInsets.top become 0 and browse_content expands to screenH.
+            if (insetRefreshedAppBars.add(appBar) && appBar.isAttachedToWindow()) {
+                ViewParent parent = appBar.getParent();
+                if (parent instanceof View pv && isSubclassOf(pv.getClass(), "CoordinatorLayout")) {
+                    pv.requestApplyInsets();
+                } else {
+                    appBar.requestApplyInsets();
                 }
-                if (child.getMinimumHeight() > 0) {
-                    child.setMinimumHeight(0);
-                    mutated = true;
-                }
-                if (ensureAppBarChildFullyScrollable(child)) {
-                    mutated = true;
-                }
+                mutated = true;
             }
             return mutated;
         }
 
-        // Pinned / collapsing detail AppBarLayout (Playlist / Podcast / Album):
-        // Preserve the pinned Toolbar's native scroll-fade background; convert any status-bar
-        // topMargin on AppBarLayout or Toolbar into idempotent paddingTop.
+        // CollapsingToolbarLayout AppBarLayout: convert any status-bar topMargin into idempotent pad.
         if (convertStatusBarTopMarginToIdempotentPad(appBar, statusBarH)) {
             mutated = true;
         }
@@ -1313,6 +1328,103 @@ public final class TransparentStatusBarFilter {
             }
         }
         return mutated;
+    }
+
+    private static boolean applyAppBarFirstChildSafeInset(ViewGroup appBar, int statusBarH, int minSb) {
+        View firstBar = findFirstVisibleNonSpacerChild(appBar, statusBarH);
+        if (firstBar == null || isCollapsingToolbar(firstBar)) return false;
+        boolean changed = zeroTopMargin(firstBar);
+        PadRecord existingRec = padRecords.get(firstBar);
+        if (existingRec != null || firstBar.getPaddingTop() < minSb) {
+            if (setIdempotentSafePad(firstBar, statusBarH)) {
+                changed = true;
+            }
+        }
+        unclipContainer(firstBar, false);
+        return changed;
+    }
+
+    private static boolean hasMainBrowseHeaderChild(ViewGroup appBar) {
+        for (int i = 0; i < appBar.getChildCount(); i++) {
+            View child = appBar.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) continue;
+            String name = getEntryNameLower(child);
+            if (name.equals("header_container") || name.equals("tabs")
+                    || name.contains("chip_cloud") || name.contains("chip_bar")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true for main browse tabs (Home, Explore, Library) where the AppBarLayout's
+     * Toolbar and chip header should be completely transparent over the backdrop and scrolling feed.
+     * Returns false for detail sub-pages (Playlists, Albums, Podcasts, Artists) so their pinned
+     * Toolbar keeps its native scroll-fade background when scrolled over track lists.
+     * Uses zero R8-obfuscated reflection — inspects only standard Android/XML view types & IDs.
+     */
+    private static boolean isMainBrowseAppBar(ViewGroup appBar) {
+        if (hasDirectCollapsingToolbarChild(appBar)) return false;
+        if (hasMainBrowseHeaderChild(appBar)) return true;
+        for (int i = 0; i < appBar.getChildCount(); i++) {
+            View child = appBar.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) continue;
+            if (isSubclassOf(child.getClass(), "Toolbar") && child instanceof ViewGroup toolbarVg) {
+                if (toolbarHasBackNavigationButton(toolbarVg)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean toolbarHasBackNavigationButton(ViewGroup toolbar) {
+        for (int i = 0; i < toolbar.getChildCount(); i++) {
+            View c = toolbar.getChildAt(i);
+            if (c == null || c.getVisibility() != View.VISIBLE) continue;
+            if (c instanceof ImageButton || c.getClass().getName().endsWith("ImageButton")) {
+                return true;
+            }
+            String name = getEntryNameLower(c);
+            if (name.contains("back_navigation") || name.contains("nav_button")) return true;
+        }
+        return false;
+    }
+
+    private static void clearMainBrowseAppBarChildBackgrounds(ViewGroup appBar) {
+        int appBarW = appBar.getWidth();
+        for (int i = 0; i < appBar.getChildCount(); i++) {
+            View child = appBar.getChildAt(i);
+            if (child == null || child.getVisibility() == View.GONE) continue;
+            String resName = getEntryNameLower(child);
+            if (!isProtectedTopSurface(child, resName, appBarW)) {
+                clearScrollingTopBarBackground(child);
+                // Also clear non-chip wrapper containers inside header_container (e.g. music_item_chrome)
+                if (resName.equals("header_container") && child instanceof ViewGroup hvg) {
+                    clearShallowHeaderWrappers(hvg, appBarW, 0);
+                }
+            }
+        }
+    }
+
+    private static void clearShallowHeaderWrappers(ViewGroup vg, int appBarW, int depth) {
+        if (depth > 2) return;
+        for (int i = 0; i < vg.getChildCount(); i++) {
+            View c = vg.getChildAt(i);
+            if (c == null || c.getVisibility() == View.GONE) continue;
+            if (isSubclassOf(c.getClass(), "RecyclerView")) {
+                clearScrollingTopBarBackground(c);
+                continue;
+            }
+            String name = getEntryNameLower(c);
+            if (!isProtectedTopSurface(c, name, appBarW)) {
+                clearScrollingTopBarBackground(c);
+                if (c instanceof ViewGroup cvg) {
+                    clearShallowHeaderWrappers(cvg, appBarW, depth + 1);
+                }
+            }
+        }
     }
 
     /**
@@ -2038,13 +2150,6 @@ public final class TransparentStatusBarFilter {
                 || name.contains("top_bar");
     }
 
-    private static boolean isScrollingBrowseAppBar(ViewGroup appBar, int statusBarH) {
-        if (hasDirectCollapsingToolbarChild(appBar)) return false;
-        int h = appBar.getHeight();
-        if (h > 0 && h > statusBarH + Math.round(dpToPx(150f))) return false;
-        return hasCoordinatorScrollingSibling(appBar) && hasAnyScrollableAppBarChild(appBar);
-    }
-
     private static boolean hasDirectCollapsingToolbarChild(ViewGroup appBar) {
         for (int i = 0; i < appBar.getChildCount(); i++) {
             View c = appBar.getChildAt(i);
@@ -2065,99 +2170,6 @@ public final class TransparentStatusBarFilter {
             p = vg.getParent();
             hops++;
         }
-        return false;
-    }
-
-    private static boolean hasCoordinatorScrollingSibling(ViewGroup appBar) {
-        if (!(appBar.getParent() instanceof ViewGroup coord)
-                || !isSubclassOf(coord.getClass(), "CoordinatorLayout")) {
-            return false;
-        }
-        for (int i = 0; i < coord.getChildCount(); i++) {
-            View sibling = coord.getChildAt(i);
-            if (sibling == null || sibling == appBar || sibling.getVisibility() != View.VISIBLE) continue;
-            ViewGroup.LayoutParams lp = sibling.getLayoutParams();
-            if (lp != null && isSubclassOf(lp.getClass(), "CoordinatorLayout$LayoutParams")) {
-                Object behavior = extractCoordinatorBehavior(lp);
-                if (behavior != null && (isSubclassOf(behavior.getClass(), "ScrollingViewBehavior")
-                        || (coord.getHeight() > 0 && sibling.getHeight() >= Math.round(coord.getHeight() * 0.45f)))) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static boolean hasAnyScrollableAppBarChild(ViewGroup appBar) {
-        for (int i = 0; i < appBar.getChildCount(); i++) {
-            View child = appBar.getChildAt(i);
-            if (child == null || child.getVisibility() != View.VISIBLE) continue;
-            if ((readAppBarChildScrollFlags(child) & 1) != 0) return true;
-        }
-        return false;
-    }
-
-    private static int readAppBarChildScrollFlags(View child) {
-        ViewGroup.LayoutParams lp = child.getLayoutParams();
-        if (lp == null || !isSubclassOf(lp.getClass(), "AppBarLayout$LayoutParams")) return 0;
-        try {
-            Method getFlags = lp.getClass().getMethod("getScrollFlags");
-            Object curObj = getFlags.invoke(lp);
-            if (curObj instanceof Integer cur) return cur;
-        } catch (Throwable ignored) {}
-        try {
-            for (Class<?> c = lp.getClass(); c != null && c != ViewGroup.MarginLayoutParams.class; c = c.getSuperclass()) {
-                if (c.getName().contains("AppBarLayout$LayoutParams")) {
-                    for (Field f : c.getDeclaredFields()) {
-                        if (!Modifier.isStatic(f.getModifiers()) && f.getType() == int.class) {
-                            f.setAccessible(true);
-                            return f.getInt(lp);
-                        }
-                    }
-                    break;
-                }
-            }
-        } catch (Throwable ignored) {}
-        return 0;
-    }
-
-    private static boolean ensureAppBarChildFullyScrollable(View child) {
-        ViewGroup.LayoutParams lp = child.getLayoutParams();
-        if (lp == null || !isSubclassOf(lp.getClass(), "AppBarLayout$LayoutParams")) return false;
-        try {
-            Method getFlags = lp.getClass().getMethod("getScrollFlags");
-            Method setFlags = lp.getClass().getMethod("setScrollFlags", int.class);
-            Object curObj = getFlags.invoke(lp);
-            if (curObj instanceof Integer cur) {
-                int next = (cur == 0) ? (1 | 4) : ((cur | 1) & ~2);
-                if (next != cur) {
-                    setFlags.invoke(lp, next);
-                    child.setLayoutParams(lp);
-                    return true;
-                }
-                return false;
-            }
-        } catch (Throwable ignored) {}
-        try {
-            for (Class<?> c = lp.getClass(); c != null && c != ViewGroup.MarginLayoutParams.class; c = c.getSuperclass()) {
-                if (c.getName().contains("AppBarLayout$LayoutParams")) {
-                    for (Field f : c.getDeclaredFields()) {
-                        if (!Modifier.isStatic(f.getModifiers()) && f.getType() == int.class) {
-                            f.setAccessible(true);
-                            int cur = f.getInt(lp);
-                            int next = (cur == 0) ? (1 | 4) : ((cur | 1) & ~2);
-                            if (next != cur) {
-                                f.setInt(lp, next);
-                                child.setLayoutParams(lp);
-                                return true;
-                            }
-                            return false;
-                        }
-                    }
-                    break;
-                }
-            }
-        } catch (Throwable ignored) {}
         return false;
     }
 
@@ -2408,26 +2420,6 @@ public final class TransparentStatusBarFilter {
         } catch (Throwable ignored) {}
     }
 
-    @Nullable
-    private static Object extractCoordinatorBehavior(ViewGroup.LayoutParams lp) {
-        try {
-            Method getBehavior = lp.getClass().getMethod("getBehavior");
-            return getBehavior.invoke(lp);
-        } catch (Throwable ignored) {}
-        try {
-            for (Class<?> c = lp.getClass(); c != null && c != ViewGroup.MarginLayoutParams.class; c = c.getSuperclass()) {
-                for (Field f : c.getDeclaredFields()) {
-                    if (!Modifier.isStatic(f.getModifiers()) && isSubclassOf(f.getType(), "CoordinatorLayout$Behavior")) {
-                        f.setAccessible(true);
-                        Object val = f.get(lp);
-                        if (val != null) return val;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
-        return null;
-    }
-
     private static boolean isVerticalScrollableView(View view) {
         if (view instanceof ScrollView || view instanceof ListView) return true;
         Class<?> cls = view.getClass();
@@ -2567,7 +2559,8 @@ public final class TransparentStatusBarFilter {
 
     private static String getEntryNameLower(View view) {
         int id = view.getId();
-        if (id == View.NO_ID) return "";
+        // Generated View.generateViewId() IDs (1..0x00ffffff) are never valid Android resource IDs
+        if (id == View.NO_ID || (id & 0xff000000) == 0) return "";
         String cached = entryNameByIdCache.get(id);
         if (cached != null) return cached;
         String resolved = "";
