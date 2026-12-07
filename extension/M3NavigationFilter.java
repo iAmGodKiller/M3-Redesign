@@ -276,17 +276,7 @@ public final class M3NavigationFilter {
     private static long pageTopStableSinceMs = 0L;
     private static int pageTopStableFrames = 0;
     private static long lastSettleScheduleMs = 0L;
-    private static final Runnable SETTLE_CHECK_RUNNABLE = () -> {
-        lastSettleScheduleMs = 0L;
-        View pp = playerPageRef.get();
-        if (pp != null && pp.isAttachedToWindow()) {
-            pp.invalidate();
-        }
-        M3NavigationViews.M3NavCapsulesView ov = overlayViewRef.get();
-        if (ov != null && ov.isAttachedToWindow()) {
-            ov.invalidate();
-        }
-    };
+    private static final Runnable SETTLE_CHECK_RUNNABLE = M3NavigationFilter::runSettleCheck;
     private static float lastRawArtTx = Float.NaN;
     private static float lastRawArtTy = Float.NaN;
     private static float lastSetArtTx = Float.NaN;
@@ -966,6 +956,18 @@ public final class M3NavigationFilter {
             installOverlayAndListeners(activity);
         } catch (Exception ex) {
             Logger.printException(() -> "onMiniPlayerCreated failure", ex);
+        }
+    }
+
+    private static void runSettleCheck() {
+        lastSettleScheduleMs = 0L;
+        View pp = playerPageRef.get();
+        if (pp != null && pp.isAttachedToWindow()) {
+            pp.invalidate();
+        }
+        M3NavigationViews.M3NavCapsulesView ov = overlayViewRef.get();
+        if (ov != null && ov.isAttachedToWindow()) {
+            ov.invalidate();
         }
     }
 
