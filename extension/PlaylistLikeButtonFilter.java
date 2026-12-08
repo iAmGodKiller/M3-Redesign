@@ -2,15 +2,23 @@ package app.morphe.extension.music.patches.miniplayer;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.Resources;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffColorFilter;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
+import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
@@ -36,15 +44,18 @@ import com.facebook.litho.ComponentHost;
 import com.facebook.litho.TextContent;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.lang.ref.WeakReference;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -126,6 +137,8 @@ public final class PlaylistLikeButtonFilter {
 
     private static final int LIKE_STATUS_ENTITY_KEY_FIELD = 1;
     private static final int LIKE_STATUS_ENTITY_STATUS_FIELD = 2;
+    private static final int ENTITY_MUTATION_LIKE_STATUS_FIELD = 62;
+    private static final int PLAYLIST_PANEL_VIDEO_ID_FIELD = 15;
 
     private static final int LIKE_STATUS_LIKE = 0;
     private static final int LIKE_STATUS_DISLIKE = 1;
@@ -176,17 +189,44 @@ public final class PlaylistLikeButtonFilter {
     private static final float MAX_ROW_HEIGHT_DP = 116f;
     private static final float MIN_ROW_WIDTH_RATIO = 0.65f;
     private static final float BUTTON_HIT_SIZE_DP = 40f;
-    private static final float BUTTON_ICON_SIZE_DP = 20f;
+    private static final float BUTTON_ICON_SIZE_DP = 21f;
     private static final float DEFAULT_MENU_RESERVE_DP = 48f;
     private static final float MAX_MENU_BUTTON_SIZE_DP = 64f;
     private static final float MIN_MENU_BUTTON_SIZE_DP = 24f;
     private static final float MIN_BUTTON_START_OFFSET_DP = 88f;
+    private static final float LITHO_TEXT_GAP_DP = 4f;
+    private static final float LITHO_TEXT_FADE_DP = 16f;
     private static final long REFRESH_DEBOUNCE_MS = 32L;
     private static final long ANIMATION_DURATION_MS = 230L;
+
+    private static final String PREFS_NAME = "morphe_playlist_like_state";
+
+    // Modern YouTube / YouTube Music Cairo thumb-up drawable candidates (both must resolve).
+    private static final String[] NATIVE_OUTLINE_ICON_NAMES = {
+            "yt_outline_thumb_up_cairo_black_24",
+            "yt_outline_thumb_up_cairo_white_24",
+            "yt_outline_thumb_up_cairo_24",
+            "yt_outline_thumb_up_black_24",
+            "yt_outline_thumb_up_vd_theme_24",
+            "yt_outline_thumb_up_white_24",
+            "yt_outline_thumb_up_24",
+            "ic_yt_outline_thumb_up_24"
+    };
+    private static final String[] NATIVE_FILL_ICON_NAMES = {
+            "yt_fill_thumb_up_cairo_black_24",
+            "yt_fill_thumb_up_cairo_white_24",
+            "yt_fill_thumb_up_cairo_24",
+            "yt_fill_thumb_up_black_24",
+            "yt_fill_thumb_up_vd_theme_24",
+            "yt_fill_thumb_up_white_24",
+            "yt_fill_thumb_up_24",
+            "ic_yt_fill_thumb_up_24"
+    };
 
     // App-range IDs to avoid collisions with framework or APK resources.
     private static final int TAG_ROW_HOLDER = 0x7F0A5E11;
     private static final int TAG_CLASSIC_HOLDER = 0x7F0A5E12;
+    private static final int TAG_TEXT_FADE_SPEC = 0x7F0A5E13;
     private static final int LIKE_BUTTON_VIEW_ID = 0x7F0B5E12;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
@@ -216,6 +256,16 @@ public final class PlaylistLikeButtonFilter {
     private static volatile boolean activePageIsPlaylist = false;
     private static volatile boolean activePlaylistIsLikedMusic = false;
 
+    @Nullable
+    private static volatile Context appContext;
+    private static volatile boolean prefsLoaded = false;
+    private static volatile boolean entityStoreSyncStarted = false;
+
+    // Cached modern YouTube vector drawable resource IDs (0 if unavailable).
+    private static volatile boolean nativeIconIdsResolved = false;
+    private static int nativeOutlineThumbResId = 0;
+    private static int nativeFillThumbResId = 0;
+
     // Cached view resource IDs resolved lazily from Context.
     private static volatile boolean viewIdsResolved = false;
     private static int idTwoColumnItemContent;
@@ -226,9 +276,25 @@ public final class PlaylistLikeButtonFilter {
     private static int idMusicPlayButton;
     private static int idDetailPageAppBar;
     private static int idPlaylistDetailPageHeader;
+    private static int idPlaylistPanelVideoItem;
+    private static int idContent;
+    private static int idMenuAnchorContainer;
+    private static int idDragHandleIndicator;
+    private static int idTitle;
     private static int idQueueList;
     private static int idPlayerPage;
     private static int idMiniPlayer;
+
+    // Main-thread stack for ComponentHost.dispatchDraw text fade-out masking (zero alloc on fast path).
+    private static final int DRAW_STACK_MAX = 8;
+    private static final ComponentHost[] drawStackHosts = new ComponentHost[DRAW_STACK_MAX];
+    private static final int[] drawStackSaveCounts = new int[DRAW_STACK_MAX];
+    private static final TextFadeSpec[] drawStackSpecs = new TextFadeSpec[DRAW_STACK_MAX];
+    private static int drawStackDepth = 0;
+    @Nullable
+    private static Paint fadeMaskPaint;
+    @Nullable
+    private static Paint clearMaskPaint;
 
     private static final Object CATALOG_LOCK = new Object();
     private static final Map<String, TrackEntry> tracksByVideoId = new LinkedHashMap<>(256, 0.75f, true) {
@@ -240,6 +306,8 @@ public final class PlaylistLikeButtonFilter {
     private static final Map<String, List<TrackEntry>> tracksByNormTitle = new LinkedHashMap<>(256);
 
     private static final Map<String, Integer> likeStateByVideoId = new ConcurrentHashMap<>(256);
+    private static final Set<String> sessionMutatedVideoIds =
+            Collections.newSetFromMap(new ConcurrentHashMap<>(64));
 
     // Main-thread only weak registries so live like changes refresh every visible row.
     private static final Map<ComponentHost, RowHolder> trackedHosts = new WeakHashMap<>(64);
@@ -402,7 +470,7 @@ public final class PlaylistLikeButtonFilter {
             if (bytes == null || bytes.length < 6 || bytes.length > 4096) {
                 return;
             }
-            parseEntityMutationBytes(bytes, 0);
+            parseEntityMutationBytes(bytes, 0, false);
         } catch (Exception ex) {
             Log.e(TAG, "onEntityMutationPayload failure", ex);
         }
@@ -430,7 +498,7 @@ public final class PlaylistLikeButtonFilter {
             } else {
                 return;
             }
-            putLikeState(videoId, newState);
+            putLikeState(videoId, newState, true);
             scheduleVisibleRowRefresh();
         } catch (Exception ex) {
             Log.e(TAG, "onLikeEndpointSent failure", ex);
@@ -480,6 +548,96 @@ public final class PlaylistLikeButtonFilter {
     }
 
     /**
+     * Injection point. Called at the start of ComponentHost.dispatchDraw(Canvas)V.
+     * Applies a smooth trailing fade/clear mask on Litho text hosts so long Recap song titles
+     * never draw behind the like button.
+     */
+    public static void onComponentHostDispatchDrawStart(
+            @Nullable ComponentHost host,
+            @Nullable Canvas canvas
+    ) {
+        if (host == null || canvas == null) {
+            return;
+        }
+        Object tag = host.getTag(TAG_TEXT_FADE_SPEC);
+        if (!(tag instanceof TextFadeSpec spec)) {
+            return;
+        }
+        try {
+            final int w = host.getWidth();
+            final int h = host.getHeight();
+            if (w <= 0 || h <= 0 || drawStackDepth >= DRAW_STACK_MAX) {
+                return;
+            }
+            // Guard against any stale entry for the same host if a prior draw threw.
+            if (drawStackDepth > 0 && drawStackHosts[drawStackDepth - 1] == host) {
+                drawStackDepth--;
+                drawStackHosts[drawStackDepth] = null;
+                drawStackSpecs[drawStackDepth] = null;
+            }
+            final int saveCount;
+            if (spec.useSaveLayer) {
+                saveCount = canvas.saveLayer(0f, 0f, w, h, null);
+            } else {
+                saveCount = canvas.save();
+                canvas.clipOutRect(spec.clearLeft, 0, spec.clearRight, h);
+            }
+            drawStackHosts[drawStackDepth] = host;
+            drawStackSaveCounts[drawStackDepth] = saveCount;
+            drawStackSpecs[drawStackDepth] = spec;
+            drawStackDepth++;
+        } catch (Exception ex) {
+            Log.e(TAG, "onComponentHostDispatchDrawStart failure", ex);
+        }
+    }
+
+    /**
+     * Injection point. Called before every return in ComponentHost.dispatchDraw(Canvas)V.
+     */
+    public static void onComponentHostDispatchDrawEnd(
+            @Nullable ComponentHost host,
+            @Nullable Canvas canvas
+    ) {
+        if (drawStackDepth <= 0 || host == null || canvas == null) {
+            return;
+        }
+        final int top = drawStackDepth - 1;
+        if (drawStackHosts[top] != host) {
+            return;
+        }
+        final int saveCount = drawStackSaveCounts[top];
+        final TextFadeSpec spec = drawStackSpecs[top];
+        drawStackHosts[top] = null;
+        drawStackSpecs[top] = null;
+        drawStackDepth = top;
+
+        try {
+            if (spec != null && spec.useSaveLayer) {
+                final float h = host.getHeight();
+                if (fadeMaskPaint == null) {
+                    fadeMaskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    fadeMaskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
+                }
+                if (clearMaskPaint == null) {
+                    clearMaskPaint = new Paint();
+                    clearMaskPaint.setColor(0xFF000000);
+                    clearMaskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
+                }
+                if (spec.fadeEnd > spec.fadeStart) {
+                    fadeMaskPaint.setShader(spec.getOrCreateShader());
+                    canvas.drawRect(spec.fadeStart, 0f, spec.fadeEnd, h, fadeMaskPaint);
+                }
+                if (spec.clearRight > spec.clearLeft) {
+                    canvas.drawRect(spec.clearLeft, 0f, spec.clearRight, h, clearMaskPaint);
+                }
+            }
+            canvas.restoreToCount(saveCount);
+        } catch (Exception ex) {
+            Log.e(TAG, "onComponentHostDispatchDrawEnd failure", ex);
+        }
+    }
+
+    /**
      * Injection point. Called at the start of ComponentHost.dispatchTouchEvent(MotionEvent)Z.
      * Consumes ONLY taps within our like button rect; all other touches pass through untouched.
      */
@@ -503,7 +661,7 @@ public final class PlaylistLikeButtonFilter {
     }
 
     // =========================================================================
-    // Classic XML Playlist Row Binding (two_column_item_content)
+    // Classic XML Playlist & Up Next Queue Row Binding
     // =========================================================================
 
     private static void handleTwoColumnItemBound(
@@ -533,7 +691,8 @@ public final class PlaylistLikeButtonFilter {
                 return;
             }
 
-            TrackEntry entry = parseClassicTwoColumnItem(itemBytes);
+            final boolean isQueueRow = isPlaylistPanelRow(rootView);
+            TrackEntry entry = parseClassicTwoColumnItem(itemBytes, isQueueRow);
             if (entry == null) {
                 holder.boundTrack = null;
                 holder.hideButton();
@@ -547,12 +706,25 @@ public final class PlaylistLikeButtonFilter {
         }
     }
 
+    private static boolean isPlaylistPanelRow(View rootView) {
+        if (idPlaylistPanelVideoItem == 0) {
+            return false;
+        }
+        return rootView.getId() == idPlaylistPanelVideoItem
+                || rootView.findViewById(idPlaylistPanelVideoItem) != null;
+    }
+
     @Nullable
-    private static TrackEntry parseClassicTwoColumnItem(byte[] bytes) {
+    private static TrackEntry parseClassicTwoColumnItem(byte[] bytes, boolean isQueueRow) {
         ElementTrackScan scan = new ElementTrackScan();
         scanElementProto(bytes, 0, bytes.length, 0, scan);
 
         String resolvedVideoId = scan.videoId;
+        if ((resolvedVideoId == null || resolvedVideoId.isEmpty())
+                && scan.directVideoId != null
+                && isValidVideoId(scan.directVideoId)) {
+            resolvedVideoId = scan.directVideoId;
+        }
         if ((resolvedVideoId == null || resolvedVideoId.isEmpty())
                 && scan.thumbnailVideoId != null
                 && isValidVideoId(scan.thumbnailVideoId)) {
@@ -564,17 +736,19 @@ public final class PlaylistLikeButtonFilter {
 
         final boolean hasPlaylistSetId = scan.playlistSetVideoId != null && !scan.playlistSetVideoId.isEmpty();
         final boolean hasPlaylistId = scan.playlistId != null && !scan.playlistId.isEmpty();
-        final String playlistId = hasPlaylistId ? normalizePlaylistId(scan.playlistId) : activePlaylistId;
-        final boolean hasPlaylistContext = hasPlaylistSetId
+        final String playlistId = hasPlaylistId
+                ? normalizePlaylistId(scan.playlistId)
+                : (isQueueRow ? "" : activePlaylistId);
+        final boolean hasPlaylistContext = isQueueRow
+                || hasPlaylistSetId
                 || (hasPlaylistId && !isRadioMixPlaylistId(playlistId));
 
-        if (hasPlaylistSetId && hasPlaylistId && (scan.watchParams == null || scan.watchParams.isEmpty())) {
+        if (!isQueueRow && hasPlaylistSetId && hasPlaylistId
+                && (scan.watchParams == null || scan.watchParams.isEmpty())) {
             activePageIsPlaylist = true;
             if (!playlistId.isEmpty()) {
                 activePlaylistId = playlistId;
-                if (isLikedMusicPlaylistId(playlistId)) {
-                    activePlaylistIsLikedMusic = true;
-                }
+                activePlaylistIsLikedMusic = isLikedMusicPlaylistId(playlistId);
             }
         }
 
@@ -600,12 +774,15 @@ public final class PlaylistLikeButtonFilter {
                 hasPlaylistContext
         );
 
-        // Authoritative initial like state from the row's own ToggleMenuServiceItemRenderer
-        // (unless the user already mutated this videoId in this session).
+        // Authoritative initial like state from inline ToggleMenuServiceItemRenderer or Liked Music.
         if (scan.inlineLikeState != STATE_UNKNOWN) {
-            likeStateByVideoId.putIfAbsent(entry.videoId, scan.inlineLikeState);
-        } else if (isLikedMusicPlaylistId(playlistId) || activePlaylistIsLikedMusic) {
-            likeStateByVideoId.putIfAbsent(entry.videoId, STATE_LIKED);
+            if (!sessionMutatedVideoIds.contains(entry.videoId)) {
+                putLikeState(entry.videoId, scan.inlineLikeState, false);
+            }
+        } else if (!isQueueRow && isLikedMusicTrack(entry)) {
+            if (!sessionMutatedVideoIds.contains(entry.videoId)) {
+                putLikeState(entry.videoId, STATE_LIKED, false);
+            }
         }
 
         synchronized (CATALOG_LOCK) {
@@ -654,41 +831,136 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
 
+        // Path A: Classic playlist row (two_column_item_content).
         View contentView = (idTwoColumnItemContent != 0)
                 ? rootView.findViewById(idTwoColumnItemContent)
                 : null;
-        if (!(contentView instanceof RelativeLayout contentLayout)) {
-            holder.hideButton();
+        if (contentView instanceof RelativeLayout contentLayout) {
+            // Hide redundant like button inside Liked Music while still syncing tracks as liked.
+            if (isLikedMusicTrack(track)) {
+                if (!sessionMutatedVideoIds.contains(track.videoId)) {
+                    putLikeState(track.videoId, STATE_LIKED, false);
+                }
+                holder.hideButton();
+                return;
+            }
+
+            View menuContainer = (idContextualMenuContainer != 0)
+                    ? contentLayout.findViewById(idContextualMenuContainer)
+                    : null;
+            View menuAnchor = (idContextualMenuAnchor != 0)
+                    ? contentLayout.findViewById(idContextualMenuAnchor)
+                    : null;
+
+            // Exclude non-song action rows such as "Add songs" where contextual_menu_anchor is GONE.
+            if (menuContainer == null || menuAnchor == null || menuAnchor.getVisibility() != View.VISIBLE) {
+                holder.hideButton();
+                return;
+            }
+
+            if (!isEligibleClassicPlaylistRow(rootView, track)) {
+                holder.hideButton();
+                return;
+            }
+
+            View detailsContainer = (idDetailsContainer != 0)
+                    ? contentLayout.findViewById(idDetailsContainer)
+                    : null;
+            View contributorAvatars = (idContributorAvatarsContainer != 0)
+                    ? contentLayout.findViewById(idContributorAvatarsContainer)
+                    : null;
+
+            final boolean liked = isVideoLiked(track);
+            holder.showAndBind(
+                    contentLayout, menuContainer, detailsContainer, contributorAvatars, track, liked, animate
+            );
             return;
         }
 
-        View menuContainer = (idContextualMenuContainer != 0)
-                ? contentLayout.findViewById(idContextualMenuContainer)
+        // Path B: Now Playing "Up Next" queue row (playlist_panel_video_item -> content).
+        View panelItem = (idPlaylistPanelVideoItem != 0)
+                ? (rootView.getId() == idPlaylistPanelVideoItem
+                        ? rootView
+                        : rootView.findViewById(idPlaylistPanelVideoItem))
                 : null;
-        View menuAnchor = (idContextualMenuAnchor != 0)
-                ? contentLayout.findViewById(idContextualMenuAnchor)
-                : null;
+        if (panelItem != null && idContent != 0) {
+            View queueContent = panelItem.findViewById(idContent);
+            if (queueContent instanceof RelativeLayout contentLayout) {
+                View menuAnchorContainer = (idMenuAnchorContainer != 0)
+                        ? contentLayout.findViewById(idMenuAnchorContainer)
+                        : null;
+                if (menuAnchorContainer == null) {
+                    holder.hideButton();
+                    return;
+                }
 
-        // Exclude non-song action rows such as "Add songs" where contextual_menu_anchor is GONE.
-        if (menuContainer == null || menuAnchor == null || menuAnchor.getVisibility() != View.VISIBLE) {
-            holder.hideButton();
-            return;
+                View dragHandle = (idDragHandleIndicator != 0)
+                        ? menuAnchorContainer.findViewById(idDragHandleIndicator)
+                        : null;
+                View menuAnchor = (idContextualMenuAnchor != 0)
+                        ? menuAnchorContainer.findViewById(idContextualMenuAnchor)
+                        : null;
+                final boolean hasVisibleTrailingAction =
+                        (dragHandle != null && dragHandle.getVisibility() == View.VISIBLE)
+                                || (menuAnchor != null && menuAnchor.getVisibility() == View.VISIBLE);
+                if (!hasVisibleTrailingAction || !isEligibleQueueRow(rootView)) {
+                    holder.hideButton();
+                    return;
+                }
+
+                View textContainer = findDirectChildContaining(contentLayout, idTitle);
+                final boolean liked = isVideoLiked(track);
+                holder.showAndBind(
+                        contentLayout, menuAnchorContainer, textContainer, null, track, liked, animate
+                );
+                return;
+            }
         }
 
-        if (!isEligibleClassicPlaylistRow(rootView, track)) {
-            holder.hideButton();
-            return;
+        holder.hideButton();
+    }
+
+    @Nullable
+    private static View findDirectChildContaining(ViewGroup parent, int targetDescendantId) {
+        if (targetDescendantId == 0) {
+            return null;
         }
+        View target = parent.findViewById(targetDescendantId);
+        while (target != null) {
+            ViewParent p = target.getParent();
+            if (p == parent) {
+                return target;
+            }
+            target = (p instanceof View pv) ? pv : null;
+        }
+        return null;
+    }
 
-        View detailsContainer = (idDetailsContainer != 0)
-                ? contentLayout.findViewById(idDetailsContainer)
-                : null;
-        View contributorAvatars = (idContributorAvatarsContainer != 0)
-                ? contentLayout.findViewById(idContributorAvatarsContainer)
-                : null;
-
-        final boolean liked = isVideoLiked(track);
-        holder.showAndBind(contentLayout, menuContainer, detailsContainer, contributorAvatars, track, liked, animate);
+    private static boolean isEligibleQueueRow(View rootView) {
+        if (!rootView.isAttachedToWindow()) {
+            // PlaylistPanelVideoPresenter is dedicated to the Up Next queue list; re-verified on attach.
+            return true;
+        }
+        ViewParent parent = rootView.getParent();
+        int depth = 0;
+        while (parent instanceof View parentView && depth < MAX_PARENT_WALK) {
+            final int id = parentView.getId();
+            if (idQueueList != 0 && id == idQueueList) {
+                return true;
+            }
+            if (id != View.NO_ID && (id & 0xFF000000) != 0) {
+                try {
+                    if ("queue_list".equals(parentView.getResources().getResourceEntryName(id))) {
+                        return true;
+                    }
+                } catch (Resources.NotFoundException ignored) {
+                    // Continue walking ancestors.
+                }
+            }
+            parent = parentView.getParent();
+            depth++;
+        }
+        return false;
     }
 
     private static boolean isEligibleClassicPlaylistRow(View rootView, TrackEntry track) {
@@ -770,6 +1042,7 @@ public final class PlaylistLikeButtonFilter {
     }
 
     private static void ensureViewIds(Context context) {
+        ensureStorageInitialized(context);
         if (viewIdsResolved) {
             return;
         }
@@ -783,10 +1056,190 @@ public final class PlaylistLikeButtonFilter {
         idMusicPlayButton = res.getIdentifier("music_play_button", "id", pkg);
         idDetailPageAppBar = res.getIdentifier("detail_page_app_bar", "id", pkg);
         idPlaylistDetailPageHeader = res.getIdentifier("playlist_detail_page_header", "id", pkg);
+        idPlaylistPanelVideoItem = res.getIdentifier("playlist_panel_video_item", "id", pkg);
+        idContent = res.getIdentifier("content", "id", pkg);
+        idMenuAnchorContainer = res.getIdentifier("menu_anchor_container", "id", pkg);
+        idDragHandleIndicator = res.getIdentifier("drag_handle_indicator", "id", pkg);
+        idTitle = res.getIdentifier("title", "id", pkg);
         idQueueList = res.getIdentifier("queue_list", "id", pkg);
         idPlayerPage = res.getIdentifier("player_page", "id", pkg);
         idMiniPlayer = res.getIdentifier("mini_player", "id", pkg);
         viewIdsResolved = true;
+    }
+
+    private static void ensureNativeIconIds(Context context) {
+        if (nativeIconIdsResolved) {
+            return;
+        }
+        Resources res = context.getResources();
+        String pkg = context.getPackageName();
+        int outlineId = 0;
+        for (String name : NATIVE_OUTLINE_ICON_NAMES) {
+            int id = res.getIdentifier(name, "drawable", pkg);
+            if (id != 0) {
+                outlineId = id;
+                break;
+            }
+        }
+        int fillId = 0;
+        for (String name : NATIVE_FILL_ICON_NAMES) {
+            int id = res.getIdentifier(name, "drawable", pkg);
+            if (id != 0) {
+                fillId = id;
+                break;
+            }
+        }
+        if (outlineId != 0 && fillId != 0) {
+            nativeOutlineThumbResId = outlineId;
+            nativeFillThumbResId = fillId;
+        }
+        nativeIconIdsResolved = true;
+    }
+
+    // =========================================================================
+    // Persistent Like State Storage & YouTube Music EntityStore Read-Only Sync
+    // =========================================================================
+
+    private static void ensureStorageInitialized(@Nullable Context context) {
+        if (context == null) {
+            return;
+        }
+        Context app = context.getApplicationContext();
+        if (app == null) {
+            app = context;
+        }
+        appContext = app;
+
+        if (!prefsLoaded) {
+            prefsLoaded = true;
+            try {
+                SharedPreferences prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                Map<String, ?> all = prefs.getAll();
+                if (all != null) {
+                    for (Map.Entry<String, ?> entry : all.entrySet()) {
+                        String key = entry.getKey();
+                        Object val = entry.getValue();
+                        if (key != null && isValidVideoId(key) && val instanceof Integer state) {
+                            if (state == STATE_LIKED || state == STATE_UNLIKED) {
+                                likeStateByVideoId.putIfAbsent(key, state);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                Log.w(TAG, "Failed to load cached like states", ex);
+            }
+        }
+
+        if (!entityStoreSyncStarted) {
+            entityStoreSyncStarted = true;
+            final Context syncContext = app;
+            Thread syncThread = new Thread(() -> syncFromPersistentEntityStore(syncContext), "MorpheLikeEntitySync");
+            syncThread.setDaemon(true);
+            syncThread.start();
+        }
+    }
+
+    private static void syncFromPersistentEntityStore(Context context) {
+        try {
+            String[] dbNames = context.databaseList();
+            if (dbNames == null || dbNames.length == 0) {
+                return;
+            }
+            int syncedCount = 0;
+            for (String dbName : dbNames) {
+                if (dbName == null || dbName.endsWith("-wal") || dbName.endsWith("-shm")
+                        || dbName.endsWith("-journal")) {
+                    continue;
+                }
+                File dbFile = context.getDatabasePath(dbName);
+                if (dbFile == null || !dbFile.isFile() || !dbFile.canRead()) {
+                    continue;
+                }
+                syncedCount += readLikeEntitiesFromSqliteDb(dbFile);
+            }
+            if (syncedCount > 0) {
+                scheduleVisibleRowRefresh();
+            }
+        } catch (Exception ex) {
+            Log.d(TAG, "PersistentEntityStore sync skipped", ex);
+        }
+    }
+
+    private static int readLikeEntitiesFromSqliteDb(File dbFile) {
+        SQLiteDatabase db = null;
+        int loaded = 0;
+        try {
+            db = SQLiteDatabase.openDatabase(
+                    dbFile.getPath(), null, SQLiteDatabase.OPEN_READONLY | SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            );
+            boolean hasEntityTable = false;
+            try (Cursor tableCursor = db.rawQuery(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='entity_table'", null
+            )) {
+                hasEntityTable = tableCursor.moveToFirst();
+            }
+            if (!hasEntityTable) {
+                return 0;
+            }
+
+            try (Cursor c = db.rawQuery(
+                    "SELECT key, entity FROM entity_table WHERE data_type = 62 LIMIT " + MAX_LIKE_STATE_CACHE_SIZE,
+                    null
+            )) {
+                while (c.moveToNext()) {
+                    String key = c.isNull(0) ? null : c.getString(0);
+                    byte[] entityBlob = c.isNull(1) ? null : c.getBlob(1);
+                    if (applyStoredLikeStatusEntity(key, entityBlob)) {
+                        loaded++;
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            Log.d(TAG, "Skipping non-entity DB " + dbFile.getName(), ex);
+        } finally {
+            if (db != null) {
+                try {
+                    db.close();
+                } catch (Exception ignored) {
+                    // Ignore close error on read-only DB.
+                }
+            }
+        }
+        return loaded;
+    }
+
+    private static boolean applyStoredLikeStatusEntity(@Nullable String key, @Nullable byte[] entityBlob) {
+        ParsedEntityKey parsedKey = parseLikeEntityKey(key);
+        if (parsedKey == null || parsedKey.videoId == null) {
+            return false;
+        }
+        if (sessionMutatedVideoIds.contains(parsedKey.videoId)) {
+            return false;
+        }
+        int statusVal = -1;
+        if (entityBlob != null && entityBlob.length > 0) {
+            ProtoReader reader = new ProtoReader(entityBlob, 0, entityBlob.length);
+            int tag;
+            while ((tag = reader.readTag()) != 0) {
+                final int field = tag >>> 3;
+                final int wireType = tag & 7;
+                if (field == LIKE_STATUS_ENTITY_STATUS_FIELD && wireType == WIRETYPE_VARINT) {
+                    long v = reader.readVarint64();
+                    if (!reader.malformed && v >= LIKE_STATUS_LIKE && v <= LIKE_STATUS_INDIFFERENT) {
+                        statusVal = (int) v;
+                    }
+                } else if (!reader.skipField(wireType)) {
+                    break;
+                }
+            }
+        }
+        // In LikeStatusEntity (data_type = 62), omitted status defaults to 0 (LIKE) in proto3.
+        final int state = (statusVal == -1 || statusVal == LIKE_STATUS_LIKE) ? STATE_LIKED : STATE_UNLIKED;
+        if (likeStateByVideoId.size() <= MAX_LIKE_STATE_CACHE_SIZE) {
+            likeStateByVideoId.put(parsedKey.videoId, state);
+        }
+        return true;
     }
 
     // =========================================================================
@@ -882,8 +1335,9 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
         if (videoId != null && isValidVideoId(videoId)
-                && status >= LIKE_STATUS_LIKE && status <= LIKE_STATUS_INDIFFERENT) {
-            putLikeState(videoId, status == LIKE_STATUS_LIKE ? STATE_LIKED : STATE_UNLIKED);
+                && (status == -1 || (status >= LIKE_STATUS_LIKE && status <= LIKE_STATUS_INDIFFERENT))) {
+            final int effectiveStatus = (status == -1) ? LIKE_STATUS_LIKE : status;
+            putLikeState(videoId, effectiveStatus == LIKE_STATUS_LIKE ? STATE_LIKED : STATE_UNLIKED, true);
             scheduleVisibleRowRefresh();
         }
     }
@@ -942,9 +1396,7 @@ public final class PlaylistLikeButtonFilter {
             String normalized = normalizePlaylistId(scan.playlistId);
             if (!normalized.isEmpty()) {
                 activePlaylistId = normalized;
-                if (isLikedMusicPlaylistId(normalized)) {
-                    activePlaylistIsLikedMusic = true;
-                }
+                activePlaylistIsLikedMusic = isLikedMusicPlaylistId(normalized);
             }
         }
 
@@ -1032,9 +1484,13 @@ public final class PlaylistLikeButtonFilter {
         }
 
         if (scan.inlineLikeState != STATE_UNKNOWN) {
-            likeStateByVideoId.putIfAbsent(entry.videoId, scan.inlineLikeState);
+            if (!sessionMutatedVideoIds.contains(entry.videoId)) {
+                putLikeState(entry.videoId, scan.inlineLikeState, false);
+            }
         } else if (isLikedMusicPlaylistId(playlistId) || activePlaylistIsLikedMusic) {
-            likeStateByVideoId.putIfAbsent(entry.videoId, STATE_LIKED);
+            if (!sessionMutatedVideoIds.contains(entry.videoId)) {
+                putLikeState(entry.videoId, STATE_LIKED, false);
+            }
         }
 
         scheduleVisibleRowRefresh();
@@ -1114,6 +1570,11 @@ public final class PlaylistLikeButtonFilter {
                     if (fieldNumber == LIKE_STATUS_ENTITY_KEY_FIELD && field1Str == null) {
                         field1Str = text;
                     }
+                    if (fieldNumber == PLAYLIST_PANEL_VIDEO_ID_FIELD
+                            && out.directVideoId == null
+                            && isValidVideoId(text)) {
+                        out.directVideoId = text;
+                    }
                     if (out.thumbnailVideoId == null && text.contains("ytimg.com/vi")) {
                         Matcher m = YTIMG_VIDEO_ID_PATTERN.matcher(text);
                         if (m.find()) {
@@ -1151,12 +1612,19 @@ public final class PlaylistLikeButtonFilter {
             }
         }
 
-        if (fieldCount >= 2 && fieldCount <= 4 && field1Str != null && field2Varint >= 0) {
-            String entityVideoId = extractVideoIdFromLikeEntityKey(field1Str);
-            if (entityVideoId != null) {
-                final int state = (field2Varint == LIKE_STATUS_LIKE) ? STATE_LIKED : STATE_UNLIKED;
-                putLikeState(entityVideoId, state);
-                if (entityVideoId.equals(out.videoId)) {
+        if (fieldCount >= 1 && fieldCount <= 4 && field1Str != null) {
+            ParsedEntityKey parsedKey = parseLikeEntityKey(field1Str);
+            if (parsedKey != null && parsedKey.videoId != null
+                    && parsedKey.entityType == ENTITY_MUTATION_LIKE_STATUS_FIELD
+                    && (field2Varint >= 0 || fieldCount == 1)) {
+                final int state = (field2Varint == -1 || field2Varint == LIKE_STATUS_LIKE)
+                        ? STATE_LIKED
+                        : STATE_UNLIKED;
+                if (!sessionMutatedVideoIds.contains(parsedKey.videoId)) {
+                    putLikeState(parsedKey.videoId, state, false);
+                }
+                if (parsedKey.videoId.equals(out.videoId)
+                        || parsedKey.videoId.equals(out.directVideoId)) {
                     out.inlineLikeState = state;
                 }
             }
@@ -1177,19 +1645,34 @@ public final class PlaylistLikeButtonFilter {
                 int subOff = reader.pos;
                 reader.pos += subLen;
                 ProtoReader likeReader = new ProtoReader(data, subOff, subLen);
+                int status = -1;
+                boolean hasTarget = false;
                 int lTag;
                 while ((lTag = likeReader.readTag()) != 0) {
                     final int lField = lTag >>> 3;
                     final int lWire = lTag & 7;
                     if (lField == LIKE_ENDPOINT_STATUS_FIELD && lWire == WIRETYPE_VARINT) {
-                        int status = (int) likeReader.readVarint64();
-                        return likeReader.malformed ? -1 : status;
-                    }
-                    if (!likeReader.skipField(lWire)) {
+                        status = (int) likeReader.readVarint64();
+                        if (likeReader.malformed) {
+                            return -1;
+                        }
+                    } else if (lField == LIKE_ENDPOINT_TARGET_FIELD && lWire == WIRETYPE_LENGTH_DELIMITED) {
+                        hasTarget = true;
+                        if (!likeReader.skipField(lWire)) {
+                            return -1;
+                        }
+                    } else if (!likeReader.skipField(lWire)) {
                         return -1;
                     }
                 }
-                return -1;
+                if (likeReader.malformed) {
+                    return -1;
+                }
+                if (status >= LIKE_STATUS_LIKE && status <= LIKE_STATUS_INDIFFERENT) {
+                    return status;
+                }
+                // Proto3 omits enum value 0 (LIKE) on the wire when target is present.
+                return hasTarget ? LIKE_STATUS_LIKE : -1;
             } else if (!reader.skipField(wireType)) {
                 return -1;
             }
@@ -1290,7 +1773,9 @@ public final class PlaylistLikeButtonFilter {
             if (out.videoId == null) {
                 out.videoId = targetVid;
             }
-            if (status == LIKE_STATUS_LIKE) {
+            // Proto3 omits status = 0 (LIKE) on the wire.
+            final int effectiveStatus = (status == -1) ? LIKE_STATUS_LIKE : status;
+            if (effectiveStatus == LIKE_STATUS_LIKE) {
                 if (likeParams != null && !likeParams.isEmpty()) {
                     out.likeParams = likeParams;
                 }
@@ -1299,7 +1784,7 @@ public final class PlaylistLikeButtonFilter {
                             data, parentCommandOffset, parentCommandOffset + parentCommandLength
                     );
                 }
-            } else if (status == LIKE_STATUS_INDIFFERENT) {
+            } else if (effectiveStatus == LIKE_STATUS_INDIFFERENT) {
                 if (removeParams != null && !removeParams.isEmpty()) {
                     out.removeLikeParams = removeParams;
                 }
@@ -1312,30 +1797,48 @@ public final class PlaylistLikeButtonFilter {
         }
     }
 
-    private static void parseEntityMutationBytes(byte[] data, int depth) {
-        if (depth > 2 || data.length < 4) {
+    private static void parseEntityMutationBytes(byte[] data, int depth, boolean knownLikeStatusEntity) {
+        if (depth > 3 || data.length < 4) {
             return;
         }
         ProtoReader reader = new ProtoReader(data, 0, data.length);
         String keyStr = null;
         int statusVal = -1;
         int fieldCount = 0;
-        byte[] nestedCandidate = null;
+        boolean hasExtraLengthDelimited = false;
+        boolean handledNestedLikeEntity = false;
+        List<byte[]> nestedCandidates = null;
 
         int tag;
         while ((tag = reader.readTag()) != 0) {
             final int field = tag >>> 3;
             final int wireType = tag & 7;
             fieldCount++;
-            if (field == LIKE_STATUS_ENTITY_KEY_FIELD && wireType == WIRETYPE_LENGTH_DELIMITED) {
+
+            if (field == ENTITY_MUTATION_LIKE_STATUS_FIELD
+                    && wireType == WIRETYPE_LENGTH_DELIMITED
+                    && !knownLikeStatusEntity) {
+                byte[] likeEntityBytes = reader.readBytes();
+                if (likeEntityBytes == null) {
+                    return;
+                }
+                if (likeEntityBytes.length >= 4) {
+                    parseEntityMutationBytes(likeEntityBytes, depth + 1, true);
+                    handledNestedLikeEntity = true;
+                }
+            } else if (field == LIKE_STATUS_ENTITY_KEY_FIELD && wireType == WIRETYPE_LENGTH_DELIMITED) {
                 byte[] raw = reader.readBytes();
                 if (raw == null) {
                     return;
                 }
                 if (isLikelyUtf8Text(raw, 0, raw.length) && !isValidProtobufSlice(raw, 0, raw.length, true)) {
                     keyStr = new String(raw, StandardCharsets.UTF_8);
-                } else if (nestedCandidate == null && raw.length >= 4) {
-                    nestedCandidate = raw;
+                } else if (!knownLikeStatusEntity && depth < 3 && raw.length >= 4) {
+                    hasExtraLengthDelimited = true;
+                    if (nestedCandidates == null) {
+                        nestedCandidates = new ArrayList<>(2);
+                    }
+                    nestedCandidates.add(raw);
                 }
             } else if (field == LIKE_STATUS_ENTITY_STATUS_FIELD && wireType == WIRETYPE_VARINT) {
                 long v = reader.readVarint64();
@@ -1345,10 +1848,20 @@ public final class PlaylistLikeButtonFilter {
                 if (v >= LIKE_STATUS_LIKE && v <= LIKE_STATUS_INDIFFERENT) {
                     statusVal = (int) v;
                 }
-            } else if (wireType == WIRETYPE_LENGTH_DELIMITED && fieldCount == 1 && depth == 0) {
-                nestedCandidate = reader.readBytes();
-                if (nestedCandidate == null) {
+            } else if (wireType == WIRETYPE_LENGTH_DELIMITED) {
+                byte[] sub = reader.readBytes();
+                if (sub == null) {
                     return;
+                }
+                hasExtraLengthDelimited = true;
+                if (!knownLikeStatusEntity && depth < 3 && sub.length >= 4
+                        && isValidProtobufSlice(sub, 0, sub.length, false)) {
+                    if (nestedCandidates == null) {
+                        nestedCandidates = new ArrayList<>(2);
+                    }
+                    if (nestedCandidates.size() < 4) {
+                        nestedCandidates.add(sub);
+                    }
                 }
             } else if (!reader.skipField(wireType)) {
                 return;
@@ -1358,16 +1871,26 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
 
-        if (keyStr != null && statusVal >= 0 && fieldCount <= 5) {
-            String videoId = extractVideoIdFromLikeEntityKey(keyStr);
-            if (videoId != null) {
-                putLikeState(videoId, statusVal == LIKE_STATUS_LIKE ? STATE_LIKED : STATE_UNLIKED);
-                scheduleVisibleRowRefresh();
-                return;
+        if (!handledNestedLikeEntity && !hasExtraLengthDelimited && keyStr != null && fieldCount <= 5) {
+            ParsedEntityKey parsed = parseLikeEntityKey(keyStr);
+            if (parsed != null && parsed.videoId != null) {
+                final boolean confirmedLikeEntity = knownLikeStatusEntity
+                        || parsed.entityType == ENTITY_MUTATION_LIKE_STATUS_FIELD;
+                if (confirmedLikeEntity && (statusVal >= 0 || knownLikeStatusEntity || fieldCount == 1)) {
+                    final int state = (statusVal == -1 || statusVal == LIKE_STATUS_LIKE)
+                            ? STATE_LIKED
+                            : STATE_UNLIKED;
+                    putLikeState(parsed.videoId, state, true);
+                    scheduleVisibleRowRefresh();
+                    return;
+                }
             }
         }
-        if (nestedCandidate != null && fieldCount == 1) {
-            parseEntityMutationBytes(nestedCandidate, depth + 1);
+
+        if (nestedCandidates != null) {
+            for (byte[] candidate : nestedCandidates) {
+                parseEntityMutationBytes(candidate, depth + 1, false);
+            }
         }
     }
 
@@ -1443,11 +1966,13 @@ public final class PlaylistLikeButtonFilter {
     }
 
     /**
-     * Extracts an 11-character videoId from a URL-encoded Base64 LikeStatusEntity key.
+     * Decodes a YouTube EntityKey (URL-encoded Base64 protobuf) for LikeStatusEntity (type 62).
+     * Standard YouTube EntityKey encodes entity_id (videoId or nested wrapper) in field 2 (0x12)
+     * and entity_type (62) in field 3 (0x18 0x3E), with legacy keys using field 1 (0x0A).
      */
     @Nullable
-    static String extractVideoIdFromLikeEntityKey(@Nullable String rawKey) {
-        if (rawKey == null || rawKey.length() < 16 || rawKey.length() > 96) {
+    static ParsedEntityKey parseLikeEntityKey(@Nullable String rawKey) {
+        if (rawKey == null || rawKey.length() < 8 || rawKey.length() > 160) {
             return null;
         }
         try {
@@ -1460,18 +1985,74 @@ public final class PlaylistLikeButtonFilter {
             } catch (IllegalArgumentException ex) {
                 decoded = Base64.decode(decodedStr, Base64.DEFAULT);
             }
-            if (decoded == null || decoded.length < 13 || decoded.length > 48) {
+            if (decoded == null || decoded.length < 13 || decoded.length > 96) {
                 return null;
             }
-            String videoId = readStringField(decoded, 1);
-            if (videoId != null && isValidVideoId(videoId)) {
-                return videoId;
+            ProtoReader reader = new ProtoReader(decoded, 0, decoded.length);
+            String videoId = null;
+            int entityType = -1;
+            int tag;
+            while ((tag = reader.readTag()) != 0) {
+                final int field = tag >>> 3;
+                final int wireType = tag & 7;
+                if ((field == 2 || field == 1) && wireType == WIRETYPE_LENGTH_DELIMITED) {
+                    byte[] idBytes = reader.readBytes();
+                    if (idBytes == null) {
+                        return null;
+                    }
+                    if (videoId == null) {
+                        videoId = extractVideoIdFromEntityIdBytes(idBytes);
+                    }
+                } else if (field == 3 && wireType == WIRETYPE_VARINT) {
+                    long typeVal = reader.readVarint64();
+                    if (!reader.malformed && typeVal >= 0 && typeVal <= Integer.MAX_VALUE) {
+                        entityType = (int) typeVal;
+                    }
+                } else if (!reader.skipField(wireType)) {
+                    return null;
+                }
             }
+            if (reader.malformed || videoId == null) {
+                return null;
+            }
+            if (entityType != -1 && entityType != ENTITY_MUTATION_LIKE_STATUS_FIELD) {
+                return null;
+            }
+            return new ParsedEntityKey(videoId, entityType);
         } catch (Exception ex) {
             Log.d(TAG, "Ignoring non-video LikeStatusEntity key", ex);
             return null;
         }
+    }
+
+    @Nullable
+    private static String extractVideoIdFromEntityIdBytes(byte[] bytes) {
+        if (bytes.length == 11 && isLikelyUtf8Text(bytes, 0, bytes.length)) {
+            String candidate = new String(bytes, StandardCharsets.UTF_8);
+            if (isValidVideoId(candidate)) {
+                return candidate;
+            }
+        }
+        if (bytes.length >= 13 && bytes.length <= 64) {
+            String f1 = readStringField(bytes, 1);
+            if (f1 != null && isValidVideoId(f1)) {
+                return f1;
+            }
+            String f2 = readStringField(bytes, 2);
+            if (f2 != null && isValidVideoId(f2)) {
+                return f2;
+            }
+        }
         return null;
+    }
+
+    /**
+     * Extracts an 11-character videoId from a URL-encoded Base64 LikeStatusEntity key.
+     */
+    @Nullable
+    static String extractVideoIdFromLikeEntityKey(@Nullable String rawKey) {
+        ParsedEntityKey parsed = parseLikeEntityKey(rawKey);
+        return (parsed != null) ? parsed.videoId : null;
     }
 
     // =========================================================================
@@ -1657,6 +2238,15 @@ public final class PlaylistLikeButtonFilter {
             return false;
         }
 
+        // Hide redundant like button inside Liked Music while still syncing tracks as liked.
+        if (isLikedMusicTrack(matched)) {
+            if (!sessionMutatedVideoIds.contains(matched.videoId)) {
+                putLikeState(matched.videoId, STATE_LIKED, false);
+            }
+            holder.deactivate(host);
+            return false;
+        }
+
         final float density = host.getResources().getDisplayMetrics().density;
         final int hostW = host.getWidth();
         final int hostH = host.getHeight();
@@ -1687,12 +2277,12 @@ public final class PlaylistLikeButtonFilter {
         final int top = Math.max(0, Math.min(hostH - hitSize, centerY - (hitSize / 2)));
         final boolean liked = isVideoLiked(matched);
 
-        holder.bind(host, matched, liked, left, top, left + hitSize, top + hitSize, iconSize, density);
+        holder.bind(host, matched, liked, left, top, left + hitSize, top + hitSize, iconSize, density, isRtl);
         return true;
     }
 
     private static void refreshAllTrackedRows() {
-        // Refresh classic XML playlist rows.
+        // Refresh classic XML playlist & Up Next queue rows.
         if (!trackedClassicRows.isEmpty()) {
             List<View> rows = new ArrayList<>(trackedClassicRows.keySet());
             for (View row : rows) {
@@ -1720,7 +2310,7 @@ public final class PlaylistLikeButtonFilter {
                     continue;
                 }
                 if (holder.active && holder.boundTrack != null) {
-                    if (isEligibleLithoPlaylistRowContainer(host)) {
+                    if (isEligibleLithoPlaylistRowContainer(host) && !isLikedMusicTrack(holder.boundTrack)) {
                         final boolean liked = isVideoLiked(holder.boundTrack);
                         holder.updateLikedState(liked, false);
                     } else {
@@ -2030,19 +2620,47 @@ public final class PlaylistLikeButtonFilter {
         }
     }
 
+    private static boolean isLikedMusicTrack(TrackEntry track) {
+        if (isLikedMusicPlaylistId(track.playlistId)) {
+            return true;
+        }
+        return track.playlistId.isEmpty() && activePlaylistIsLikedMusic;
+    }
+
     private static boolean isVideoLiked(TrackEntry track) {
         Integer state = likeStateByVideoId.get(track.videoId);
         if (state != null) {
             return state == STATE_LIKED;
         }
-        return activePlaylistIsLikedMusic || isLikedMusicPlaylistId(track.playlistId);
+        return isLikedMusicPlaylistId(track.playlistId);
     }
 
-    private static void putLikeState(String videoId, int state) {
+    private static void putLikeState(String videoId, int state, boolean fromUserOrServer) {
         if (likeStateByVideoId.size() > MAX_LIKE_STATE_CACHE_SIZE) {
             likeStateByVideoId.clear();
         }
-        likeStateByVideoId.put(videoId, state);
+        Integer prev = likeStateByVideoId.put(videoId, state);
+        if (fromUserOrServer) {
+            sessionMutatedVideoIds.add(videoId);
+        }
+        if (fromUserOrServer || prev == null || prev != state) {
+            persistLikeState(videoId, state);
+        }
+    }
+
+    private static void persistLikeState(String videoId, int state) {
+        Context ctx = appContext;
+        if (ctx == null || (state != STATE_LIKED && state != STATE_UNLIKED)) {
+            return;
+        }
+        try {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(videoId, state)
+                    .apply();
+        } catch (Exception ex) {
+            Log.d(TAG, "Failed to persist like state for " + videoId, ex);
+        }
     }
 
     private static void onClassicLikeButtonTapped(View buttonView, ClassicRowHolder holder) {
@@ -2052,14 +2670,14 @@ public final class PlaylistLikeButtonFilter {
         }
 
         final boolean targetLiked = !isVideoLiked(track);
-        putLikeState(track.videoId, targetLiked ? STATE_LIKED : STATE_UNLIKED);
+        putLikeState(track.videoId, targetLiked ? STATE_LIKED : STATE_UNLIKED, true);
 
         buttonView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         holder.updateLikedState(targetLiked, true);
         scheduleVisibleRowRefresh();
 
         if (!dispatchLikeCommand(track, targetLiked)) {
-            putLikeState(track.videoId, targetLiked ? STATE_UNLIKED : STATE_LIKED);
+            putLikeState(track.videoId, targetLiked ? STATE_UNLIKED : STATE_LIKED, true);
             holder.updateLikedState(!targetLiked, false);
         }
     }
@@ -2071,14 +2689,14 @@ public final class PlaylistLikeButtonFilter {
         }
 
         final boolean targetLiked = !isVideoLiked(track);
-        putLikeState(track.videoId, targetLiked ? STATE_LIKED : STATE_UNLIKED);
+        putLikeState(track.videoId, targetLiked ? STATE_LIKED : STATE_UNLIKED, true);
 
         host.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         holder.updateLikedState(targetLiked, true);
         scheduleVisibleRowRefresh();
 
         if (!dispatchLikeCommand(track, targetLiked)) {
-            putLikeState(track.videoId, targetLiked ? STATE_UNLIKED : STATE_LIKED);
+            putLikeState(track.videoId, targetLiked ? STATE_UNLIKED : STATE_LIKED, true);
             holder.updateLikedState(!targetLiked, false);
         }
     }
@@ -2494,6 +3112,8 @@ public final class PlaylistLikeButtonFilter {
         @Nullable
         String videoId;
         @Nullable
+        String directVideoId;
+        @Nullable
         String thumbnailVideoId;
         @Nullable
         String playlistId;
@@ -2511,6 +3131,66 @@ public final class PlaylistLikeButtonFilter {
         byte[] unlikeCommandBytes;
         int inlineLikeState = STATE_UNKNOWN;
         final List<String> displayStrings = new ArrayList<>(12);
+    }
+
+    static final class ParsedEntityKey {
+        @Nullable
+        final String videoId;
+        final int entityType;
+
+        ParsedEntityKey(@Nullable String videoId, int entityType) {
+            this.videoId = videoId;
+            this.entityType = entityType;
+        }
+    }
+
+    private static final class TextFadeSpec {
+        final float fadeStart;
+        final float fadeEnd;
+        final float clearLeft;
+        final float clearRight;
+        final boolean rtl;
+        final boolean useSaveLayer;
+        @Nullable
+        private LinearGradient shader;
+
+        TextFadeSpec(
+                float fadeStart,
+                float fadeEnd,
+                float clearLeft,
+                float clearRight,
+                boolean rtl,
+                boolean useSaveLayer
+        ) {
+            this.fadeStart = fadeStart;
+            this.fadeEnd = fadeEnd;
+            this.clearLeft = clearLeft;
+            this.clearRight = clearRight;
+            this.rtl = rtl;
+            this.useSaveLayer = useSaveLayer;
+        }
+
+        boolean matches(TextFadeSpec other) {
+            return Float.compare(fadeStart, other.fadeStart) == 0
+                    && Float.compare(fadeEnd, other.fadeEnd) == 0
+                    && Float.compare(clearLeft, other.clearLeft) == 0
+                    && Float.compare(clearRight, other.clearRight) == 0
+                    && rtl == other.rtl
+                    && useSaveLayer == other.useSaveLayer;
+        }
+
+        LinearGradient getOrCreateShader() {
+            if (shader == null) {
+                final int startColor = rtl ? 0xFF000000 : 0x00000000;
+                final int endColor = rtl ? 0x00000000 : 0xFF000000;
+                shader = new LinearGradient(
+                        fadeStart, 0f, fadeEnd, 0f,
+                        startColor, endColor,
+                        Shader.TileMode.CLAMP
+                );
+            }
+            return shader;
+        }
     }
 
     private static final class TrackEntry {
@@ -2621,7 +3301,7 @@ public final class PlaylistLikeButtonFilter {
                     iv.setBackgroundResource(ripple.resourceId);
                 }
 
-                LikeButtonDrawable d = new LikeButtonDrawable(density, iconSize);
+                LikeButtonDrawable d = new LikeButtonDrawable(ctx, density, iconSize);
                 iv.setImageDrawable(d);
                 iv.setOnClickListener(v -> onClassicLikeButtonTapped(v, this));
 
@@ -2638,7 +3318,7 @@ public final class PlaylistLikeButtonFilter {
                 buttonView = iv;
                 drawable = d;
             } else if (drawable == null) {
-                drawable = new LikeButtonDrawable(density, iconSize);
+                drawable = new LikeButtonDrawable(ctx, density, iconSize);
                 buttonView.setImageDrawable(drawable);
             }
 
@@ -2760,6 +3440,7 @@ public final class PlaylistLikeButtonFilter {
         boolean deferredRetryPosted;
 
         private final Rect hitRect = new Rect();
+        private final List<WeakReference<ComponentHost>> maskedTextHosts = new ArrayList<>(2);
         private boolean trackingPress;
         private float downX;
         private float downY;
@@ -2779,14 +3460,15 @@ public final class PlaylistLikeButtonFilter {
                 int right,
                 int bottom,
                 int iconSize,
-                float density
+                float density,
+                boolean isRtl
         ) {
             final boolean trackChanged = boundTrack == null || !boundTrack.videoId.equals(track.videoId);
             boundTrack = track;
             hitRect.set(left, top, right, bottom);
 
             if (drawable == null) {
-                drawable = new LikeButtonDrawable(density, iconSize);
+                drawable = new LikeButtonDrawable(host.getContext(), density, iconSize);
             }
             if (!active) {
                 host.getOverlay().add(drawable);
@@ -2801,6 +3483,114 @@ public final class PlaylistLikeButtonFilter {
             } else {
                 drawable.setLiked(liked, false);
             }
+
+            applyTextFadeMasks(host, left, right, density, isRtl);
+        }
+
+        private void applyTextFadeMasks(
+                ComponentHost rowHost,
+                int btnLeft,
+                int btnRight,
+                float density,
+                boolean isRtl
+        ) {
+            List<ComponentHost> activeTargets = new ArrayList<>(2);
+            collectAndTagTextHosts(rowHost, 0, btnLeft, btnRight, density, isRtl, 0, activeTargets);
+
+            // Clear any stale text hosts from prior layout passes.
+            for (int i = maskedTextHosts.size() - 1; i >= 0; i--) {
+                ComponentHost prev = maskedTextHosts.get(i).get();
+                if (prev == null) {
+                    maskedTextHosts.remove(i);
+                } else if (!activeTargets.contains(prev)) {
+                    if (prev.getTag(TAG_TEXT_FADE_SPEC) != null) {
+                        prev.setTag(TAG_TEXT_FADE_SPEC, null);
+                        prev.invalidate();
+                    }
+                    maskedTextHosts.remove(i);
+                }
+            }
+            for (ComponentHost target : activeTargets) {
+                boolean alreadyTracked = false;
+                for (WeakReference<ComponentHost> ref : maskedTextHosts) {
+                    if (ref.get() == target) {
+                        alreadyTracked = true;
+                        break;
+                    }
+                }
+                if (!alreadyTracked) {
+                    maskedTextHosts.add(new WeakReference<>(target));
+                }
+            }
+        }
+
+        private static void collectAndTagTextHosts(
+                ViewGroup parent,
+                int offsetX,
+                int btnLeft,
+                int btnRight,
+                float density,
+                boolean isRtl,
+                int depth,
+                List<ComponentHost> outTargets
+        ) {
+            if (depth > 6) {
+                return;
+            }
+            final int count = parent.getChildCount();
+            for (int i = 0; i < count; i++) {
+                View child = parent.getChildAt(i);
+                if (child == null || child.getVisibility() != View.VISIBLE) {
+                    continue;
+                }
+                final int relLeft = offsetX + child.getLeft();
+                if (child instanceof ComponentHost ch) {
+                    TextContent tc = ch.getTextContent();
+                    if (tc != null && tc.getTextItems() != null && !tc.getTextItems().isEmpty()) {
+                        final int chW = ch.getWidth();
+                        final float localBtnLeft = btnLeft - relLeft;
+                        final float localBtnRight = btnRight - relLeft;
+                        if (chW > 0 && localBtnLeft < chW && localBtnRight > 0f) {
+                            final float gapPx = LITHO_TEXT_GAP_DP * density;
+                            final float fadePx = LITHO_TEXT_FADE_DP * density;
+                            final TextFadeSpec spec;
+                            if (!isRtl) {
+                                final float clearRight = Math.min(chW, localBtnRight);
+                                final float clearLeft = Math.max(0f, localBtnLeft - gapPx);
+                                final float fadeEnd = clearLeft;
+                                final float fadeStart = Math.max(0f, fadeEnd - fadePx);
+                                spec = new TextFadeSpec(fadeStart, fadeEnd, clearLeft, clearRight, false, true);
+                            } else {
+                                final float clearLeft = Math.max(0f, localBtnLeft);
+                                final float clearRight = Math.min(chW, localBtnRight + gapPx);
+                                final float fadeStart = clearRight;
+                                final float fadeEnd = Math.min(chW, fadeStart + fadePx);
+                                spec = new TextFadeSpec(fadeStart, fadeEnd, clearLeft, clearRight, true, true);
+                            }
+                            Object existing = ch.getTag(TAG_TEXT_FADE_SPEC);
+                            if (!(existing instanceof TextFadeSpec prevSpec) || !prevSpec.matches(spec)) {
+                                ch.setTag(TAG_TEXT_FADE_SPEC, spec);
+                                ch.invalidate();
+                            }
+                            outTargets.add(ch);
+                        }
+                    }
+                }
+                if (child instanceof ViewGroup vg) {
+                    collectAndTagTextHosts(vg, relLeft, btnLeft, btnRight, density, isRtl, depth + 1, outTargets);
+                }
+            }
+        }
+
+        private void clearTextFadeMasks() {
+            for (WeakReference<ComponentHost> ref : maskedTextHosts) {
+                ComponentHost ch = ref.get();
+                if (ch != null && ch.getTag(TAG_TEXT_FADE_SPEC) != null) {
+                    ch.setTag(TAG_TEXT_FADE_SPEC, null);
+                    ch.invalidate();
+                }
+            }
+            maskedTextHosts.clear();
         }
 
         void updateLikedState(boolean liked, boolean animate) {
@@ -2812,6 +3602,7 @@ public final class PlaylistLikeButtonFilter {
         void deactivate(ComponentHost host) {
             trackingPress = false;
             boundTrack = null;
+            clearTextFadeMasks();
             if (active && drawable != null) {
                 drawable.cancelAnimation();
                 drawable.setPressed(false);
@@ -2885,22 +3676,32 @@ public final class PlaylistLikeButtonFilter {
     }
 
     /**
-     * Lightweight Material thumbs-up Drawable shared by classic ImageView buttons and Litho overlays.
+     * Modern YouTube Cairo thumbs-up Drawable shared by classic/queue ImageViews and Litho overlays.
+     * Uses YouTube Music's own native Cairo vector drawables when available, falling back to a
+     * matching modern rounded YouTube thumbs-up vector path.
      */
     private static final class LikeButtonDrawable extends Drawable {
 
         private static final int COLOR_LIKED = 0xFFFFFFFF;
-        private static final int COLOR_UNLIKED = 0xBFFFFFFF;
+        private static final int COLOR_UNLIKED = 0xD9FFFFFF;
         private static final int COLOR_RIPPLE = 0x2EFFFFFF;
 
         private final int iconSize;
+        @Nullable
+        private final Drawable nativeOutlineDrawable;
+        @Nullable
+        private final Drawable nativeFillDrawable;
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path thumbPath = new Path();
-        private final Path cuffPath = new Path();
-        private final Path scaledThumbPath = new Path();
-        private final Path scaledCuffPath = new Path();
+        private final Path outlineContourPath = new Path();
+        private final Path outlineDividerPath = new Path();
+        private final Path fillCuffPath = new Path();
+        private final Path fillHandPath = new Path();
+        private final Path scaledOutlineContour = new Path();
+        private final Path scaledOutlineDivider = new Path();
+        private final Path scaledFillCuff = new Path();
+        private final Path scaledFillHand = new Path();
         private final Matrix pathMatrix = new Matrix();
 
         private boolean liked;
@@ -2911,14 +3712,36 @@ public final class PlaylistLikeButtonFilter {
         @Nullable
         private ValueAnimator animator;
 
-        LikeButtonDrawable(float density, int iconSize) {
+        LikeButtonDrawable(Context context, float density, int iconSize) {
             this.iconSize = iconSize;
+            ensureNativeIconIds(context);
+
+            Drawable loadedOutline = null;
+            Drawable loadedFill = null;
+            if (nativeOutlineThumbResId != 0 && nativeFillThumbResId != 0) {
+                try {
+                    Drawable rawOutline = context.getDrawable(nativeOutlineThumbResId);
+                    Drawable rawFill = context.getDrawable(nativeFillThumbResId);
+                    if (rawOutline != null && rawFill != null) {
+                        loadedOutline = rawOutline.mutate();
+                        loadedFill = rawFill.mutate();
+                        loadedOutline.setColorFilter(new PorterDuffColorFilter(COLOR_UNLIKED, PorterDuff.Mode.SRC_IN));
+                        loadedFill.setColorFilter(new PorterDuffColorFilter(COLOR_LIKED, PorterDuff.Mode.SRC_IN));
+                    }
+                } catch (Exception ex) {
+                    Log.d(TAG, "Falling back to built-in modern Cairo thumb icon", ex);
+                    loadedOutline = null;
+                    loadedFill = null;
+                }
+            }
+            this.nativeOutlineDrawable = loadedOutline;
+            this.nativeFillDrawable = loadedFill;
 
             fillPaint.setStyle(Paint.Style.FILL);
             fillPaint.setColor(COLOR_LIKED);
 
             strokePaint.setStyle(Paint.Style.STROKE);
-            strokePaint.setStrokeWidth(1.55f * density);
+            strokePaint.setStrokeWidth(1.5f * density);
             strokePaint.setStrokeCap(Paint.Cap.ROUND);
             strokePaint.setStrokeJoin(Paint.Join.ROUND);
             strokePaint.setColor(COLOR_UNLIKED);
@@ -2926,26 +3749,48 @@ public final class PlaylistLikeButtonFilter {
             ripplePaint.setStyle(Paint.Style.FILL);
             ripplePaint.setColor(COLOR_RIPPLE);
 
-            buildMaterialThumbPaths();
+            buildModernCairoThumbPaths();
         }
 
-        private void buildMaterialThumbPaths() {
-            cuffPath.reset();
-            cuffPath.addRoundRect(2.2f, 10.2f, 5.8f, 20.6f, 0.9f, 0.9f, Path.Direction.CW);
+        private void buildModernCairoThumbPaths() {
+            // Modern YouTube 2024+ Cairo outline thumbs-up: unified rounded silhouette + crisp wrist divider.
+            outlineContourPath.reset();
+            outlineContourPath.moveTo(7.4f, 10.2f);
+            outlineContourPath.lineTo(11.6f, 3.6f);
+            outlineContourPath.cubicTo(12.2f, 2.7f, 13.5f, 2.5f, 14.3f, 3.2f);
+            outlineContourPath.cubicTo(15.0f, 3.8f, 15.2f, 4.8f, 14.9f, 5.7f);
+            outlineContourPath.lineTo(13.8f, 9.2f);
+            outlineContourPath.lineTo(18.7f, 9.2f);
+            outlineContourPath.cubicTo(20.2f, 9.2f, 21.3f, 10.5f, 21.0f, 12.0f);
+            outlineContourPath.lineTo(19.7f, 18.2f);
+            outlineContourPath.cubicTo(19.4f, 19.5f, 18.2f, 20.5f, 16.8f, 20.5f);
+            outlineContourPath.lineTo(4.2f, 20.5f);
+            outlineContourPath.cubicTo(3.4f, 20.5f, 2.8f, 19.9f, 2.8f, 19.1f);
+            outlineContourPath.lineTo(2.8f, 11.6f);
+            outlineContourPath.cubicTo(2.8f, 10.8f, 3.4f, 10.2f, 4.2f, 10.2f);
+            outlineContourPath.close();
 
-            thumbPath.reset();
-            thumbPath.moveTo(8.2f, 10.0f);
-            thumbPath.lineTo(13.2f, 3.6f);
-            thumbPath.cubicTo(13.8f, 2.9f, 14.9f, 2.8f, 15.5f, 3.4f);
-            thumbPath.cubicTo(16.0f, 3.9f, 16.1f, 4.7f, 15.8f, 5.4f);
-            thumbPath.lineTo(14.7f, 9.2f);
-            thumbPath.lineTo(19.6f, 9.2f);
-            thumbPath.cubicTo(20.9f, 9.2f, 21.8f, 10.3f, 21.5f, 11.6f);
-            thumbPath.lineTo(20.0f, 18.6f);
-            thumbPath.cubicTo(19.7f, 19.8f, 18.7f, 20.6f, 17.5f, 20.6f);
-            thumbPath.lineTo(9.2f, 20.6f);
-            thumbPath.cubicTo(8.6f, 20.6f, 8.2f, 20.1f, 8.2f, 19.5f);
-            thumbPath.close();
+            outlineDividerPath.reset();
+            outlineDividerPath.moveTo(7.4f, 10.2f);
+            outlineDividerPath.lineTo(7.4f, 20.5f);
+
+            // Modern YouTube 2024+ Cairo filled thumbs-up: rounded cuff with clean modern cut + smooth hand.
+            fillCuffPath.reset();
+            fillCuffPath.addRoundRect(2.5f, 9.8f, 6.2f, 20.8f, 1.4f, 1.4f, Path.Direction.CW);
+
+            fillHandPath.reset();
+            fillHandPath.moveTo(8.0f, 9.9f);
+            fillHandPath.lineTo(11.9f, 3.4f);
+            fillHandPath.cubicTo(12.5f, 2.4f, 13.9f, 2.2f, 14.8f, 2.9f);
+            fillHandPath.cubicTo(15.5f, 3.6f, 15.8f, 4.6f, 15.4f, 5.6f);
+            fillHandPath.lineTo(14.3f, 8.9f);
+            fillHandPath.lineTo(18.8f, 8.9f);
+            fillHandPath.cubicTo(20.5f, 8.9f, 21.7f, 10.4f, 21.3f, 12.1f);
+            fillHandPath.lineTo(20.0f, 18.3f);
+            fillHandPath.cubicTo(19.6f, 19.8f, 18.3f, 20.8f, 16.8f, 20.8f);
+            fillHandPath.lineTo(9.2f, 20.8f);
+            fillHandPath.cubicTo(8.5f, 20.8f, 8.0f, 20.3f, 8.0f, 19.6f);
+            fillHandPath.close();
         }
 
         void setLikedImmediate(boolean newLiked) {
@@ -3020,14 +3865,28 @@ public final class PlaylistLikeButtonFilter {
         @Override
         protected void onBoundsChange(@NonNull Rect bounds) {
             super.onBoundsChange(bounds);
+            final float cx = bounds.exactCenterX();
+            final float cy = bounds.exactCenterY();
+            final int half = iconSize / 2;
+            final int iconLeft = Math.round(cx - half);
+            final int iconTop = Math.round(cy - half);
+            if (nativeOutlineDrawable != null) {
+                nativeOutlineDrawable.setBounds(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize);
+            }
+            if (nativeFillDrawable != null) {
+                nativeFillDrawable.setBounds(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize);
+            }
+
             final float scale = iconSize / 24f;
-            final float dx = bounds.exactCenterX() - (iconSize * 0.5f);
-            final float dy = bounds.exactCenterY() - (iconSize * 0.5f);
+            final float dx = cx - (iconSize * 0.5f);
+            final float dy = cy - (iconSize * 0.5f);
             pathMatrix.reset();
             pathMatrix.setScale(scale, scale);
             pathMatrix.postTranslate(dx, dy);
-            thumbPath.transform(pathMatrix, scaledThumbPath);
-            cuffPath.transform(pathMatrix, scaledCuffPath);
+            outlineContourPath.transform(pathMatrix, scaledOutlineContour);
+            outlineDividerPath.transform(pathMatrix, scaledOutlineDivider);
+            fillCuffPath.transform(pathMatrix, scaledFillCuff);
+            fillHandPath.transform(pathMatrix, scaledFillHand);
         }
 
         @Override
@@ -3052,13 +3911,23 @@ public final class PlaylistLikeButtonFilter {
             }
 
             if (liked) {
-                fillPaint.setAlpha((Color.alpha(COLOR_LIKED) * alpha) / 255);
-                canvas.drawPath(scaledCuffPath, fillPaint);
-                canvas.drawPath(scaledThumbPath, fillPaint);
+                if (nativeFillDrawable != null) {
+                    nativeFillDrawable.setAlpha(alpha);
+                    nativeFillDrawable.draw(canvas);
+                } else {
+                    fillPaint.setAlpha((Color.alpha(COLOR_LIKED) * alpha) / 255);
+                    canvas.drawPath(scaledFillCuff, fillPaint);
+                    canvas.drawPath(scaledFillHand, fillPaint);
+                }
             } else {
-                strokePaint.setAlpha((Color.alpha(COLOR_UNLIKED) * alpha) / 255);
-                canvas.drawPath(scaledCuffPath, strokePaint);
-                canvas.drawPath(scaledThumbPath, strokePaint);
+                if (nativeOutlineDrawable != null) {
+                    nativeOutlineDrawable.setAlpha((Color.alpha(COLOR_UNLIKED) * alpha) / 255);
+                    nativeOutlineDrawable.draw(canvas);
+                } else {
+                    strokePaint.setAlpha((Color.alpha(COLOR_UNLIKED) * alpha) / 255);
+                    canvas.drawPath(scaledOutlineContour, strokePaint);
+                    canvas.drawPath(scaledOutlineDivider, strokePaint);
+                }
             }
             canvas.restore();
         }
@@ -3073,6 +3942,14 @@ public final class PlaylistLikeButtonFilter {
         public void setColorFilter(@Nullable ColorFilter colorFilter) {
             fillPaint.setColorFilter(colorFilter);
             strokePaint.setColorFilter(colorFilter);
+            if (colorFilter != null) {
+                if (nativeOutlineDrawable != null) {
+                    nativeOutlineDrawable.setColorFilter(colorFilter);
+                }
+                if (nativeFillDrawable != null) {
+                    nativeFillDrawable.setColorFilter(colorFilter);
+                }
+            }
             invalidateSelf();
         }
 

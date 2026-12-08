@@ -204,6 +204,42 @@ private object PlaylistContributorAvatarsIdFingerprint : Fingerprint(
 )
 
 /**
+ * Now Playing "Up Next" queue song row root container (PlaylistPanelVideoPresenter).
+ */
+private object PlaylistPanelVideoItemIdFingerprint : Fingerprint(
+    filters = listOf(
+        resourceLiteral(ResourceType.ID, "playlist_panel_video_item")
+    )
+)
+
+/**
+ * Now Playing "Up Next" queue trailing menu/drag-handle anchor container.
+ */
+private object PlaylistPanelMenuAnchorIdFingerprint : Fingerprint(
+    filters = listOf(
+        resourceLiteral(ResourceType.ID, "menu_anchor_container")
+    )
+)
+
+/**
+ * Now Playing "Up Next" queue byline container (artist/duration metadata row).
+ */
+private object PlaylistPanelBylineContainerIdFingerprint : Fingerprint(
+    filters = listOf(
+        resourceLiteral(ResourceType.ID, "byline_container")
+    )
+)
+
+/**
+ * Now Playing "Up Next" queue drag handle indicator.
+ */
+private object PlaylistPanelDragHandleIdFingerprint : Fingerprint(
+    filters = listOf(
+        resourceLiteral(ResourceType.ID, "drag_handle_indicator")
+    )
+)
+
+/**
  * Litho ComponentHost.onLayout override (not obfuscated).
  */
 private object PlaylistComponentHostLayoutFingerprint : Fingerprint(
@@ -211,6 +247,16 @@ private object PlaylistComponentHostLayoutFingerprint : Fingerprint(
     name = "onLayout",
     returnType = "V",
     parameters = listOf("Z", "I", "I", "I", "I")
+)
+
+/**
+ * Litho ComponentHost.dispatchDraw override (not obfuscated).
+ */
+private object PlaylistComponentHostDispatchDrawFingerprint : Fingerprint(
+    definingClass = COMPONENT_HOST_CLASS,
+    name = "dispatchDraw",
+    returnType = "V",
+    parameters = listOf("Landroid/graphics/Canvas;")
 )
 
 /**
@@ -302,6 +348,7 @@ private fun findViewAccessor(classDef: ClassDef): Pair<Method?, Field?> {
         "Landroid/view/View;",
         "Landroid/view/ViewGroup;",
         "Landroid/widget/RelativeLayout;",
+        "Landroid/widget/FrameLayout;",
         SWIPE_LAYOUT_CLASS
     )
 
@@ -332,6 +379,7 @@ private fun findViewAccessor(classDef: ClassDef): Pair<Method?, Field?> {
             sameClass || !AccessFlags.PRIVATE.isSet(it.accessFlags)
         }
         val preferredField = accessibleFields.firstOrNull { it.type == SWIPE_LAYOUT_CLASS }
+            ?: accessibleFields.firstOrNull { it.type == "Landroid/widget/FrameLayout;" }
             ?: accessibleFields.firstOrNull { it.type == "Landroid/view/ViewGroup;" }
             ?: accessibleFields.firstOrNull { it.type == "Landroid/widget/RelativeLayout;" }
             ?: accessibleFields.firstOrNull { it.type == "Landroid/view/View;" }
@@ -365,6 +413,14 @@ private data class TwoColumnBindTarget(
     val protoWrapperField: Field?
 )
 
+private fun areLeadingParamsRefTypes(method: Method, upToIndex: Int): Boolean {
+    if (upToIndex < 0 || upToIndex > 2 || upToIndex >= method.parameterTypes.size) return false
+    for (i in 0..upToIndex) {
+        if (!method.parameterTypes[i].toString().startsWith("L")) return false
+    }
+    return true
+}
+
 private fun findTwoColumnBindTarget(classDef: ClassDef, messageClass: String): TwoColumnBindTarget? {
     val candidates = classDef.methods
         .filter { m ->
@@ -374,17 +430,16 @@ private fun findTwoColumnBindTarget(classDef: ClassDef, messageClass: String): T
                 m.name != "<init>" &&
                 m.returnType == "V" &&
                 m.implementation != null &&
-                m.parameterTypes.size in 1..3 &&
-                m.parameterTypes.all { it.toString().startsWith("L") }
+                m.parameterTypes.size in 1..4
         }
         .sortedWith(
             compareBy<Method> { AccessFlags.PRIVATE.isSet(it.accessFlags) }
                 .thenByDescending { it.implementation?.instructions?.count() ?: 0 }
         )
 
-    // Priority 1: Non-synthetic 2-arg Presenter.bind(PresentContext, MusicTwoColumnItemRenderer)
+    // Priority 1: Non-synthetic 2-arg Presenter.bind(PresentContext, ItemRendererProto)
     for (m in candidates) {
-        if (m.parameterTypes.size != 2) continue
+        if (m.parameterTypes.size != 2 || !areLeadingParamsRefTypes(m, 1)) continue
         if (AccessFlags.SYNTHETIC.isSet(m.accessFlags) || AccessFlags.BRIDGE.isSet(m.accessFlags)) continue
         val p1 = m.parameterTypes[1].toString()
         if (isSubclassOf(p1, messageClass)) {
@@ -398,7 +453,7 @@ private fun findTwoColumnBindTarget(classDef: ClassDef, messageClass: String): T
 
     // Priority 2: R8-inlined Presenter.present(PresentContext, Object) containing check-cast to proto
     for (m in candidates) {
-        if (m.parameterTypes.size != 2) continue
+        if (m.parameterTypes.size != 2 || !areLeadingParamsRefTypes(m, 1)) continue
         val p1 = m.parameterTypes[1].toString()
         if (p1 != "Ljava/lang/Object;") continue
         val castTypes = m.implementation?.instructions
@@ -416,10 +471,12 @@ private fun findTwoColumnBindTarget(classDef: ClassDef, messageClass: String): T
         }
     }
 
-    // Priority 3: 1-arg or 3-arg non-synthetic bind method receiving the item proto
+    // Priority 3: 1..4-arg non-synthetic bind method receiving the item proto at param index 0..2
+    // (all params up to itemParamIndex must be reference types for DEX-safe invoke-static/range).
     for (m in candidates) {
         if (AccessFlags.SYNTHETIC.isSet(m.accessFlags) || AccessFlags.BRIDGE.isSet(m.accessFlags)) continue
         for (idx in m.parameterTypes.indices) {
+            if (!areLeadingParamsRefTypes(m, idx)) break
             val pt = m.parameterTypes[idx].toString()
             if (isSubclassOf(pt, messageClass)) {
                 return TwoColumnBindTarget(m, idx, null)
@@ -645,16 +702,27 @@ val playlistLikeButtonPatch = patch(
         }
 
         // 5. Hook classic XML playlist song rows (MusicTwoColumnItemPresenter binding
-        //    two_column_item_content_parent) so regular playlists, Liked Music, and albums display
-        //    a native ImageView like button directly inside two_column_item_content.
+        //    two_column_item_content_parent) AND Now Playing "Up Next" queue rows
+        //    (PlaylistPanelVideoPresenter binding playlist_panel_video_item) so both regular
+        //    playlists and Up Next display a native clickable ImageView like button with clean
+        //    title ellipsizing and native scrolling/swiping/reordering.
         PlaylistTwoColumnItemParentIdFingerprint.clearMatch()
         PlaylistContributorAvatarsIdFingerprint.clearMatch()
+        PlaylistPanelVideoItemIdFingerprint.clearMatch()
+        PlaylistPanelMenuAnchorIdFingerprint.clearMatch()
+        PlaylistPanelBylineContainerIdFingerprint.clearMatch()
+        PlaylistPanelDragHandleIdFingerprint.clearMatch()
+
         val hookedPresenterClasses = HashSet<String>()
-        var twoColumnHooksInstalled = 0
+        var classicPresenterHooksInstalled = 0
 
         val presenterMatches = buildList {
             addAll(PlaylistTwoColumnItemParentIdFingerprint.matchAll())
             addAll(PlaylistContributorAvatarsIdFingerprint.matchAll())
+            addAll(PlaylistPanelVideoItemIdFingerprint.matchAll())
+            addAll(PlaylistPanelMenuAnchorIdFingerprint.matchAll())
+            addAll(PlaylistPanelBylineContainerIdFingerprint.matchAll())
+            addAll(PlaylistPanelDragHandleIdFingerprint.matchAll())
         }
 
         presenterMatches.forEach { presenterMatch ->
@@ -774,16 +842,16 @@ val playlistLikeButtonPatch = patch(
             mutableBindMethod.findInstructionIndicesReversedOrThrow(Opcode.RETURN_VOID).forEach { index ->
                 mutableBindMethod.addInstructionsAtControlFlowLabel(index, hookInsn)
             }
-            twoColumnHooksInstalled++
+            classicPresenterHooksInstalled++
         }
 
-        if (twoColumnHooksInstalled == 0) {
-            throw PatchException("Playlist song like button: failed to hook MusicTwoColumnItemPresenter")
+        if (classicPresenterHooksInstalled == 0) {
+            throw PatchException("Playlist song like button: failed to hook classic playlist/queue presenters")
         }
 
         // 6. Attach the like button drawable directly to Litho playlist row ComponentHosts
-        //    (e.g. Recap playlists) and handle taps in ComponentHost.dispatchTouchEvent so
-        //    scrolling, clipping, and animations stay 100% native.
+        //    (e.g. Recap playlists), apply a smooth trailing fade mask in dispatchDraw so long
+        //    titles never extend behind the like button, and handle taps in dispatchTouchEvent.
         PlaylistComponentHostLayoutFingerprint.clearMatch()
         PlaylistComponentHostLayoutFingerprint.method.apply {
             findInstructionIndicesReversedOrThrow(Opcode.RETURN_VOID).forEach { index ->
@@ -792,6 +860,22 @@ val playlistLikeButtonPatch = patch(
                     "invoke-static/range { p0 .. p0 }, $PLAYLIST_LIKE_CLASS->onComponentHostLayout($COMPONENT_HOST_CLASS)V"
                 )
             }
+        }
+
+        PlaylistComponentHostDispatchDrawFingerprint.clearMatch()
+        PlaylistComponentHostDispatchDrawFingerprint.method.apply {
+            findInstructionIndicesReversedOrThrow(Opcode.RETURN_VOID).forEach { index ->
+                addInstructionsAtControlFlowLabel(
+                    index,
+                    "invoke-static/range { p0 .. p1 }, " +
+                        "$PLAYLIST_LIKE_CLASS->onComponentHostDispatchDrawEnd(${COMPONENT_HOST_CLASS}Landroid/graphics/Canvas;)V"
+                )
+            }
+            addInstruction(
+                0,
+                "invoke-static/range { p0 .. p1 }, " +
+                    "$PLAYLIST_LIKE_CLASS->onComponentHostDispatchDrawStart(${COMPONENT_HOST_CLASS}Landroid/graphics/Canvas;)V"
+            )
         }
 
         PlaylistComponentHostTouchFingerprint.clearMatch()
