@@ -2,6 +2,7 @@ package app.morphe.extension.music.patches.miniplayer;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
@@ -16,6 +17,7 @@ import android.os.Looper;
 import android.text.TextUtils;
 import android.util.Base64;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
@@ -24,6 +26,7 @@ import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.ImageView;
+import android.widget.RelativeLayout;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
@@ -33,15 +36,18 @@ import com.facebook.litho.ComponentHost;
 import com.facebook.litho.TextContent;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.ref.WeakReference;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -49,14 +55,20 @@ import java.util.regex.Pattern;
  * Runtime extension for the "Playlist song like button" patch.
  *
  * Design:
- * 1. Inspects Litho Element protobufs (via ElementProtoParser hook) to catalog playlist song rows
- *    (videoId, playlistId, title, subtitle) and detect active playlist page headers.
- * 2. Observes EntityMutationPayload updates and live like/dislike/removelike endpoints to maintain
- *    authoritative per-videoId like state.
- * 3. Renders a native Material thumbs-up Drawable directly inside each playlist song row's own
- *    ComponentHost ViewOverlay (hardware-locked to scrolling, clipping, fading, and transitions)
- *    and handles taps in ComponentHost.dispatchTouchEvent.
- * 4. Dispatches real LikeEndpoint commands directly through YouTube Music's own CommandResolver.
+ * 1. Classic XML playlists (user playlists, Liked Music, albums): hooks MusicTwoColumnItemPresenter
+ *    on bind to read the row's exact MusicTwoColumnItemRenderer protobuf (videoId, playlistId,
+ *    initial like state, and exact LikeEndpoint commands) and adds a real native clickable ImageView
+ *    inside two_column_item_content next to contextual_menu_container so titles ellipsize cleanly
+ *    and scrolling/swiping/animations stay 100% native.
+ * 2. Litho playlists (e.g. Recap): inspects Litho Element protobufs and draws a native
+ *    LikeButtonDrawable inside the row's ComponentHost ViewOverlay with touch handling in
+ *    ComponentHost.dispatchTouchEvent.
+ * 3. Command dispatch: captures BOTH the composite AccountScopeCommandRouter AND every
+ *    CommandMappingFactory instance (Activity + Account scopes) on construction, using a mutable
+ *    HashMap and synchronous unknown-command detection so LikeEndpoint (63158558) always executes
+ *    through YouTube Music's authenticated Account-scoped handler.
+ * 4. Live state sync: observes EntityMutationPayload updates and live like/dislike/removelike
+ *    InnerTube requests to keep all visible classic and Litho rows synchronized.
  */
 @SuppressWarnings("unused")
 public final class PlaylistLikeButtonFilter {
@@ -64,12 +76,29 @@ public final class PlaylistLikeButtonFilter {
     private static final String TAG = "MorphePlaylistLike";
 
     /**
-     * Patch interface implemented on YouTube Music's CommandResolver class.
+     * Patch interface implemented on YouTube Music's CommandMappingFactory class.
      */
     public interface CommandExecutor {
         void patch_playlistLikeExecuteCommand(byte[] commandBytes);
 
-        byte[] patch_playlistLikeSerializeCommand(Object command);
+        boolean patch_playlistLikeExecuteOnResolver(@Nullable Object resolver, byte[] commandBytes);
+
+        @Nullable
+        byte[] patch_playlistLikeSerializeCommand(@Nullable Object command);
+    }
+
+    /**
+     * Patch interface implemented on YouTube Music's classic MusicTwoColumnItemPresenter class.
+     */
+    public interface TwoColumnPresenterBridge {
+        @Nullable
+        View patch_playlistLikeGetView();
+
+        @Nullable
+        Object patch_playlistLikeGetCommandResolver();
+
+        @Nullable
+        byte[] patch_playlistLikeSerializeItem(@Nullable Object item);
     }
 
     // Verified YouTube / YouTube Music InnerTube protobuf field numbers.
@@ -91,6 +120,10 @@ public final class PlaylistLikeButtonFilter {
     private static final int LIKE_ENDPOINT_REMOVE_LIKE_PARAMS_FIELD = 7;
     private static final int RATING_TARGET_VIDEO_ID_FIELD = 1;
 
+    private static final int TOGGLE_MENU_DEFAULT_ENDPOINT_FIELD = 3;
+    private static final int TOGGLE_MENU_TOGGLED_ENDPOINT_FIELD = 6;
+    private static final int TOGGLE_MENU_IS_TOGGLED_FIELD = 7;
+
     private static final int LIKE_STATUS_ENTITY_KEY_FIELD = 1;
     private static final int LIKE_STATUS_ENTITY_STATUS_FIELD = 2;
 
@@ -108,10 +141,11 @@ public final class PlaylistLikeButtonFilter {
     private static final int WIRETYPE_FIXED32 = 5;
     private static final int MAX_PROTO_FIELD_NUMBER = 536_870_911;
 
-    // Fast pre-scan wire tag bytes for WatchEndpoint (field 48687757, wire type 2).
-    private static final byte[] WATCH_ENDPOINT_TAG_BYTES = {
-            (byte) 0xEA, (byte) 0xA8, (byte) 0xDD, (byte) 0xB9, 0x01
-    };
+    // Fast pre-scan wire tag bytes computed directly from field numbers.
+    private static final byte[] WATCH_ENDPOINT_TAG_BYTES =
+            encodeTagBytes(COMMAND_WATCH_ENDPOINT_FIELD, WIRETYPE_LENGTH_DELIMITED);
+    private static final byte[] LIKE_ENDPOINT_TAG_BYTES =
+            encodeTagBytes(COMMAND_LIKE_ENDPOINT_FIELD, WIRETYPE_LENGTH_DELIMITED);
     private static final byte[] PAGE_HEADER_MARKER =
             "music_page_header.".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] BLURRED_HEADER_MARKER =
@@ -136,7 +170,7 @@ public final class PlaylistLikeButtonFilter {
     private static final int MAX_TRACK_CATALOG_SIZE = 1600;
     private static final int MAX_LIKE_STATE_CACHE_SIZE = 4000;
     private static final int MAX_ROW_TEXT_DEPTH = 6;
-    private static final int MAX_PARENT_WALK = 12;
+    private static final int MAX_PARENT_WALK = 16;
 
     private static final float MIN_ROW_HEIGHT_DP = 44f;
     private static final float MAX_ROW_HEIGHT_DP = 116f;
@@ -150,17 +184,51 @@ public final class PlaylistLikeButtonFilter {
     private static final long REFRESH_DEBOUNCE_MS = 32L;
     private static final long ANIMATION_DURATION_MS = 230L;
 
-    // Key used with View.setTag(int, Object); chosen from app resource ID range to avoid collisions.
+    // App-range IDs to avoid collisions with framework or APK resources.
     private static final int TAG_ROW_HOLDER = 0x7F0A5E11;
+    private static final int TAG_CLASSIC_HOLDER = 0x7F0A5E12;
+    private static final int LIKE_BUTTON_VIEW_ID = 0x7F0B5E12;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
+    // CommandExecutor (CommandMappingFactory) and composite CommandResolver registries.
+    private static final CopyOnWriteArrayList<WeakReference<CommandExecutor>> commandExecutors =
+            new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<WeakReference<Object>> compositeResolvers =
+            new CopyOnWriteArrayList<>();
+
     @Nullable
-    private static volatile CommandExecutor commandExecutor;
+    private static volatile CommandExecutor primaryExecutor;
+    @Nullable
+    private static volatile CommandExecutor likeCapableExecutor;
+
+    // Main-thread synchronous dispatch tracking used to detect "Unknown command not resolved".
+    private static boolean dispatchingLikeCommand = false;
+    private static int dispatchResolvedCount = 0;
+    private static int dispatchRejectedCount = 0;
+    private static int dispatchLikeEndpointCount = 0;
+    @Nullable
+    private static CommandExecutor dispatchLastExecutor;
+    @Nullable
+    private static CommandExecutor dispatchAcceptedExecutor;
 
     private static volatile String activePlaylistId = "";
     private static volatile boolean activePageIsPlaylist = false;
     private static volatile boolean activePlaylistIsLikedMusic = false;
+
+    // Cached view resource IDs resolved lazily from Context.
+    private static volatile boolean viewIdsResolved = false;
+    private static int idTwoColumnItemContent;
+    private static int idContextualMenuContainer;
+    private static int idContextualMenuAnchor;
+    private static int idDetailsContainer;
+    private static int idContributorAvatarsContainer;
+    private static int idMusicPlayButton;
+    private static int idDetailPageAppBar;
+    private static int idPlaylistDetailPageHeader;
+    private static int idQueueList;
+    private static int idPlayerPage;
+    private static int idMiniPlayer;
 
     private static final Object CATALOG_LOCK = new Object();
     private static final Map<String, TrackEntry> tracksByVideoId = new LinkedHashMap<>(256, 0.75f, true) {
@@ -173,13 +241,14 @@ public final class PlaylistLikeButtonFilter {
 
     private static final Map<String, Integer> likeStateByVideoId = new ConcurrentHashMap<>(256);
 
-    // Main-thread only weak registry of row-sized ComponentHosts so state changes refresh visible rows.
+    // Main-thread only weak registries so live like changes refresh every visible row.
     private static final Map<ComponentHost, RowHolder> trackedHosts = new WeakHashMap<>(64);
+    private static final Map<View, ClassicRowHolder> trackedClassicRows = new WeakHashMap<>(64);
     private static boolean refreshScheduled = false;
 
     private static final Runnable REFRESH_VISIBLE_ROWS_RUNNABLE = () -> {
         refreshScheduled = false;
-        refreshAllTrackedHosts();
+        refreshAllTrackedRows();
     };
 
     private PlaylistLikeButtonFilter() {
@@ -190,7 +259,49 @@ public final class PlaylistLikeButtonFilter {
     // =========================================================================
 
     /**
-     * Injection point. Called when YouTube Music's CommandResolver executes any Command.
+     * Injection point. Called at the end of every CommandMappingFactory constructor.
+     */
+    public static void onCommandExecutorCreated(@Nullable CommandExecutor executor) {
+        try {
+            if (executor == null) {
+                return;
+            }
+            registerCommandExecutor(executor);
+        } catch (Exception ex) {
+            Log.e(TAG, "onCommandExecutorCreated failure", ex);
+        }
+    }
+
+    /**
+     * Injection point. Called at the end of composite CommandResolver constructors
+     * (such as AccountScopeCommandRouter).
+     */
+    public static void onCompositeResolverCreated(@Nullable Object resolver) {
+        try {
+            if (resolver == null) {
+                return;
+            }
+            registerCompositeResolver(resolver);
+        } catch (Exception ex) {
+            Log.e(TAG, "onCompositeResolverCreated failure", ex);
+        }
+    }
+
+    /**
+     * Injection point. Called right before CommandMappingFactory logs
+     * "Unknown command not resolved".
+     */
+    public static void onCommandNotResolved() {
+        if (dispatchingLikeCommand) {
+            dispatchRejectedCount++;
+            if (dispatchLastExecutor != null && dispatchAcceptedExecutor == dispatchLastExecutor) {
+                dispatchAcceptedExecutor = null;
+            }
+        }
+    }
+
+    /**
+     * Injection point. Called when YouTube Music's CommandMappingFactory resolves any Command.
      */
     public static void onCommandResolved(
             @Nullable CommandExecutor executor,
@@ -198,7 +309,12 @@ public final class PlaylistLikeButtonFilter {
     ) {
         try {
             if (executor != null) {
-                commandExecutor = executor;
+                registerCommandExecutor(executor);
+                if (dispatchingLikeCommand) {
+                    dispatchResolvedCount++;
+                    dispatchLastExecutor = executor;
+                    dispatchAcceptedExecutor = executor;
+                }
             }
             if (executor == null || command == null) {
                 return;
@@ -211,6 +327,39 @@ public final class PlaylistLikeButtonFilter {
         } catch (Exception ex) {
             Log.e(TAG, "onCommandResolved failure", ex);
         }
+    }
+
+    /**
+     * Injection point for 1-arg MusicTwoColumnItemPresenter bind methods.
+     */
+    public static void onTwoColumnItemBound1(
+            @Nullable TwoColumnPresenterBridge bridge,
+            @Nullable Object item
+    ) {
+        handleTwoColumnItemBound(bridge, item);
+    }
+
+    /**
+     * Injection point for 2-arg MusicTwoColumnItemPresenter bind methods.
+     */
+    public static void onTwoColumnItemBound2(
+            @Nullable TwoColumnPresenterBridge bridge,
+            @Nullable Object presentContext,
+            @Nullable Object item
+    ) {
+        handleTwoColumnItemBound(bridge, item);
+    }
+
+    /**
+     * Injection point for 3-arg MusicTwoColumnItemPresenter bind methods.
+     */
+    public static void onTwoColumnItemBound3(
+            @Nullable TwoColumnPresenterBridge bridge,
+            @Nullable Object arg1,
+            @Nullable Object arg2,
+            @Nullable Object item
+    ) {
+        handleTwoColumnItemBound(bridge, item);
     }
 
     /**
@@ -267,6 +416,9 @@ public final class PlaylistLikeButtonFilter {
             @Nullable String videoId
     ) {
         try {
+            if (dispatchingLikeCommand) {
+                dispatchLikeEndpointCount++;
+            }
             if (serviceName == null || videoId == null || !isValidVideoId(videoId)) {
                 return;
             }
@@ -299,7 +451,7 @@ public final class PlaylistLikeButtonFilter {
             }
 
             RowHolder existing = getHolder(host);
-            if (!isEligiblePlaylistRowContainer(host)) {
+            if (!isEligibleLithoPlaylistRowContainer(host)) {
                 if (existing != null) {
                     detachHolder(host, existing);
                 }
@@ -313,7 +465,6 @@ public final class PlaylistLikeButtonFilter {
 
             final boolean bound = bindRowHost(host, existing);
             if (!bound && !existing.deferredRetryPosted) {
-                // Litho may finish mounting text drawables immediately after onLayout.
                 existing.deferredRetryPosted = true;
                 RowHolder holderRef = existing;
                 host.post(() -> {
@@ -349,6 +500,293 @@ public final class PlaylistLikeButtonFilter {
             Log.e(TAG, "onComponentHostTouch failure", ex);
             return false;
         }
+    }
+
+    // =========================================================================
+    // Classic XML Playlist Row Binding (two_column_item_content)
+    // =========================================================================
+
+    private static void handleTwoColumnItemBound(
+            @Nullable TwoColumnPresenterBridge bridge,
+            @Nullable Object item
+    ) {
+        try {
+            if (bridge == null) {
+                return;
+            }
+            Object resolver = bridge.patch_playlistLikeGetCommandResolver();
+            if (resolver != null) {
+                registerCompositeResolver(resolver);
+            }
+
+            View rootView = bridge.patch_playlistLikeGetView();
+            if (rootView == null) {
+                return;
+            }
+            ensureViewIds(rootView.getContext());
+
+            ClassicRowHolder holder = getOrCreateClassicHolder(rootView);
+            byte[] itemBytes = bridge.patch_playlistLikeSerializeItem(item);
+            if (itemBytes == null || itemBytes.length < 8) {
+                holder.boundTrack = null;
+                holder.hideButton();
+                return;
+            }
+
+            TrackEntry entry = parseClassicTwoColumnItem(itemBytes);
+            if (entry == null) {
+                holder.boundTrack = null;
+                holder.hideButton();
+                return;
+            }
+
+            holder.boundTrack = entry;
+            updateClassicRowButton(rootView, holder, false);
+        } catch (Exception ex) {
+            Log.e(TAG, "handleTwoColumnItemBound failure", ex);
+        }
+    }
+
+    @Nullable
+    private static TrackEntry parseClassicTwoColumnItem(byte[] bytes) {
+        ElementTrackScan scan = new ElementTrackScan();
+        scanElementProto(bytes, 0, bytes.length, 0, scan);
+
+        String resolvedVideoId = scan.videoId;
+        if ((resolvedVideoId == null || resolvedVideoId.isEmpty())
+                && scan.thumbnailVideoId != null
+                && isValidVideoId(scan.thumbnailVideoId)) {
+            resolvedVideoId = scan.thumbnailVideoId;
+        }
+        if (resolvedVideoId == null || !isValidVideoId(resolvedVideoId)) {
+            return null;
+        }
+
+        final boolean hasPlaylistSetId = scan.playlistSetVideoId != null && !scan.playlistSetVideoId.isEmpty();
+        final boolean hasPlaylistId = scan.playlistId != null && !scan.playlistId.isEmpty();
+        final String playlistId = hasPlaylistId ? normalizePlaylistId(scan.playlistId) : activePlaylistId;
+        final boolean hasPlaylistContext = hasPlaylistSetId
+                || (hasPlaylistId && !isRadioMixPlaylistId(playlistId));
+
+        if (hasPlaylistSetId && hasPlaylistId && (scan.watchParams == null || scan.watchParams.isEmpty())) {
+            activePageIsPlaylist = true;
+            if (!playlistId.isEmpty()) {
+                activePlaylistId = playlistId;
+                if (isLikedMusicPlaylistId(playlistId)) {
+                    activePlaylistIsLikedMusic = true;
+                }
+            }
+        }
+
+        String title = "";
+        for (String raw : scan.displayStrings) {
+            String trimmed = raw.trim();
+            if (!trimmed.isEmpty() && !isNonTitleUiString(trimmed, trimmed.toLowerCase(Locale.US))) {
+                title = trimmed;
+                break;
+            }
+        }
+
+        TrackEntry entry = new TrackEntry(
+                resolvedVideoId,
+                playlistId,
+                title,
+                normalizeForMatch(title),
+                "",
+                scan.likeParams,
+                scan.removeLikeParams,
+                scan.likeCommandBytes,
+                scan.unlikeCommandBytes,
+                hasPlaylistContext
+        );
+
+        // Authoritative initial like state from the row's own ToggleMenuServiceItemRenderer
+        // (unless the user already mutated this videoId in this session).
+        if (scan.inlineLikeState != STATE_UNKNOWN) {
+            likeStateByVideoId.putIfAbsent(entry.videoId, scan.inlineLikeState);
+        } else if (isLikedMusicPlaylistId(playlistId) || activePlaylistIsLikedMusic) {
+            likeStateByVideoId.putIfAbsent(entry.videoId, STATE_LIKED);
+        }
+
+        synchronized (CATALOG_LOCK) {
+            tracksByVideoId.put(entry.videoId, entry);
+        }
+
+        return entry;
+    }
+
+    private static ClassicRowHolder getOrCreateClassicHolder(View rootView) {
+        Object tag = rootView.getTag(TAG_CLASSIC_HOLDER);
+        if (tag instanceof ClassicRowHolder existing) {
+            return existing;
+        }
+        ClassicRowHolder holder = new ClassicRowHolder(rootView);
+        rootView.setTag(TAG_CLASSIC_HOLDER, holder);
+        trackedClassicRows.put(rootView, holder);
+        rootView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(@NonNull View v) {
+                try {
+                    updateClassicRowButton(v, holder, false);
+                } catch (Exception ex) {
+                    Log.e(TAG, "ClassicRowHolder onViewAttachedToWindow failure", ex);
+                }
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(@NonNull View v) {
+                if (holder.drawable != null) {
+                    holder.drawable.cancelAnimation();
+                }
+            }
+        });
+        return holder;
+    }
+
+    private static void updateClassicRowButton(
+            View rootView,
+            ClassicRowHolder holder,
+            boolean animate
+    ) {
+        TrackEntry track = holder.boundTrack;
+        if (track == null) {
+            holder.hideButton();
+            return;
+        }
+
+        View contentView = (idTwoColumnItemContent != 0)
+                ? rootView.findViewById(idTwoColumnItemContent)
+                : null;
+        if (!(contentView instanceof RelativeLayout contentLayout)) {
+            holder.hideButton();
+            return;
+        }
+
+        View menuContainer = (idContextualMenuContainer != 0)
+                ? contentLayout.findViewById(idContextualMenuContainer)
+                : null;
+        View menuAnchor = (idContextualMenuAnchor != 0)
+                ? contentLayout.findViewById(idContextualMenuAnchor)
+                : null;
+
+        // Exclude non-song action rows such as "Add songs" where contextual_menu_anchor is GONE.
+        if (menuContainer == null || menuAnchor == null || menuAnchor.getVisibility() != View.VISIBLE) {
+            holder.hideButton();
+            return;
+        }
+
+        if (!isEligibleClassicPlaylistRow(rootView, track)) {
+            holder.hideButton();
+            return;
+        }
+
+        View detailsContainer = (idDetailsContainer != 0)
+                ? contentLayout.findViewById(idDetailsContainer)
+                : null;
+        View contributorAvatars = (idContributorAvatarsContainer != 0)
+                ? contentLayout.findViewById(idContributorAvatarsContainer)
+                : null;
+
+        final boolean liked = isVideoLiked(track);
+        holder.showAndBind(contentLayout, menuContainer, detailsContainer, contributorAvatars, track, liked, animate);
+    }
+
+    private static boolean isEligibleClassicPlaylistRow(View rootView, TrackEntry track) {
+        final boolean hasPlayButton = idMusicPlayButton != 0 && rootView.findViewById(idMusicPlayButton) != null;
+
+        if (!rootView.isAttachedToWindow()) {
+            // During RecyclerView.onBindViewHolder before attachment, allow optimistic binding
+            // for rows that carry playlist context or are bound while a playlist page is active.
+            // OnAttachStateChangeListener re-verifies the exact parent chain immediately on attach.
+            return track.hasPlaylistContext || (activePageIsPlaylist && hasPlayButton);
+        }
+
+        ViewParent parent = rootView.getParent();
+        boolean insideVerticalList = false;
+        boolean hasPlaylistDetailHeader = false;
+        boolean hasDetailPageAppBar = false;
+        int depth = 0;
+
+        while (parent instanceof View parentView && depth < MAX_PARENT_WALK) {
+            final int id = parentView.getId();
+            if (isDisallowedAncestorId(parentView, id)) {
+                return false;
+            }
+
+            String className = parentView.getClass().getName();
+            if (className.contains("RecyclerView")) {
+                if (parentView.canScrollHorizontally(1) || parentView.canScrollHorizontally(-1)) {
+                    return false;
+                }
+                insideVerticalList = true;
+            }
+
+            if (!hasPlaylistDetailHeader && parentView instanceof ViewGroup vg) {
+                if (idPlaylistDetailPageHeader != 0 && vg.findViewById(idPlaylistDetailPageHeader) != null) {
+                    hasPlaylistDetailHeader = true;
+                }
+                if (!hasDetailPageAppBar && idDetailPageAppBar != 0 && vg.findViewById(idDetailPageAppBar) != null) {
+                    hasDetailPageAppBar = true;
+                }
+            }
+
+            parent = parentView.getParent();
+            depth++;
+        }
+
+        if (!insideVerticalList) {
+            return false;
+        }
+        if (hasPlaylistDetailHeader) {
+            return true;
+        }
+        if (hasDetailPageAppBar && (activePageIsPlaylist || track.hasPlaylistContext)) {
+            return true;
+        }
+        return activePageIsPlaylist && (track.hasPlaylistContext || hasPlayButton);
+    }
+
+    private static boolean isDisallowedAncestorId(View view, int id) {
+        if (id == View.NO_ID || (id & 0xFF000000) == 0) {
+            return false;
+        }
+        if (id == idQueueList || id == idPlayerPage || id == idMiniPlayer) {
+            return true;
+        }
+        try {
+            String entry = view.getResources().getResourceEntryName(id);
+            return "player_page".equals(entry)
+                    || "queue_list".equals(entry)
+                    || "queue_container".equals(entry)
+                    || "mini_player".equals(entry)
+                    || "player_bottom_sheet".equals(entry)
+                    || "design_bottom_sheet".equals(entry)
+                    || entry.contains("bottom_sheet")
+                    || entry.contains("menu_sheet")
+                    || entry.contains("player_overlay");
+        } catch (Resources.NotFoundException ex) {
+            return false;
+        }
+    }
+
+    private static void ensureViewIds(Context context) {
+        if (viewIdsResolved) {
+            return;
+        }
+        Resources res = context.getResources();
+        String pkg = context.getPackageName();
+        idTwoColumnItemContent = res.getIdentifier("two_column_item_content", "id", pkg);
+        idContextualMenuContainer = res.getIdentifier("contextual_menu_container", "id", pkg);
+        idContextualMenuAnchor = res.getIdentifier("contextual_menu_anchor", "id", pkg);
+        idDetailsContainer = res.getIdentifier("details_container", "id", pkg);
+        idContributorAvatarsContainer = res.getIdentifier("contributor_avatars_container", "id", pkg);
+        idMusicPlayButton = res.getIdentifier("music_play_button", "id", pkg);
+        idDetailPageAppBar = res.getIdentifier("detail_page_app_bar", "id", pkg);
+        idPlaylistDetailPageHeader = res.getIdentifier("playlist_detail_page_header", "id", pkg);
+        idQueueList = res.getIdentifier("queue_list", "id", pkg);
+        idPlayerPage = res.getIdentifier("player_page", "id", pkg);
+        idMiniPlayer = res.getIdentifier("mini_player", "id", pkg);
+        viewIdsResolved = true;
     }
 
     // =========================================================================
@@ -443,7 +881,8 @@ public final class PlaylistLikeButtonFilter {
         if (reader.malformed) {
             return;
         }
-        if (videoId != null && isValidVideoId(videoId) && status >= LIKE_STATUS_LIKE && status <= LIKE_STATUS_INDIFFERENT) {
+        if (videoId != null && isValidVideoId(videoId)
+                && status >= LIKE_STATUS_LIKE && status <= LIKE_STATUS_INDIFFERENT) {
             putLikeState(videoId, status == LIKE_STATUS_LIKE ? STATE_LIKED : STATE_UNLIKED);
             scheduleVisibleRowRefresh();
         }
@@ -491,7 +930,6 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
 
-        // Only register genuine playlist / album song rows, never random Home/Explore cards.
         final boolean hasPlaylistSetId = scan.playlistSetVideoId != null && !scan.playlistSetVideoId.isEmpty();
         final boolean hasPlaylistId = scan.playlistId != null && !scan.playlistId.isEmpty();
         final boolean hasNoWatchParams = scan.watchParams == null || scan.watchParams.isEmpty();
@@ -499,8 +937,6 @@ public final class PlaylistLikeButtonFilter {
                 && !activePlaylistId.isEmpty()
                 && normalizePlaylistId(scan.playlistId).equals(activePlaylistId);
 
-        // Per Morphe's PlaylistTrackTapPatch, a track listed on a playlist/album page carries
-        // playlistId + playlistSetVideoId with empty params.
         if (hasPlaylistSetId && hasPlaylistId && hasNoWatchParams) {
             activePageIsPlaylist = true;
             String normalized = normalizePlaylistId(scan.playlistId);
@@ -520,7 +956,6 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
 
-        // Extract clean song title & subtitle from the element's text strings.
         String title = null;
         List<String> subtitles = new ArrayList<>(3);
         for (String raw : scan.displayStrings) {
@@ -570,7 +1005,10 @@ public final class PlaylistLikeButtonFilter {
                 normTitle,
                 normSubtitle,
                 scan.likeParams,
-                scan.removeLikeParams
+                scan.removeLikeParams,
+                scan.likeCommandBytes,
+                scan.unlikeCommandBytes,
+                true
         );
 
         synchronized (CATALOG_LOCK) {
@@ -615,6 +1053,11 @@ public final class PlaylistLikeButtonFilter {
         ProtoReader reader = new ProtoReader(data, offset, length);
         String field1Str = null;
         int field2Varint = -1;
+        int field7Varint = -1;
+        int field3Off = -1;
+        int field3Len = 0;
+        int field6Off = -1;
+        int field6Len = 0;
         int fieldCount = 0;
 
         int tag;
@@ -630,6 +1073,8 @@ public final class PlaylistLikeButtonFilter {
                 }
                 if (fieldNumber == LIKE_STATUS_ENTITY_STATUS_FIELD && val >= 0 && val <= 2) {
                     field2Varint = (int) val;
+                } else if (fieldNumber == TOGGLE_MENU_IS_TOGGLED_FIELD && (val == 0L || val == 1L)) {
+                    field7Varint = (int) val;
                 }
             } else if (wireType == WIRETYPE_LENGTH_DELIMITED) {
                 int subLen = reader.readLength();
@@ -642,12 +1087,20 @@ public final class PlaylistLikeButtonFilter {
                     continue;
                 }
 
+                if (fieldNumber == TOGGLE_MENU_DEFAULT_ENDPOINT_FIELD) {
+                    field3Off = subOffset;
+                    field3Len = subLen;
+                } else if (fieldNumber == TOGGLE_MENU_TOGGLED_ENDPOINT_FIELD) {
+                    field6Off = subOffset;
+                    field6Len = subLen;
+                }
+
                 if (fieldNumber == COMMAND_WATCH_ENDPOINT_FIELD) {
                     parseWatchEndpointSlice(data, subOffset, subLen, out);
                     continue;
                 }
                 if (fieldNumber == COMMAND_LIKE_ENDPOINT_FIELD) {
-                    parseLikeEndpointSlice(data, subOffset, subLen, out);
+                    parseLikeEndpointSlice(data, subOffset, subLen, offset, length, out);
                     continue;
                 }
 
@@ -680,6 +1133,24 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
 
+        // Locale-independent initial like state from ToggleMenuServiceItemRenderer:
+        // field 3 = defaultServiceEndpoint, field 6 = toggledServiceEndpoint, field 7 = isToggled.
+        if (field3Len > 0 && containsBytesSlice(data, field3Off, field3Len, LIKE_ENDPOINT_TAG_BYTES)) {
+            int defaultStatus = extractLikeStatusFromCommandSlice(data, field3Off, field3Len);
+            if (defaultStatus == LIKE_STATUS_LIKE) {
+                out.inlineLikeState = (field7Varint == 1) ? STATE_LIKED : STATE_UNLIKED;
+            } else if (defaultStatus == LIKE_STATUS_INDIFFERENT) {
+                out.inlineLikeState = (field7Varint == 1) ? STATE_UNLIKED : STATE_LIKED;
+            }
+        } else if (field6Len > 0 && containsBytesSlice(data, field6Off, field6Len, LIKE_ENDPOINT_TAG_BYTES)) {
+            int toggledStatus = extractLikeStatusFromCommandSlice(data, field6Off, field6Len);
+            if (toggledStatus == LIKE_STATUS_INDIFFERENT) {
+                out.inlineLikeState = (field7Varint == 1) ? STATE_LIKED : STATE_UNLIKED;
+            } else if (toggledStatus == LIKE_STATUS_LIKE) {
+                out.inlineLikeState = (field7Varint == 1) ? STATE_UNLIKED : STATE_LIKED;
+            }
+        }
+
         if (fieldCount >= 2 && fieldCount <= 4 && field1Str != null && field2Varint >= 0) {
             String entityVideoId = extractVideoIdFromLikeEntityKey(field1Str);
             if (entityVideoId != null) {
@@ -690,6 +1161,40 @@ public final class PlaylistLikeButtonFilter {
                 }
             }
         }
+    }
+
+    private static int extractLikeStatusFromCommandSlice(byte[] data, int offset, int length) {
+        ProtoReader reader = new ProtoReader(data, offset, length);
+        int tag;
+        while ((tag = reader.readTag()) != 0) {
+            final int field = tag >>> 3;
+            final int wireType = tag & 7;
+            if (field == COMMAND_LIKE_ENDPOINT_FIELD && wireType == WIRETYPE_LENGTH_DELIMITED) {
+                int subLen = reader.readLength();
+                if (subLen <= 0) {
+                    return -1;
+                }
+                int subOff = reader.pos;
+                reader.pos += subLen;
+                ProtoReader likeReader = new ProtoReader(data, subOff, subLen);
+                int lTag;
+                while ((lTag = likeReader.readTag()) != 0) {
+                    final int lField = lTag >>> 3;
+                    final int lWire = lTag & 7;
+                    if (lField == LIKE_ENDPOINT_STATUS_FIELD && lWire == WIRETYPE_VARINT) {
+                        int status = (int) likeReader.readVarint64();
+                        return likeReader.malformed ? -1 : status;
+                    }
+                    if (!likeReader.skipField(lWire)) {
+                        return -1;
+                    }
+                }
+                return -1;
+            } else if (!reader.skipField(wireType)) {
+                return -1;
+            }
+        }
+        return -1;
     }
 
     private static void parseWatchEndpointSlice(
@@ -731,8 +1236,8 @@ public final class PlaylistLikeButtonFilter {
         }
 
         if (vid != null && isValidVideoId(vid)) {
-            // Prefer the primary WatchEndpoint that carries a playlistId or playlistSetVideoId.
-            if (out.videoId == null || (plId != null && !plId.isEmpty() && (out.playlistId == null || out.playlistId.isEmpty()))) {
+            if (out.videoId == null
+                    || (plId != null && !plId.isEmpty() && (out.playlistId == null || out.playlistId.isEmpty()))) {
                 out.videoId = vid;
                 out.playlistId = plId;
                 out.playlistSetVideoId = setVidId;
@@ -745,6 +1250,8 @@ public final class PlaylistLikeButtonFilter {
             byte[] data,
             int offset,
             int length,
+            int parentCommandOffset,
+            int parentCommandLength,
             ElementTrackScan out
     ) {
         ProtoReader reader = new ProtoReader(data, offset, length);
@@ -780,10 +1287,27 @@ public final class PlaylistLikeButtonFilter {
         }
 
         if (targetVid != null && isValidVideoId(targetVid)) {
-            if (status == LIKE_STATUS_LIKE && likeParams != null && !likeParams.isEmpty()) {
-                out.likeParams = likeParams;
-            } else if (status == LIKE_STATUS_INDIFFERENT && removeParams != null && !removeParams.isEmpty()) {
-                out.removeLikeParams = removeParams;
+            if (out.videoId == null) {
+                out.videoId = targetVid;
+            }
+            if (status == LIKE_STATUS_LIKE) {
+                if (likeParams != null && !likeParams.isEmpty()) {
+                    out.likeParams = likeParams;
+                }
+                if (out.likeCommandBytes == null && parentCommandLength > 0 && parentCommandLength <= 2048) {
+                    out.likeCommandBytes = Arrays.copyOfRange(
+                            data, parentCommandOffset, parentCommandOffset + parentCommandLength
+                    );
+                }
+            } else if (status == LIKE_STATUS_INDIFFERENT) {
+                if (removeParams != null && !removeParams.isEmpty()) {
+                    out.removeLikeParams = removeParams;
+                }
+                if (out.unlikeCommandBytes == null && parentCommandLength > 0 && parentCommandLength <= 2048) {
+                    out.unlikeCommandBytes = Arrays.copyOfRange(
+                            data, parentCommandOffset, parentCommandOffset + parentCommandLength
+                    );
+                }
             }
         }
     }
@@ -861,7 +1385,6 @@ public final class PlaylistLikeButtonFilter {
         writeLengthDelimited(target, RATING_TARGET_VIDEO_ID_FIELD, videoId.getBytes(StandardCharsets.UTF_8));
 
         ByteArrayOutputStream likeEndpoint = new ByteArrayOutputStream(48);
-        // Always write status explicitly (even LIKE = 0) so proto2 hasStatus() is true.
         writeVarintField(likeEndpoint, LIKE_ENDPOINT_STATUS_FIELD, like ? LIKE_STATUS_LIKE : LIKE_STATUS_INDIFFERENT);
         writeLengthDelimited(likeEndpoint, LIKE_ENDPOINT_TARGET_FIELD, target.toByteArray());
 
@@ -874,6 +1397,12 @@ public final class PlaylistLikeButtonFilter {
         ByteArrayOutputStream command = new ByteArrayOutputStream(64);
         writeLengthDelimited(command, COMMAND_LIKE_ENDPOINT_FIELD, likeEndpoint.toByteArray());
         return command.toByteArray();
+    }
+
+    private static byte[] encodeTagBytes(int fieldNumber, int wireType) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(8);
+        writeRawVarint(out, ((long) fieldNumber << 3) | (wireType & 7L));
+        return out.toByteArray();
     }
 
     private static void writeVarintField(ByteArrayOutputStream out, int fieldNumber, int value) {
@@ -915,7 +1444,6 @@ public final class PlaylistLikeButtonFilter {
 
     /**
      * Extracts an 11-character videoId from a URL-encoded Base64 LikeStatusEntity key.
-     * YouTube's entity keys encode a tiny protobuf whose field 1 is the videoId.
      */
     @Nullable
     static String extractVideoIdFromLikeEntityKey(@Nullable String rawKey) {
@@ -939,14 +1467,171 @@ public final class PlaylistLikeButtonFilter {
             if (videoId != null && isValidVideoId(videoId)) {
                 return videoId;
             }
-        } catch (Exception ignored) {
+        } catch (Exception ex) {
+            Log.d(TAG, "Ignoring non-video LikeStatusEntity key", ex);
             return null;
         }
         return null;
     }
 
     // =========================================================================
-    // Native ComponentHost Binding & Lifecycle
+    // CommandResolver Registry & Account-Scoped LikeEndpoint Dispatch
+    // =========================================================================
+
+    private static void registerCommandExecutor(CommandExecutor executor) {
+        primaryExecutor = executor;
+        for (WeakReference<CommandExecutor> ref : commandExecutors) {
+            CommandExecutor existing = ref.get();
+            if (existing == null) {
+                commandExecutors.remove(ref);
+            } else if (existing == executor) {
+                return;
+            }
+        }
+        commandExecutors.add(new WeakReference<>(executor));
+    }
+
+    private static void registerCompositeResolver(Object resolver) {
+        for (WeakReference<Object> ref : compositeResolvers) {
+            Object existing = ref.get();
+            if (existing == null) {
+                compositeResolvers.remove(ref);
+            } else if (existing == resolver) {
+                return;
+            }
+        }
+        compositeResolvers.add(new WeakReference<>(resolver));
+    }
+
+    private static boolean dispatchLikeCommand(TrackEntry track, boolean targetLiked) {
+        byte[] commandBytes = targetLiked ? track.likeCommandBytes : track.unlikeCommandBytes;
+        if (commandBytes == null || commandBytes.length == 0) {
+            commandBytes = buildLikeCommandBytes(
+                    track.videoId,
+                    targetLiked,
+                    track.likeParams,
+                    track.removeLikeParams
+            );
+        }
+
+        // 1. Fast path: reuse the CommandMappingFactory instance already proven to handle LikeEndpoint.
+        CommandExecutor cached = likeCapableExecutor;
+        if (cached != null) {
+            if (tryExecuteOnCommandExecutor(cached, commandBytes)) {
+                return true;
+            }
+            likeCapableExecutor = null;
+        }
+
+        // 2. Primary path: route through composite CommandResolver (AccountScopeCommandRouter /
+        //    presenter CommandResolver) which delegates LikeEndpoint to AccountScopeCommandRouterFragment.
+        CommandExecutor bridge = primaryExecutor;
+        if (bridge == null) {
+            for (WeakReference<CommandExecutor> ref : commandExecutors) {
+                CommandExecutor candidate = ref.get();
+                if (candidate != null) {
+                    bridge = candidate;
+                    primaryExecutor = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (bridge != null) {
+            for (WeakReference<Object> ref : compositeResolvers) {
+                Object resolver = ref.get();
+                if (resolver == null) {
+                    compositeResolvers.remove(ref);
+                    continue;
+                }
+                if (tryExecuteOnCompositeResolver(bridge, resolver, commandBytes)) {
+                    return true;
+                }
+            }
+        }
+
+        // 3. Fallback path: iterate all captured CommandMappingFactory instances (Activity + Account
+        //    scopes captured via <init>) until one resolves LikeEndpoint without rejecting.
+        for (WeakReference<CommandExecutor> ref : commandExecutors) {
+            CommandExecutor exec = ref.get();
+            if (exec == null) {
+                commandExecutors.remove(ref);
+                continue;
+            }
+            if (exec == cached) {
+                continue;
+            }
+            if (tryExecuteOnCommandExecutor(exec, commandBytes)) {
+                likeCapableExecutor = exec;
+                return true;
+            }
+        }
+
+        Log.w(TAG, "No CommandResolver accepted LikeEndpoint for " + track.videoId
+                + " (executors=" + commandExecutors.size()
+                + ", composites=" + compositeResolvers.size() + ")");
+        return false;
+    }
+
+    private static boolean tryExecuteOnCompositeResolver(
+            CommandExecutor bridge,
+            Object resolver,
+            byte[] commandBytes
+    ) {
+        dispatchingLikeCommand = true;
+        dispatchResolvedCount = 0;
+        dispatchRejectedCount = 0;
+        dispatchLikeEndpointCount = 0;
+        dispatchLastExecutor = null;
+        dispatchAcceptedExecutor = null;
+        try {
+            final boolean invoked = bridge.patch_playlistLikeExecuteOnResolver(resolver, commandBytes);
+            if (!invoked) {
+                return false;
+            }
+            final boolean acceptedByMappingFactory = dispatchResolvedCount > dispatchRejectedCount;
+            final boolean sentLikeEndpoint = dispatchLikeEndpointCount > 0;
+            final boolean handledDirectly = dispatchResolvedCount == 0 && dispatchRejectedCount == 0;
+            if (acceptedByMappingFactory && dispatchAcceptedExecutor != null) {
+                likeCapableExecutor = dispatchAcceptedExecutor;
+            }
+            return sentLikeEndpoint || acceptedByMappingFactory || handledDirectly;
+        } catch (Exception ex) {
+            Log.e(TAG, "Composite CommandResolver dispatch failed", ex);
+            return false;
+        } finally {
+            dispatchingLikeCommand = false;
+            dispatchLastExecutor = null;
+            dispatchAcceptedExecutor = null;
+        }
+    }
+
+    private static boolean tryExecuteOnCommandExecutor(
+            CommandExecutor executor,
+            byte[] commandBytes
+    ) {
+        dispatchingLikeCommand = true;
+        dispatchResolvedCount = 0;
+        dispatchRejectedCount = 0;
+        dispatchLikeEndpointCount = 0;
+        dispatchLastExecutor = null;
+        dispatchAcceptedExecutor = null;
+        try {
+            executor.patch_playlistLikeExecuteCommand(commandBytes);
+            return dispatchLikeEndpointCount > 0
+                    || (dispatchRejectedCount == 0 && dispatchResolvedCount > 0);
+        } catch (Exception ex) {
+            Log.e(TAG, "CommandExecutor dispatch failed", ex);
+            return false;
+        } finally {
+            dispatchingLikeCommand = false;
+            dispatchLastExecutor = null;
+            dispatchAcceptedExecutor = null;
+        }
+    }
+
+    // =========================================================================
+    // Native Litho ComponentHost Binding & Lifecycle
     // =========================================================================
 
     private static boolean bindRowHost(ComponentHost host, RowHolder holder) {
@@ -955,7 +1640,6 @@ public final class PlaylistLikeButtonFilter {
             return false;
         }
 
-        // Never attach duplicate buttons on nested ComponentHosts within the same song row.
         if (hasAncestorOrDescendantHolder(host)) {
             holder.deactivate(host);
             return false;
@@ -1007,30 +1691,44 @@ public final class PlaylistLikeButtonFilter {
         return true;
     }
 
-    private static void refreshAllTrackedHosts() {
-        if (trackedHosts.isEmpty()) {
-            return;
-        }
-        List<ComponentHost> hosts = new ArrayList<>(trackedHosts.keySet());
-        for (ComponentHost host : hosts) {
-            RowHolder holder = trackedHosts.get(host);
-            if (holder == null) {
-                continue;
-            }
-            if (!host.isAttachedToWindow()) {
-                holder.deactivate(host);
-                continue;
-            }
-            if (holder.active && holder.boundTrack != null) {
-                // Fast-path refresh if still the same bound row and page is still a playlist.
-                if (isEligiblePlaylistRowContainer(host)) {
-                    final boolean liked = isVideoLiked(holder.boundTrack);
-                    holder.updateLikedState(liked, false);
-                } else {
-                    holder.deactivate(host);
+    private static void refreshAllTrackedRows() {
+        // Refresh classic XML playlist rows.
+        if (!trackedClassicRows.isEmpty()) {
+            List<View> rows = new ArrayList<>(trackedClassicRows.keySet());
+            for (View row : rows) {
+                ClassicRowHolder holder = trackedClassicRows.get(row);
+                if (holder == null) {
+                    continue;
                 }
-            } else if (isEligiblePlaylistRowContainer(host) && isRowSizedCandidate(host)) {
-                bindRowHost(host, holder);
+                if (!row.isAttachedToWindow()) {
+                    continue;
+                }
+                updateClassicRowButton(row, holder, false);
+            }
+        }
+
+        // Refresh Litho ComponentHost playlist rows.
+        if (!trackedHosts.isEmpty()) {
+            List<ComponentHost> hosts = new ArrayList<>(trackedHosts.keySet());
+            for (ComponentHost host : hosts) {
+                RowHolder holder = trackedHosts.get(host);
+                if (holder == null) {
+                    continue;
+                }
+                if (!host.isAttachedToWindow()) {
+                    holder.deactivate(host);
+                    continue;
+                }
+                if (holder.active && holder.boundTrack != null) {
+                    if (isEligibleLithoPlaylistRowContainer(host)) {
+                        final boolean liked = isVideoLiked(holder.boundTrack);
+                        holder.updateLikedState(liked, false);
+                    } else {
+                        holder.deactivate(host);
+                    }
+                } else if (isEligibleLithoPlaylistRowContainer(host) && isRowSizedCandidate(host)) {
+                    bindRowHost(host, holder);
+                }
             }
         }
     }
@@ -1058,56 +1756,42 @@ public final class PlaylistLikeButtonFilter {
         return w >= minW && h >= minH && h <= maxH;
     }
 
-    /**
-     * Checks that this ComponentHost is an outermost song row inside a vertical list on a playlist
-     * screen, and NOT inside the Now Playing player sheet, horizontal carousel, or dialog.
-     */
-    private static boolean isEligiblePlaylistRowContainer(ComponentHost host) {
-        if (!activePageIsPlaylist) {
-            return false;
-        }
+    private static boolean isEligibleLithoPlaylistRowContainer(ComponentHost host) {
+        ensureViewIds(host.getContext());
         ViewParent parent = host.getParent();
         boolean insideVerticalList = false;
+        boolean hasPlaylistHeader = false;
         int depth = 0;
 
         while (parent instanceof View parentView && depth < MAX_PARENT_WALK) {
-            // If an immediate parent is also a row-sized ComponentHost, let the outer host own it.
             if (parentView instanceof ComponentHost parentHost && isRowSizedCandidate(parentHost)) {
+                return false;
+            }
+
+            final int id = parentView.getId();
+            if (isDisallowedAncestorId(parentView, id)) {
                 return false;
             }
 
             String className = parentView.getClass().getName();
             if (className.contains("RecyclerView")) {
-                // Reject horizontal carousels (e.g. "You might also like" horizontal shelves).
                 if (parentView.canScrollHorizontally(1) || parentView.canScrollHorizontally(-1)) {
                     return false;
                 }
                 insideVerticalList = true;
             }
 
-            final int id = parentView.getId();
-            if (id != View.NO_ID && (id & 0xFF000000) != 0) {
-                try {
-                    String entry = parentView.getResources().getResourceEntryName(id);
-                    if ("player_page".equals(entry)
-                            || "queue_container".equals(entry)
-                            || "mini_player".equals(entry)
-                            || "design_bottom_sheet".equals(entry)
-                            || entry.contains("bottom_sheet")
-                            || entry.contains("menu_sheet")
-                            || entry.contains("player_overlay")) {
-                        return false;
-                    }
-                } catch (Exception ignored) {
-                    // Unresolvable dynamic view ID; continue walking.
-                }
+            if (!hasPlaylistHeader && parentView instanceof ViewGroup vg
+                    && idPlaylistDetailPageHeader != 0
+                    && vg.findViewById(idPlaylistDetailPageHeader) != null) {
+                hasPlaylistHeader = true;
             }
 
             parent = parentView.getParent();
             depth++;
         }
 
-        return insideVerticalList;
+        return insideVerticalList && (activePageIsPlaylist || hasPlaylistHeader);
     }
 
     private static boolean hasAncestorOrDescendantHolder(ComponentHost host) {
@@ -1317,13 +2001,11 @@ public final class PlaylistLikeButtonFilter {
                 TrackEntry single = candidates.get(0);
                 if (!activePlaylistId.isEmpty() && !single.playlistId.isEmpty()
                         && !single.playlistId.equals(activePlaylistId)) {
-                    // Reject stale entries from a different playlist if titles only collide by coincidence.
                     return null;
                 }
                 return single;
             }
 
-            // Disambiguate duplicate song titles using active playlistId and artist/subtitle overlap.
             TrackEntry best = null;
             int bestScore = -1;
             for (TrackEntry candidate : candidates) {
@@ -1363,7 +2045,26 @@ public final class PlaylistLikeButtonFilter {
         likeStateByVideoId.put(videoId, state);
     }
 
-    private static void onLikeButtonTapped(ComponentHost host, RowHolder holder) {
+    private static void onClassicLikeButtonTapped(View buttonView, ClassicRowHolder holder) {
+        TrackEntry track = holder.boundTrack;
+        if (track == null) {
+            return;
+        }
+
+        final boolean targetLiked = !isVideoLiked(track);
+        putLikeState(track.videoId, targetLiked ? STATE_LIKED : STATE_UNLIKED);
+
+        buttonView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        holder.updateLikedState(targetLiked, true);
+        scheduleVisibleRowRefresh();
+
+        if (!dispatchLikeCommand(track, targetLiked)) {
+            putLikeState(track.videoId, targetLiked ? STATE_UNLIKED : STATE_LIKED);
+            holder.updateLikedState(!targetLiked, false);
+        }
+    }
+
+    private static void onLithoLikeButtonTapped(ComponentHost host, RowHolder holder) {
         TrackEntry track = holder.boundTrack;
         if (track == null) {
             return;
@@ -1376,25 +2077,9 @@ public final class PlaylistLikeButtonFilter {
         holder.updateLikedState(targetLiked, true);
         scheduleVisibleRowRefresh();
 
-        CommandExecutor executor = commandExecutor;
-        if (executor == null) {
-            Log.w(TAG, "CommandExecutor not captured yet; unable to dispatch LikeEndpoint for " + track.videoId);
-            return;
-        }
-
-        byte[] commandBytes = buildLikeCommandBytes(
-                track.videoId,
-                targetLiked,
-                track.likeParams,
-                track.removeLikeParams
-        );
-        try {
-            executor.patch_playlistLikeExecuteCommand(commandBytes);
-        } catch (Exception ex) {
-            // Revert optimistic state if CommandResolver throws.
+        if (!dispatchLikeCommand(track, targetLiked)) {
             putLikeState(track.videoId, targetLiked ? STATE_UNLIKED : STATE_LIKED);
             holder.updateLikedState(!targetLiked, false);
-            Log.e(TAG, "Failed to dispatch LikeEndpoint command for " + track.videoId, ex);
         }
     }
 
@@ -1460,12 +2145,6 @@ public final class PlaylistLikeButtonFilter {
         }
     }
 
-    /**
-     * Checks whether a byte slice is a structurally valid protobuf message consuming all bytes.
-     * When {@code requireControlOrMultiField} is true (for slices that also pass UTF-8 validation),
-     * requires a length-delimited field plus either a control byte (such as field-1 tag 0x0A) or
-     * multiple fields so plain song titles like "Haha" or "Bo..." are never misclassified as proto.
-     */
     static boolean isValidProtobufSlice(
             byte[] data,
             int offset,
@@ -1518,13 +2197,17 @@ public final class PlaylistLikeButtonFilter {
     }
 
     private static boolean containsBytes(byte[] haystack, byte[] needle) {
+        return containsBytesSlice(haystack, 0, haystack.length, needle);
+    }
+
+    private static boolean containsBytesSlice(byte[] haystack, int offset, int length, byte[] needle) {
         final int nLen = needle.length;
-        final int max = haystack.length - nLen;
-        if (max < 0) {
+        final int max = offset + length - nLen;
+        if (nLen == 0 || max < offset) {
             return false;
         }
         final byte first = needle[0];
-        for (int i = 0; i <= max; i++) {
+        for (int i = offset; i <= max; i++) {
             if (haystack[i] != first) {
                 continue;
             }
@@ -1599,7 +2282,6 @@ public final class PlaylistLikeButtonFilter {
 
     /**
      * Zero-dependency protobuf wire-format reader operating directly on a byte slice.
-     * Avoids relying on obfuscated com.google.protobuf.CodedInputStream in the target APK.
      */
     private static final class ProtoReader {
         final byte[] data;
@@ -1750,7 +2432,13 @@ public final class PlaylistLikeButtonFilter {
                 || "FEmusic_explore".equals(browseId)
                 || "FEmusic_library_landing".equals(browseId)
                 || "FEmusic_samples".equals(browseId)
-                || "FEmusic_history".equals(browseId);
+                || "FEmusic_history".equals(browseId)
+                || browseId.startsWith("UC")
+                || browseId.startsWith("MPAD");
+    }
+
+    private static boolean isRadioMixPlaylistId(@Nullable String playlistId) {
+        return playlistId != null && (playlistId.startsWith("RDAMVM") || playlistId.startsWith("RDEM"));
     }
 
     private static boolean isLikelyPlaylistId(String value) {
@@ -1799,7 +2487,7 @@ public final class PlaylistLikeButtonFilter {
     }
 
     // =========================================================================
-    // Data Models & Per-Row Overlay Drawable
+    // Data Models, Classic Native ImageView Holder & Litho Overlay Holder
     // =========================================================================
 
     private static final class ElementTrackScan {
@@ -1817,6 +2505,10 @@ public final class PlaylistLikeButtonFilter {
         String likeParams;
         @Nullable
         String removeLikeParams;
+        @Nullable
+        byte[] likeCommandBytes;
+        @Nullable
+        byte[] unlikeCommandBytes;
         int inlineLikeState = STATE_UNKNOWN;
         final List<String> displayStrings = new ArrayList<>(12);
     }
@@ -1831,6 +2523,11 @@ public final class PlaylistLikeButtonFilter {
         final String likeParams;
         @Nullable
         final String removeLikeParams;
+        @Nullable
+        final byte[] likeCommandBytes;
+        @Nullable
+        final byte[] unlikeCommandBytes;
+        final boolean hasPlaylistContext;
 
         TrackEntry(
                 String videoId,
@@ -1839,7 +2536,10 @@ public final class PlaylistLikeButtonFilter {
                 String normTitle,
                 String normSubtitle,
                 @Nullable String likeParams,
-                @Nullable String removeLikeParams
+                @Nullable String removeLikeParams,
+                @Nullable byte[] likeCommandBytes,
+                @Nullable byte[] unlikeCommandBytes,
+                boolean hasPlaylistContext
         ) {
             this.videoId = videoId;
             this.playlistId = playlistId;
@@ -1848,11 +2548,207 @@ public final class PlaylistLikeButtonFilter {
             this.normSubtitle = normSubtitle;
             this.likeParams = likeParams;
             this.removeLikeParams = removeLikeParams;
+            this.likeCommandBytes = likeCommandBytes;
+            this.unlikeCommandBytes = unlikeCommandBytes;
+            this.hasPlaylistContext = hasPlaylistContext;
         }
     }
 
     /**
-     * Per-row controller attached via View tag to a playlist song's ComponentHost.
+     * Native ImageView controller attached via View tag to a classic two_column_item_content row.
+     */
+    private static final class ClassicRowHolder {
+        final View rootView;
+        @Nullable
+        TrackEntry boundTrack;
+        @Nullable
+        String lastRenderedVideoId;
+        @Nullable
+        ImageView buttonView;
+        @Nullable
+        LikeButtonDrawable drawable;
+        @Nullable
+        View trackedAvatarsView;
+        @Nullable
+        View trackedDetailsView;
+        boolean savedOriginalRules;
+        int originalAvatarsStartOf;
+        int originalAvatarsLeftOf;
+        int originalDetailsStartOf;
+        int originalDetailsLeftOf;
+        boolean adjustedDetailsRule;
+
+        ClassicRowHolder(View rootView) {
+            this.rootView = rootView;
+        }
+
+        void showAndBind(
+                RelativeLayout contentLayout,
+                View menuContainer,
+                @Nullable View detailsContainer,
+                @Nullable View contributorAvatars,
+                TrackEntry track,
+                boolean liked,
+                boolean animate
+        ) {
+            Context ctx = contentLayout.getContext();
+            final float density = ctx.getResources().getDisplayMetrics().density;
+            final int hitSize = Math.round(BUTTON_HIT_SIZE_DP * density);
+            final int iconSize = Math.round(BUTTON_ICON_SIZE_DP * density);
+
+            if (buttonView == null) {
+                View existing = contentLayout.findViewById(LIKE_BUTTON_VIEW_ID);
+                if (existing instanceof ImageView iv) {
+                    buttonView = iv;
+                    if (iv.getDrawable() instanceof LikeButtonDrawable existingDrawable) {
+                        drawable = existingDrawable;
+                    }
+                }
+            }
+
+            if (buttonView == null) {
+                ImageView iv = new ImageView(ctx);
+                iv.setId(LIKE_BUTTON_VIEW_ID);
+                iv.setScaleType(ImageView.ScaleType.FIT_XY);
+                iv.setClickable(true);
+                iv.setFocusable(true);
+                iv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+
+                TypedValue ripple = new TypedValue();
+                if (ctx.getTheme().resolveAttribute(
+                        android.R.attr.selectableItemBackgroundBorderless, ripple, true
+                ) && ripple.resourceId != 0) {
+                    iv.setBackgroundResource(ripple.resourceId);
+                }
+
+                LikeButtonDrawable d = new LikeButtonDrawable(density, iconSize);
+                iv.setImageDrawable(d);
+                iv.setOnClickListener(v -> onClassicLikeButtonTapped(v, this));
+
+                RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(hitSize, hitSize);
+                lp.addRule(RelativeLayout.CENTER_VERTICAL);
+                if (menuContainer.getId() != View.NO_ID) {
+                    lp.addRule(RelativeLayout.START_OF, menuContainer.getId());
+                } else {
+                    lp.addRule(RelativeLayout.ALIGN_PARENT_END);
+                    lp.setMarginEnd(Math.round(DEFAULT_MENU_RESERVE_DP * density));
+                }
+
+                contentLayout.addView(iv, lp);
+                buttonView = iv;
+                drawable = d;
+            } else if (drawable == null) {
+                drawable = new LikeButtonDrawable(density, iconSize);
+                buttonView.setImageDrawable(drawable);
+            }
+
+            if (!savedOriginalRules) {
+                trackedAvatarsView = contributorAvatars;
+                trackedDetailsView = detailsContainer;
+                if (contributorAvatars != null
+                        && contributorAvatars.getLayoutParams() instanceof RelativeLayout.LayoutParams avLp) {
+                    originalAvatarsStartOf = avLp.getRule(RelativeLayout.START_OF);
+                    originalAvatarsLeftOf = avLp.getRule(RelativeLayout.LEFT_OF);
+                }
+                if (detailsContainer != null
+                        && detailsContainer.getLayoutParams() instanceof RelativeLayout.LayoutParams detLp) {
+                    originalDetailsStartOf = detLp.getRule(RelativeLayout.START_OF);
+                    originalDetailsLeftOf = detLp.getRule(RelativeLayout.LEFT_OF);
+                }
+                savedOriginalRules = true;
+            }
+
+            // Shift contributor_avatars_container (and details_container if anchored directly to
+            // menuContainer) left of our like button so titles ellipsize cleanly without overlap.
+            if (contributorAvatars != null
+                    && contributorAvatars.getLayoutParams() instanceof RelativeLayout.LayoutParams avLp) {
+                if (avLp.getRule(RelativeLayout.START_OF) != LIKE_BUTTON_VIEW_ID
+                        || avLp.getRule(RelativeLayout.LEFT_OF) != 0) {
+                    avLp.removeRule(RelativeLayout.LEFT_OF);
+                    avLp.addRule(RelativeLayout.START_OF, LIKE_BUTTON_VIEW_ID);
+                    contributorAvatars.setLayoutParams(avLp);
+                }
+            }
+            if (detailsContainer != null
+                    && detailsContainer.getLayoutParams() instanceof RelativeLayout.LayoutParams detLp) {
+                final int curStartOf = detLp.getRule(RelativeLayout.START_OF);
+                final int curLeftOf = detLp.getRule(RelativeLayout.LEFT_OF);
+                final boolean anchoredToAvatars = contributorAvatars != null
+                        && contributorAvatars.getId() != View.NO_ID
+                        && (curStartOf == contributorAvatars.getId() || curLeftOf == contributorAvatars.getId());
+                if (!anchoredToAvatars && curStartOf != LIKE_BUTTON_VIEW_ID) {
+                    detLp.removeRule(RelativeLayout.LEFT_OF);
+                    detLp.addRule(RelativeLayout.START_OF, LIKE_BUTTON_VIEW_ID);
+                    detailsContainer.setLayoutParams(detLp);
+                    adjustedDetailsRule = true;
+                }
+            }
+
+            if (buttonView.getVisibility() != View.VISIBLE) {
+                buttonView.setVisibility(View.VISIBLE);
+            }
+            buttonView.setContentDescription(liked ? "Unlike" : "Like");
+
+            final boolean trackChanged = !track.videoId.equals(lastRenderedVideoId);
+            lastRenderedVideoId = track.videoId;
+            if (trackChanged) {
+                drawable.setLikedImmediate(liked);
+            } else {
+                drawable.setLiked(liked, animate);
+            }
+        }
+
+        void updateLikedState(boolean liked, boolean animate) {
+            if (drawable != null && buttonView != null && buttonView.getVisibility() == View.VISIBLE) {
+                buttonView.setContentDescription(liked ? "Unlike" : "Like");
+                drawable.setLiked(liked, animate);
+            }
+        }
+
+        void hideButton() {
+            lastRenderedVideoId = null;
+            if (drawable != null) {
+                drawable.cancelAnimation();
+            }
+            if (buttonView != null && buttonView.getVisibility() != View.GONE) {
+                buttonView.setVisibility(View.GONE);
+            }
+            if (savedOriginalRules) {
+                if (trackedAvatarsView != null
+                        && trackedAvatarsView.getLayoutParams() instanceof RelativeLayout.LayoutParams avLp) {
+                    if (avLp.getRule(RelativeLayout.START_OF) == LIKE_BUTTON_VIEW_ID) {
+                        if (originalAvatarsStartOf != 0) {
+                            avLp.addRule(RelativeLayout.START_OF, originalAvatarsStartOf);
+                        } else {
+                            avLp.removeRule(RelativeLayout.START_OF);
+                        }
+                        if (originalAvatarsLeftOf != 0) {
+                            avLp.addRule(RelativeLayout.LEFT_OF, originalAvatarsLeftOf);
+                        }
+                        trackedAvatarsView.setLayoutParams(avLp);
+                    }
+                }
+                if (adjustedDetailsRule && trackedDetailsView != null
+                        && trackedDetailsView.getLayoutParams() instanceof RelativeLayout.LayoutParams detLp) {
+                    if (detLp.getRule(RelativeLayout.START_OF) == LIKE_BUTTON_VIEW_ID) {
+                        if (originalDetailsStartOf != 0) {
+                            detLp.addRule(RelativeLayout.START_OF, originalDetailsStartOf);
+                        } else {
+                            detLp.removeRule(RelativeLayout.START_OF);
+                        }
+                        if (originalDetailsLeftOf != 0) {
+                            detLp.addRule(RelativeLayout.LEFT_OF, originalDetailsLeftOf);
+                        }
+                        trackedDetailsView.setLayoutParams(detLp);
+                    }
+                    adjustedDetailsRule = false;
+                }
+            }
+        }
+    }
+
+    /**
+     * Per-row overlay controller attached via View tag to a Litho playlist song's ComponentHost.
      */
     private static final class RowHolder {
         final int touchSlop;
@@ -1968,7 +2864,7 @@ public final class PlaylistLikeButtonFilter {
                         drawable.setPressed(false);
                     }
                     if (hitRect.contains(Math.round(x), Math.round(y))) {
-                        onLikeButtonTapped(host, this);
+                        onLithoLikeButtonTapped(host, this);
                     }
                     return true;
                 }
@@ -1989,8 +2885,7 @@ public final class PlaylistLikeButtonFilter {
     }
 
     /**
-     * Lightweight Material thumbs-up Drawable drawn inside the row's own ViewOverlay.
-     * Invalidation repaints only this single row, preserving native scroll and transition animations.
+     * Lightweight Material thumbs-up Drawable shared by classic ImageView buttons and Litho overlays.
      */
     private static final class LikeButtonDrawable extends Drawable {
 
@@ -1998,7 +2893,6 @@ public final class PlaylistLikeButtonFilter {
         private static final int COLOR_UNLIKED = 0xBFFFFFFF;
         private static final int COLOR_RIPPLE = 0x2EFFFFFF;
 
-        private final float density;
         private final int iconSize;
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2018,7 +2912,6 @@ public final class PlaylistLikeButtonFilter {
         private ValueAnimator animator;
 
         LikeButtonDrawable(float density, int iconSize) {
-            this.density = density;
             this.iconSize = iconSize;
 
             fillPaint.setStyle(Paint.Style.FILL);
@@ -2037,12 +2930,9 @@ public final class PlaylistLikeButtonFilter {
         }
 
         private void buildMaterialThumbPaths() {
-            // 24x24 Material YouTube Music thumbs-up vector geometry.
-            // Cuff (left vertical bar): (2, 10) -> (6, 21)
             cuffPath.reset();
             cuffPath.addRoundRect(2.2f, 10.2f, 5.8f, 20.6f, 0.9f, 0.9f, Path.Direction.CW);
 
-            // Hand / thumb body: clean Material thumbs-up silhouette
             thumbPath.reset();
             thumbPath.moveTo(8.2f, 10.0f);
             thumbPath.lineTo(13.2f, 3.6f);
