@@ -89,6 +89,7 @@ public final class TransparentStatusBarFilter {
     private static volatile boolean idsResolved = false;
     private static volatile float appDensity = 0f;
     private static int playerPageId = 0;
+    private static int playerTopControlsId = 0;
     private static int pivotBarId = 0;
     private static int[] browseContainerIds = new int[0];
     private static volatile boolean lifecycleRegistered = false;
@@ -164,6 +165,7 @@ public final class TransparentStatusBarFilter {
         WeakReference<View> lastTopBarRef = new WeakReference<>(null);
         WeakReference<View> lastTopVisibleChildRef = new WeakReference<>(null);
         int lastBrowseChildCount = -1;
+        boolean playerInsetsRefreshed = false;
     }
 
     private TransparentStatusBarFilter() {}
@@ -379,6 +381,7 @@ public final class TransparentStatusBarFilter {
             if (res == null || pkg == null) return;
             appDensity = res.getDisplayMetrics().density;
             playerPageId = res.getIdentifier("player_page", "id", pkg);
+            playerTopControlsId = res.getIdentifier("player_top_controls", "id", pkg);
             pivotBarId = res.getIdentifier("pivot_bar", "id", pkg);
             int[] raw = new int[BROWSE_CONTAINER_NAMES.length];
             int count = 0;
@@ -692,10 +695,25 @@ public final class TransparentStatusBarFilter {
         Class<?> cls = v.getClass();
         int minSb = minStatusBarPx(topInset);
 
-        // 1. System content frame (DecorView / mContentRoot / android.R.id.content):
-        //    never apply status-bar paddingTop/topMargin; forward real top inset to WatchWhileLayout.
-        if (isSystemContentRoot(v, decor)) {
+        // 1. System window chrome strictly above android.R.id.content
+        //    (DecorView -> mContentRoot -> FrameLayout -> action_bar_root):
+        //    strip top from AppCompat/framework chrome so no black status-bar band is padded,
+        //    and forward real top inset down to android.R.id.content and WatchWhileLayout.
+        if (isSystemChromeAboveContent(v, decor)) {
             WindowInsets res = delegate.onApplyWindowInsets(v, stripTopInset(insets));
+            zeroTopInsetOnView(v, topInset);
+            return restoreTopInset(res, insets);
+        }
+
+        // 1b. android.R.id.content and app-level wrappers between android.R.id.content and
+        //     WatchWhileLayout (accessibility_layer_container, main_layout_wrapper,
+        //     watch_while_layout_wrapper):
+        //     MUST receive REAL unstripped insets in their delegate so YouTube Music's global
+        //     WindowInsets dispatcher delivers real statusBars.top to Now Playing (player_page /
+        //     player_top_controls), while keeping the wrapper itself at y = 0 and forwarding real
+        //     topInset to WatchWhileLayout.
+        if (isAboveWatchWhile(v, decor)) {
+            WindowInsets res = delegate.onApplyWindowInsets(v, insets);
             zeroTopInsetOnView(v, topInset);
             return restoreTopInset(res, insets);
         }
@@ -713,8 +731,9 @@ public final class TransparentStatusBarFilter {
         }
 
         // 3. Named browse containers, FragmentContainerView, DrawerLayout, ScrimInsetsFrameLayout,
-        //    full-width header/playlist backdrops, outer fragment wrappers holding a top bar or
-        //    backdrop, or containers previously flagged as duplicating an inner top bar's inset:
+        //    full-width header/playlist backdrops, outer fragment wrappers strictly inside the
+        //    browse subtree holding a top bar or backdrop, or containers previously flagged as
+        //    duplicating an inner top bar's inset:
         //    pass top=0 to delegate (preserving bottom/IME/left/right!), then restore top for children.
         boolean isScrimInsets = isSubclassOf(cls, "ScrimInsetsFrameLayout");
         String resName = getEntryNameLower(v);
@@ -726,6 +745,7 @@ public final class TransparentStatusBarFilter {
                 && !isSubclassOf(cls, "AppBarLayout")
                 && !isCollapsingToolbar(v)
                 && !isVerticalScrollableView(v)
+                && isInsideBrowseSubtree(v)
                 && (isDirectChildOfNamedBrowseContainer(v)
                         || (decorW > 0 && decorH > 0
                                 && v.getWidth() >= Math.round(decorW * 0.85f)
@@ -837,24 +857,32 @@ public final class TransparentStatusBarFilter {
         return res;
     }
 
+    private static boolean isPlayerOrPivotView(@Nullable View v) {
+        if (v == null) return false;
+        int id = v.getId();
+        if (id == View.NO_ID) return false;
+        if (playerPageId != 0 && id == playerPageId) return true;
+        if (pivotBarId != 0 && id == pivotBarId) return true;
+        if (playerPageId == 0 || pivotBarId == 0) {
+            String name = getEntryNameLower(v);
+            if ("player_page".equals(name) || "pivot_bar".equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isProtectedFromInsetTouch(@Nullable View v) {
         if (v == null) return true;
         String clsName = v.getClass().getName();
         if (clsName.startsWith("app.morphe.extension.")) return true;
         if (isSubclassOf(v.getClass(), "WatchWhileLayout")) return true;
-
-        int id = v.getId();
-        if (id != View.NO_ID && ((playerPageId != 0 && id == playerPageId)
-                || (pivotBarId != 0 && id == pivotBarId))) {
-            return true;
-        }
+        if (isPlayerOrPivotView(v)) return true;
 
         ViewParent p = v.getParent();
         int hops = 0;
         while (p instanceof View pv && hops < MAX_TREE_DEPTH) {
-            int pid = pv.getId();
-            if (pid != View.NO_ID && ((playerPageId != 0 && pid == playerPageId)
-                    || (pivotBarId != 0 && pid == pivotBarId))) {
+            if (isPlayerOrPivotView(pv)) {
                 return true;
             }
             if (pv.getClass().getName().startsWith("app.morphe.extension.")) {
@@ -866,13 +894,72 @@ public final class TransparentStatusBarFilter {
         return false;
     }
 
-    private static boolean isSystemContentRoot(View v, @Nullable View decor) {
-        if (v == decor || v.getId() == android.R.id.content) return true;
+    private static boolean isSystemChromeAboveContent(View v, @Nullable View decor) {
+        if (v == decor) return true;
+        if (v.getId() == android.R.id.content) return false;
         if (decor != null && v.getParent() == decor) {
             int id = v.getId();
             if (id != android.R.id.statusBarBackground && id != android.R.id.navigationBarBackground) {
                 return true;
             }
+        }
+        if ("action_bar_root".equals(getEntryNameLower(v))) return true;
+        if (v instanceof ViewGroup && decor != null) {
+            View content = getCachedContentView(decor, getDecorState(decor));
+            if (content != null) {
+                ViewParent p = content.getParent();
+                int hops = 0;
+                while (p instanceof View pv && pv != decor && hops < 5) {
+                    if (pv == v) return true;
+                    p = pv.getParent();
+                    hops++;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAboveWatchWhile(@Nullable View v, @Nullable View decor) {
+        if (v == null || v == decor || isSystemChromeAboveContent(v, decor)) return false;
+        if (v.getId() == android.R.id.content) return true;
+        if (isSubclassOf(v.getClass(), "WatchWhileLayout") || isPlayerOrPivotView(v)) return false;
+        String name = getEntryNameLower(v);
+        if ("accessibility_layer_container".equals(name)
+                || "main_layout_wrapper".equals(name)
+                || "watch_while_layout_wrapper".equals(name)) {
+            return true;
+        }
+        if (v instanceof ViewGroup vg && !isNamedBrowseContainer(v) && !isInsideBrowseSubtree(v)) {
+            return containsWatchWhileDescendant(vg, 0);
+        }
+        return false;
+    }
+
+    private static boolean containsWatchWhileDescendant(ViewGroup root, int depth) {
+        if (root == null || depth > 4) return false;
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View ch = root.getChildAt(i);
+            if (ch == null) continue;
+            Class<?> cls = ch.getClass();
+            if (isSubclassOf(cls, "WatchWhileLayout")) return true;
+            if (ch instanceof ViewGroup vg && !isPlayerOrPivotView(ch)
+                    && !isVerticalScrollableView(vg) && !isSubclassOf(cls, "ViewPager")) {
+                if (containsWatchWhileDescendant(vg, depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isInsideBrowseSubtree(@Nullable View v) {
+        if (v == null) return false;
+        ViewParent p = v.getParent();
+        int hops = 0;
+        while (p instanceof View pv && hops < MAX_TREE_DEPTH) {
+            if (isPlayerOrPivotView(pv)) return false;
+            if (isSubclassOf(pv.getClass(), "WatchWhileLayout")) return true;
+            if (pv.getId() == android.R.id.content) return false;
+            p = pv.getParent();
+            hops++;
         }
         return false;
     }
@@ -1094,6 +1181,11 @@ public final class TransparentStatusBarFilter {
         View playerPage = (playerPageId != 0) ? decorView.findViewById(playerPageId) : null;
         View pivotBar = (pivotBarId != 0) ? decorView.findViewById(pivotBarId) : null;
 
+        // 1b. If expanded Now Playing top controls still collide with the status bar (e.g. startup
+        //     inset race before setDecorFitsSystemWindows took effect), trigger a one-shot native
+        //     requestApplyInsets on WatchWhileLayout / player_page so YT Music lays out natively.
+        refreshExpandedPlayerInsetsIfNeeded(playerPage, decorTop, statusBarH, state);
+
         // 2. Track active browse container state for diagnostics/caching.
         ViewGroup browseContainer = resolveBrowseContainer(decorView, playerPage, pivotBar, state);
         if (browseContainer != null) {
@@ -1149,6 +1241,39 @@ public final class TransparentStatusBarFilter {
         return false;
     }
 
+    private static void refreshExpandedPlayerInsetsIfNeeded(
+            @Nullable View playerPage, int decorTop, int statusBarH, DecorState state
+    ) {
+        if (playerPage == null || !playerPage.isAttachedToWindow() || !playerPage.isShown()) {
+            state.playerInsetsRefreshed = false;
+            return;
+        }
+        playerPage.getLocationOnScreen(tmpLoc2);
+        int pageTop = tmpLoc2[1] - decorTop;
+        if (pageTop > statusBarH) {
+            state.playerInsetsRefreshed = false;
+            return;
+        }
+        if (pageTop > Math.round(dpToPx(6f)) || state.playerInsetsRefreshed || playerTopControlsId == 0) {
+            return;
+        }
+        View topControls = playerPage.findViewById(playerTopControlsId);
+        if (topControls == null || !topControls.isShown()
+                || topControls.getAlpha() <= 0.5f || topControls.getHeight() <= 0) {
+            return;
+        }
+        topControls.getLocationOnScreen(tmpLoc2);
+        int controlsTop = tmpLoc2[1] - decorTop + topControls.getPaddingTop();
+        if (controlsTop < minStatusBarPx(statusBarH)) {
+            state.playerInsetsRefreshed = true;
+            ViewParent p = playerPage.getParent();
+            if (p instanceof View pv && isSubclassOf(pv.getClass(), "WatchWhileLayout")) {
+                pv.requestApplyInsets();
+            }
+            playerPage.requestApplyInsets();
+        }
+    }
+
     private static boolean clearSystemContentFrameTopInsets(
             View decorView, DecorState state, int statusBarH
     ) {
@@ -1161,7 +1286,17 @@ public final class TransparentStatusBarFilter {
                 if (zeroTopInsetOnView(cur, statusBarH)) {
                     changed = true;
                 }
-                ensureZeroTopInsetsGuard(cur);
+                if (cur != contentView) {
+                    ensureZeroTopInsetsGuard(cur);
+                } else {
+                    if (cur.getFitsSystemWindows()) {
+                        cur.setFitsSystemWindows(false);
+                    }
+                    if (!wrappedInsetViews.contains(cur)) {
+                        wrappedInsetViews.add(cur);
+                        cur.setOnApplyWindowInsetsListener(ZeroTopPassThroughListener.INSTANCE);
+                    }
+                }
                 unclipContainer(cur, false);
                 ViewParent p = cur.getParent();
                 cur = (p instanceof View pv) ? pv : null;
@@ -1189,7 +1324,7 @@ public final class TransparentStatusBarFilter {
             int depth
     ) {
         if (view == null || depth > MAX_TREE_DEPTH || view.getVisibility() == View.GONE) return false;
-        if (view == playerPage || view == pivotBar) return false;
+        if (view == playerPage || view == pivotBar || isPlayerOrPivotView(view)) return false;
 
         Class<?> cls = view.getClass();
         if (cls.getName().startsWith("app.morphe.extension.")) return false;
@@ -1295,14 +1430,24 @@ public final class TransparentStatusBarFilter {
         }
 
         // 4. Clear blocking status-bar top insets on full-screen browse containers
-        //    (never touching WatchWhileLayout or player_page!)
-        if (!isWatchWhile && !isAppBar && !isCollapsing && !isTopBarLikeView(vg)
+        //    (never touching WatchWhileLayout or player_page, and never installing top-stripping
+        //    guards on app-level wrappers above WatchWhileLayout!).
+        boolean isSysChromeAbove = isSystemChromeAboveContent(vg, decorView);
+        boolean isAboveWwl = isAboveWatchWhile(vg, decorView);
+        if (!isWatchWhile && !isSysChromeAbove && !isAppBar && !isCollapsing && !isTopBarLikeView(vg)
                 && vg != decorView && vg.getId() != android.R.id.content
                 && vg.isShown() && w >= screenW * 0.85f && h >= screenH * 0.45f) {
             vg.getLocationOnScreen(tmpLoc2);
             int vTop = tmpLoc2[1] - decorTop;
             if (vTop >= -12 && vTop <= maxSb) {
-                if (isScrollable) {
+                if (isAboveWwl) {
+                    // Keep wrappers above WatchWhileLayout at y = 0 without poisoning their
+                    // WindowInsets listener so WatchWhileLayout / Now Playing keep real statusBars.top.
+                    if (zeroTopInsetOnView(vg, statusBarH)) {
+                        mutated = true;
+                    }
+                    unclipContainer(vg, true);
+                } else if (isScrollable) {
                     unclipContainer(vg, false);
                     int mTop = readTopMargin(vg);
                     if (mTop >= minSb && mTop <= maxSb) {
@@ -1578,10 +1723,9 @@ public final class TransparentStatusBarFilter {
         List<View> chain = new ArrayList<>(16);
         View cur = searchEdit;
         int hops = 0;
-        while (cur != null && cur != decorView && hops < 20) {
-            if (!isSubclassOf(cur.getClass(), "WatchWhileLayout")) {
-                chain.add(cur);
-            }
+        while (cur != null && cur != decorView && cur.getId() != android.R.id.content
+                && !isSubclassOf(cur.getClass(), "WatchWhileLayout") && hops < 20) {
+            chain.add(cur);
             ViewParent p = cur.getParent();
             cur = (p instanceof View pv) ? pv : null;
             hops++;
@@ -2012,6 +2156,10 @@ public final class TransparentStatusBarFilter {
     }
 
     private static void ensureZeroTopInsetsGuard(View view) {
+        if (view == null || isProtectedFromInsetTouch(view)
+                || isAboveWatchWhile(view, trackedDecorViewRef.get())) {
+            return;
+        }
         forceStripTopInsetViews.add(view);
         if (view.getFitsSystemWindows()) {
             view.setFitsSystemWindows(false);
@@ -2376,7 +2524,8 @@ public final class TransparentStatusBarFilter {
             return true;
         }
         String name = getEntryNameLower(v);
-        if (name.isEmpty() || name.contains("divider") || name.contains("menu_item")
+        if (name.isEmpty() || name.equals("action_bar_root") || name.endsWith("_root")
+                || name.contains("divider") || name.contains("menu_item")
                 || name.contains("button") || name.contains("icon") || name.contains("logo")
                 || name.contains("back_navigation")) {
             return false;
@@ -2424,6 +2573,7 @@ public final class TransparentStatusBarFilter {
         for (int i = 0; i < root.getChildCount(); i++) {
             View ch = root.getChildAt(i);
             if (ch == null || ch.getVisibility() == View.GONE) continue;
+            if (isSubclassOf(ch.getClass(), "WatchWhileLayout") || isPlayerOrPivotView(ch)) continue;
             String name = getEntryNameLower(ch);
             if (isBackdropLikeView(ch, name, 0, 0, false)) return true;
             if (ch instanceof ViewGroup vg && !isVerticalScrollableView(vg)
@@ -2556,8 +2706,10 @@ public final class TransparentStatusBarFilter {
         if (root == null || depth > 8) return null;
         for (int i = 0; i < root.getChildCount(); i++) {
             View ch = root.getChildAt(i);
-            if (ch == null || ch == playerPage || ch.getVisibility() != View.VISIBLE) continue;
+            if (ch == null || ch == playerPage || isPlayerOrPivotView(ch)
+                    || ch.getVisibility() != View.VISIBLE) continue;
             Class<?> cls = ch.getClass();
+            if (isSubclassOf(cls, "WatchWhileLayout")) continue;
             if (isSubclassOf(cls, "AppBarLayout") || isCollapsingToolbar(ch) || isTopBarLikeView(ch)) {
                 return ch;
             }
@@ -2576,7 +2728,9 @@ public final class TransparentStatusBarFilter {
         int minH = Math.round(screenH * 0.45f);
         for (int i = 0; i < parent.getChildCount(); i++) {
             View ch = parent.getChildAt(i);
-            if (!(ch instanceof ViewGroup vg) || ch == playerPage || ch.getVisibility() != View.VISIBLE) continue;
+            if (!(ch instanceof ViewGroup vg) || ch == playerPage || isPlayerOrPivotView(ch)
+                    || ch.getVisibility() != View.VISIBLE) continue;
+            if (isSubclassOf(ch.getClass(), "WatchWhileLayout")) continue;
             if (ch.getHeight() >= minH && isVerticalScrollableView(vg)) {
                 return true;
             }
