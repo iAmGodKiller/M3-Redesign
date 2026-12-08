@@ -204,11 +204,11 @@ private object PlaylistContributorAvatarsIdFingerprint : Fingerprint(
 )
 
 /**
- * Now Playing "Up Next" queue song row root container (PlaylistPanelVideoPresenter).
+ * Now Playing "Up Next" queue song row layout (PlaylistPanelVideoPresenter).
  */
-private object PlaylistPanelVideoItemIdFingerprint : Fingerprint(
+private object PlaylistPanelVideoItemLayoutFingerprint : Fingerprint(
     filters = listOf(
-        resourceLiteral(ResourceType.ID, "playlist_panel_video_item")
+        resourceLiteral(ResourceType.LAYOUT, "playlist_panel_video_item")
     )
 )
 
@@ -236,6 +236,15 @@ private object PlaylistPanelBylineContainerIdFingerprint : Fingerprint(
 private object PlaylistPanelDragHandleIdFingerprint : Fingerprint(
     filters = listOf(
         resourceLiteral(ResourceType.ID, "drag_handle_indicator")
+    )
+)
+
+/**
+ * Now Playing "Up Next" queue active-track playing indicator.
+ */
+private object PlaylistPanelNowPlayingIndicatorIdFingerprint : Fingerprint(
+    filters = listOf(
+        resourceLiteral(ResourceType.ID, "now_playing_indicator")
     )
 )
 
@@ -706,23 +715,24 @@ val playlistLikeButtonPatch = patch(
         //    (PlaylistPanelVideoPresenter binding playlist_panel_video_item) so both regular
         //    playlists and Up Next display a native clickable ImageView like button with clean
         //    title ellipsizing and native scrolling/swiping/reordering.
-        PlaylistTwoColumnItemParentIdFingerprint.clearMatch()
-        PlaylistContributorAvatarsIdFingerprint.clearMatch()
-        PlaylistPanelVideoItemIdFingerprint.clearMatch()
-        PlaylistPanelMenuAnchorIdFingerprint.clearMatch()
-        PlaylistPanelBylineContainerIdFingerprint.clearMatch()
-        PlaylistPanelDragHandleIdFingerprint.clearMatch()
+        val presenterFingerprints = listOf(
+            PlaylistTwoColumnItemParentIdFingerprint,
+            PlaylistContributorAvatarsIdFingerprint,
+            PlaylistPanelVideoItemLayoutFingerprint,
+            PlaylistPanelMenuAnchorIdFingerprint,
+            PlaylistPanelBylineContainerIdFingerprint,
+            PlaylistPanelDragHandleIdFingerprint,
+            PlaylistPanelNowPlayingIndicatorIdFingerprint
+        )
 
         val hookedPresenterClasses = HashSet<String>()
         var classicPresenterHooksInstalled = 0
 
         val presenterMatches = buildList {
-            addAll(PlaylistTwoColumnItemParentIdFingerprint.matchAll())
-            addAll(PlaylistContributorAvatarsIdFingerprint.matchAll())
-            addAll(PlaylistPanelVideoItemIdFingerprint.matchAll())
-            addAll(PlaylistPanelMenuAnchorIdFingerprint.matchAll())
-            addAll(PlaylistPanelBylineContainerIdFingerprint.matchAll())
-            addAll(PlaylistPanelDragHandleIdFingerprint.matchAll())
+            presenterFingerprints.forEach { fp ->
+                fp.clearMatch()
+                addAll(runCatching { fp.matchAll() }.getOrElse { emptyList() })
+            }
         }
 
         presenterMatches.forEach { presenterMatch ->
