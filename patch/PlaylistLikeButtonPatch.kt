@@ -1,417 +1,328 @@
 package app.morphe.patches.music.layout.miniplayer.m3navigation
 
 import app.morphe.patcher.Fingerprint
+import app.morphe.patcher.InstructionLocation.MatchFirst
+import app.morphe.patcher.checkCast
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
+import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
-import app.morphe.patcher.patch.PatchException
+import app.morphe.patcher.patch.classDefBy
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.util.getReference
+import app.morphe.patcher.string
+import app.morphe.patcher.StringComparisonType
+import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
+import app.morphe.patcher.util.addPatchInterface
+import app.morphe.util.cloneMutable
+import app.morphe.util.findInstructionIndicesReversedOrThrow
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.iface.Method
-import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
-import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 
 private const val PLAYLIST_LIKE_CLASS =
     "Lapp/morphe/extension/music/patches/miniplayer/PlaylistLikeButtonFilter;"
+private const val COMMAND_EXECUTOR_INTERFACE =
+    "Lapp/morphe/extension/music/patches/miniplayer/PlaylistLikeButtonFilter\$CommandExecutor;"
+private const val COMPONENT_HOST_CLASS = "Lcom/facebook/litho/ComponentHost;"
+private const val TEXT_CONTENT_CLASS = "Lcom/facebook/litho/TextContent;"
+private const val EXTENSION_REGISTRY_CLASS = "Lcom/google/protobuf/ExtensionRegistryLite;"
 
-private const val MUSIC_ACTIVITY_CLASS =
-    "Lcom/google/android/apps/youtube/music/activities/MusicActivity;"
-
-private const val CRONET_URL_REQUEST = "Lorg/chromium/net/UrlRequest;"
-private const val CRONET_BIDI_STREAM = "Lorg/chromium/net/BidirectionalStream;"
-private const val CRONET_RESPONSE_INFO = "Lorg/chromium/net/UrlResponseInfo;"
-private const val CRONET_EXCEPTION = "Lorg/chromium/net/CronetException;"
-
-private val CRONET_BUILDER_TYPES = setOf(
-    "Lorg/chromium/net/UrlRequest\$Builder;",
-    "Lorg/chromium/net/ExperimentalUrlRequest\$Builder;",
-    "Lorg/chromium/net/BidirectionalStream\$Builder;",
-    "Lorg/chromium/net/ExperimentalBidirectionalStream\$Builder;"
-)
-
-private val CRONET_ENGINE_TYPES = setOf(
-    "Lorg/chromium/net/CronetEngine;",
-    "Lorg/chromium/net/ExperimentalCronetEngine;"
-)
-
-private object PlaylistLikeMusicActivityOnCreateFingerprint : Fingerprint(
-    definingClass = MUSIC_ACTIVITY_CLASS,
-    name = "onCreate",
-    returnType = "V",
-    parameters = listOf("Landroid/os/Bundle;")
-)
-
-// Cronet UrlRequest.Callback overrides in YouTube Music
-private object UrlRequestOnReadCompletedFingerprint : Fingerprint(
-    name = "onReadCompleted",
-    returnType = "V",
-    parameters = listOf(CRONET_URL_REQUEST, CRONET_RESPONSE_INFO, "Ljava/nio/ByteBuffer;"),
-    custom = { method, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/") &&
-            !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-            !AccessFlags.STATIC.isSet(method.accessFlags)
-    }
-)
-
-private object UrlRequestOnSucceededFingerprint : Fingerprint(
-    name = "onSucceeded",
-    returnType = "V",
-    parameters = listOf(CRONET_URL_REQUEST, CRONET_RESPONSE_INFO),
-    custom = { method, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/") &&
-            !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-            !AccessFlags.STATIC.isSet(method.accessFlags)
-    }
-)
-
-private object UrlRequestOnFailedFingerprint : Fingerprint(
-    name = "onFailed",
-    returnType = "V",
-    parameters = listOf(CRONET_URL_REQUEST, CRONET_RESPONSE_INFO, CRONET_EXCEPTION),
-    custom = { method, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/") &&
-            !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-            !AccessFlags.STATIC.isSet(method.accessFlags)
-    }
-)
-
-private object UrlRequestOnCanceledFingerprint : Fingerprint(
-    name = "onCanceled",
-    returnType = "V",
-    parameters = listOf(CRONET_URL_REQUEST, CRONET_RESPONSE_INFO),
-    custom = { method, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/") &&
-            !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-            !AccessFlags.STATIC.isSet(method.accessFlags)
-    }
-)
-
-// Cronet BidirectionalStream.Callback overrides in YouTube Music
-private object BidiStreamOnReadCompletedFingerprint : Fingerprint(
-    name = "onReadCompleted",
-    returnType = "V",
-    parameters = listOf(CRONET_BIDI_STREAM, CRONET_RESPONSE_INFO, "Ljava/nio/ByteBuffer;", "Z"),
-    custom = { method, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/") &&
-            !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-            !AccessFlags.STATIC.isSet(method.accessFlags)
-    }
-)
-
-private object BidiStreamOnSucceededFingerprint : Fingerprint(
-    name = "onSucceeded",
-    returnType = "V",
-    parameters = listOf(CRONET_BIDI_STREAM, CRONET_RESPONSE_INFO),
-    custom = { method, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/") &&
-            !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-            !AccessFlags.STATIC.isSet(method.accessFlags)
-    }
-)
-
-private object BidiStreamOnFailedFingerprint : Fingerprint(
-    name = "onFailed",
-    returnType = "V",
-    parameters = listOf(CRONET_BIDI_STREAM, CRONET_RESPONSE_INFO, CRONET_EXCEPTION),
-    custom = { method, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/") &&
-            !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-            !AccessFlags.STATIC.isSet(method.accessFlags)
-    }
-)
-
-private object BidiStreamOnCanceledFingerprint : Fingerprint(
-    name = "onCanceled",
-    returnType = "V",
-    parameters = listOf(CRONET_BIDI_STREAM, CRONET_RESPONSE_INFO),
-    custom = { method, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/") &&
-            !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-            !AccessFlags.STATIC.isSet(method.accessFlags)
-    }
-)
-
-// Call-site hooks for Cronet headers & request URLs (works even when Cronet impl is loaded from GMS)
-private object CronetAddHeaderCallFingerprint : Fingerprint(
+/**
+ * Reflection helper in ProtoStuff used by Litho's element proto parser.
+ */
+private object PlaylistProtoStuffReflectionFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PRIVATE, AccessFlags.STATIC),
+    parameters = listOf(),
+    returnType = "Ljava/lang/reflect/Field;",
     filters = listOf(
-        methodCall(
-            name = "addHeader",
-            parameters = listOf("Ljava/lang/String;", "Ljava/lang/String;")
-        )
-    ),
-    custom = { _, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/")
-    }
+        string("buf"),
+        methodCall(opcode = Opcode.INVOKE_VIRTUAL, name = "getDeclaredField"),
+        methodCall(opcode = Opcode.INVOKE_VIRTUAL, name = "setAccessible")
+    )
 )
 
-private object CronetNewUrlRequestBuilderCallFingerprint : Fingerprint(
+/**
+ * Extracts raw Element protobuf bytes before Litho converts them into UI components.
+ */
+private object PlaylistNewElementProtoParserFingerprint : Fingerprint(
+    classFingerprint = PlaylistProtoStuffReflectionFingerprint,
+    isStatic = true,
+    parameters = listOf("L"),
+    returnType = "[B",
     filters = listOf(
-        methodCall(
-            name = "newUrlRequestBuilder",
-            parameters = listOf(
-                "Ljava/lang/String;",
-                "Lorg/chromium/net/UrlRequest\$Callback;",
-                "Ljava/util/concurrent/Executor;"
-            )
-        )
-    ),
-    custom = { _, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/")
-    }
+        checkCast("[B")
+    )
 )
 
-private object CronetNewBidiStreamBuilderCallFingerprint : Fingerprint(
+/**
+ * Reads the single payload bytes of an EntityMutationPayload sent by the server.
+ */
+private object PlaylistEntityMutationPayloadFingerprint : Fingerprint(
+    returnType = "[B",
+    strings = listOf("There can be only one field in EntityMutationPayload")
+)
+
+/**
+ * Service endpoint name field on InnerTube request base class.
+ */
+private object PlaylistEndpointServiceNameFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PROTECTED, AccessFlags.FINAL),
+    parameters = listOf(),
+    returnType = "L",
     filters = listOf(
-        methodCall(
-            name = "newBidirectionalStreamBuilder",
-            parameters = listOf(
-                "Ljava/lang/String;",
-                "Lorg/chromium/net/BidirectionalStream\$Callback;",
-                "Ljava/util/concurrent/Executor;"
-            )
+        string("serviceName"),
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            definingClass = "this",
+            type = "Ljava/lang/String;"
         )
+    )
+)
+
+/**
+ * Dislike request constructor used to identify the shared like/dislike/removelike base class.
+ */
+private object PlaylistDislikeRequestFingerprint : Fingerprint(
+    name = "<init>",
+    returnType = "V",
+    filters = listOf(
+        string("like/dislike")
+    )
+)
+
+/**
+ * Parameter check reading playlistId and videoId fields on the LikeTarget proto.
+ */
+private object PlaylistLikeRequestParameterCheckFingerprint : Fingerprint(
+    definingClass = { PlaylistDislikeRequestFingerprint.originalClassDef.superclass!! },
+    accessFlags = listOf(AccessFlags.PROTECTED, AccessFlags.FINAL),
+    parameters = listOf(),
+    filters = listOf(
+        fieldAccess(opcode = Opcode.IGET_OBJECT, type = "Ljava/lang/String;"),
+        methodCall(opcode = Opcode.INVOKE_VIRTUAL, smali = "Ljava/lang/String;->isEmpty()Z"),
+        fieldAccess(opcode = Opcode.IGET_OBJECT, type = "Ljava/lang/String;")
+    )
+)
+
+/**
+ * Parses the LikeTarget into a like/dislike/removelike InnerTube request.
+ */
+private object PlaylistLikeEndpointParserFingerprint : Fingerprint(
+    definingClass = { PlaylistDislikeRequestFingerprint.originalClassDef.superclass!! },
+    returnType = "V",
+    filters = listOf(
+        fieldAccess(opcode = Opcode.SGET_OBJECT, location = MatchFirst()),
+        fieldAccess(opcode = Opcode.IPUT_OBJECT, definingClass = "this"),
+        string("")
+    )
+)
+
+/**
+ * Builds a Command holding a WatchEndpoint; exposes GeneratedMessageLite and Command.DEFAULT_INSTANCE.
+ */
+private object PlaylistWatchEndpointCommandBuilderFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.STATIC, AccessFlags.FINAL),
+    returnType = "L",
+    parameters = listOf(
+        "Ljava/lang/String;",
+        "Ljava/lang/String;",
+        "I",
+        "F",
+        "Ljava/lang/String;",
+        "Ljava/lang/String;",
+        "Z"
     ),
-    custom = { _, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/")
-    }
+    filters = listOf(
+        fieldAccess(opcode = Opcode.SGET_OBJECT),
+        methodCall(name = "createBuilder", opcode = Opcode.INVOKE_VIRTUAL),
+        fieldAccess(opcode = Opcode.IPUT_OBJECT, type = "Ljava/lang/String;"),
+        fieldAccess(opcode = Opcode.IPUT_OBJECT, type = "Ljava/lang/String;"),
+        fieldAccess(opcode = Opcode.IPUT_BOOLEAN),
+        fieldAccess(opcode = Opcode.IPUT, type = "I"),
+        fieldAccess(opcode = Opcode.IPUT, type = "I"),
+        fieldAccess(opcode = Opcode.SGET_OBJECT),
+        fieldAccess(opcode = Opcode.SGET_OBJECT),
+        methodCall(opcode = Opcode.INVOKE_VIRTUAL, returnType = "V", parameters = listOf("L", "Ljava/lang/Object;"))
+    )
+)
+
+/**
+ * Central CommandResolver dispatching every tap/navigation/service Command in YouTube Music.
+ */
+private object PlaylistCommandResolverFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf("L", "Ljava/util/Map;"),
+    filters = listOf(
+        methodCall(definingClass = "Ljava/util/concurrent/Executor;", name = "execute"),
+        string("Unknown command not resolved", StringComparisonType.CONTAINS)
+    )
+)
+
+/**
+ * Litho ComponentHost.onLayout override (not obfuscated).
+ */
+private object PlaylistComponentHostLayoutFingerprint : Fingerprint(
+    definingClass = COMPONENT_HOST_CLASS,
+    name = "onLayout",
+    returnType = "V",
+    parameters = listOf("Z", "I", "I", "I", "I")
+)
+
+/**
+ * Litho ComponentHost.dispatchTouchEvent override (not obfuscated).
+ */
+private object PlaylistComponentHostTouchFingerprint : Fingerprint(
+    definingClass = COMPONENT_HOST_CLASS,
+    name = "dispatchTouchEvent",
+    returnType = "Z",
+    parameters = listOf("Landroid/view/MotionEvent;")
 )
 
 @Suppress("unused")
 val playlistLikeButtonPatch = patch(
     name = "Playlist song like button",
-    description = "Adds a quick like/unlike button alongside the menu button for every song in YouTube Music playlists.",
+    description = "Adds a native like/unlike button alongside the menu button for every song in YouTube Music playlists.",
     default = false
 ) {
     compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC_ANY)
     extendWith("extensions/m3navigation.mpe")
 
-    finalize {
-        // 1. Hook MusicActivity.onCreate (primary lifecycle entry)
-        PlaylistLikeMusicActivityOnCreateFingerprint.clearMatch()
-        PlaylistLikeMusicActivityOnCreateFingerprint.matchOrNull()?.method?.addInstruction(
-            0,
-            "invoke-static/range { p0 .. p0 }, " +
-                "$PLAYLIST_LIKE_CLASS->onMusicActivityCreated(Landroid/app/Activity;)V"
-        )
+    execute {
+        // Verify compile-time Litho stubs are not obfuscated in the target APK.
+        classDefBy(COMPONENT_HOST_CLASS)
+        classDefBy(TEXT_CONTENT_CLASS)
 
-        // 2. Hook MusicPlayerAttachFingerprint (guaranteed view-tree-ready fallback)
-        MusicPlayerAttachFingerprint.let {
-            it.clearMatch()
-            it.method.apply {
-                val findViewByIdIndex = it.instructionMatches[1].index
-                val parentViewRegister = getInstruction<FiveRegisterInstruction>(findViewByIdIndex).registerC
-
-                addInstruction(
-                    findViewByIdIndex,
-                    "invoke-static/range { v$parentViewRegister .. v$parentViewRegister }, " +
-                        "$PLAYLIST_LIKE_CLASS->onAttach(Landroid/view/View;)V"
+        // 1. Inspect Litho Element protobufs to catalog playlist song rows (videoId, title, subtitle)
+        //    and detect playlist page headers without touching Cronet or network sockets.
+        PlaylistNewElementProtoParserFingerprint.clearMatch()
+        PlaylistNewElementProtoParserFingerprint.let { match ->
+            match.method.apply {
+                val helperMethod = cloneMutable(name = "patch_parsePlaylistElement")
+                match.classDef.methods.add(helperMethod)
+                addInstructions(
+                    0,
+                    """
+                        invoke-static/range { p0 .. p0 }, $helperMethod
+                        move-result-object p0
+                        invoke-static/range { p0 .. p0 }, $PLAYLIST_LIKE_CLASS->onElementParsed([B)V
+                        return-object p0
+                    """
                 )
             }
         }
 
-        val hookedMethods = HashSet<String>()
-        var networkHooks = 0
-
-        // 3. Hook Cronet UrlRequest.Callback & BidirectionalStream.Callback overrides to observe
-        //    playlist browse responses (track videoIds + like status entities) and live like updates.
-        //    Pass p0 (Callback) as arg 0 so we can resolve the URL even if GMS UrlResponseInfoImpl
-        //    blocks reflection on getUrl().
-        networkHooks += hookMethodEntry(
-            UrlRequestOnReadCompletedFingerprint,
-            hookedMethods,
-            "invoke-static/range { p0 .. p3 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetReadCompleted(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/nio/ByteBuffer;)V"
-        )
-        networkHooks += hookMethodEntry(
-            UrlRequestOnSucceededFingerprint,
-            hookedMethods,
-            "invoke-static/range { p0 .. p2 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetSucceeded(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"
-        )
-        networkHooks += hookMethodEntry(
-            UrlRequestOnFailedFingerprint,
-            hookedMethods,
-            "invoke-static/range { p1 .. p1 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetClosed(Ljava/lang/Object;)V"
-        )
-        networkHooks += hookMethodEntry(
-            UrlRequestOnCanceledFingerprint,
-            hookedMethods,
-            "invoke-static/range { p1 .. p1 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetClosed(Ljava/lang/Object;)V"
-        )
-
-        networkHooks += hookMethodEntry(
-            BidiStreamOnReadCompletedFingerprint,
-            hookedMethods,
-            "invoke-static/range { p0 .. p3 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetReadCompleted(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/nio/ByteBuffer;)V"
-        )
-        networkHooks += hookMethodEntry(
-            BidiStreamOnSucceededFingerprint,
-            hookedMethods,
-            "invoke-static/range { p0 .. p2 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetSucceeded(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"
-        )
-        networkHooks += hookMethodEntry(
-            BidiStreamOnFailedFingerprint,
-            hookedMethods,
-            "invoke-static/range { p1 .. p1 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetClosed(Ljava/lang/Object;)V"
-        )
-        networkHooks += hookMethodEntry(
-            BidiStreamOnCanceledFingerprint,
-            hookedMethods,
-            "invoke-static/range { p1 .. p1 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetClosed(Ljava/lang/Object;)V"
-        )
-
-        // 4. Hook Cronet request URL & header call sites so authenticated like/removelike calls
-        //    reuse YouTube Music's live OAuth2 token, API key, and Android app headers.
-        networkHooks += hookCronetAddHeaderCalls(hookedMethods)
-        networkHooks += hookCronetRequestUrlCalls(CronetNewUrlRequestBuilderCallFingerprint, "newUrlRequestBuilder", hookedMethods)
-        networkHooks += hookCronetRequestUrlCalls(CronetNewBidiStreamBuilderCallFingerprint, "newBidirectionalStreamBuilder", hookedMethods)
-
-        if (networkHooks == 0) {
-            throw PatchException("Playlist song like button: failed to hook any Cronet InnerTube callbacks")
-        }
-    }
-}
-
-private fun hookMethodEntry(
-    fingerprint: Fingerprint,
-    hookedMethods: MutableSet<String>,
-    smaliInstruction: String
-): Int {
-    fingerprint.clearMatch()
-    val matches = runCatching { fingerprint.matchAll() }.getOrElse { emptyList() }
-    var count = 0
-    for (match in matches) {
-        val method = match.method
-        if (method.implementation == null) continue
-        val key = "entry:${playlistMethodKey(method)}"
-        if (!hookedMethods.add(key)) continue
-        method.addInstruction(0, smaliInstruction)
-        count++
-    }
-    return count
-}
-
-private fun hookCronetAddHeaderCalls(hookedMethods: MutableSet<String>): Int {
-    CronetAddHeaderCallFingerprint.clearMatch()
-    val matches = runCatching { CronetAddHeaderCallFingerprint.matchAll() }.getOrElse { emptyList() }
-    var count = 0
-    for (match in matches) {
-        val method = match.method
-        val key = "hdr:${playlistMethodKey(method)}"
-        if (!hookedMethods.add(key)) continue
-        val code = method.implementation?.instructions?.toList() ?: continue
-
-        var methodHooked = false
-        for (i in code.indices.reversed()) {
-            val insn = code[i]
-            val isInvoke = insn.opcode == Opcode.INVOKE_VIRTUAL ||
-                insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE ||
-                insn.opcode == Opcode.INVOKE_INTERFACE ||
-                insn.opcode == Opcode.INVOKE_INTERFACE_RANGE ||
-                insn.opcode == Opcode.INVOKE_SUPER ||
-                insn.opcode == Opcode.INVOKE_SUPER_RANGE
-            if (!isInvoke) continue
-            val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>() ?: continue
-            val isCronetBuilder = ref.definingClass in CRONET_BUILDER_TYPES ||
-                (ref.definingClass.startsWith("Lorg/chromium/net/") && ref.definingClass.contains("Builder"))
-            if (ref.name != "addHeader" || !isCronetBuilder) continue
-            if (ref.parameterTypes.size != 2 ||
-                ref.parameterTypes[0].toString() != "Ljava/lang/String;" ||
-                ref.parameterTypes[1].toString() != "Ljava/lang/String;"
-            ) {
-                continue
-            }
-
-            when {
-                insn is FiveRegisterInstruction && insn.registerCount == 3 -> {
-                    method.addInstruction(
-                        i,
-                        "invoke-static { v${insn.registerC}, v${insn.registerD}, v${insn.registerE} }, " +
-                            "$PLAYLIST_LIKE_CLASS->onCronetAddHeader(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)V"
-                    )
-                    methodHooked = true
-                }
-
-                insn is RegisterRangeInstruction && insn.registerCount == 3 -> {
-                    val start = insn.startRegister
-                    method.addInstruction(
-                        i,
-                        "invoke-static/range { v$start .. v${start + 2} }, " +
-                            "$PLAYLIST_LIKE_CLASS->onCronetAddHeader(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)V"
-                    )
-                    methodHooked = true
-                }
+        // 2. Observe server EntityMutationPayload updates for authoritative LikeStatusEntity state.
+        PlaylistEntityMutationPayloadFingerprint.clearMatch()
+        PlaylistEntityMutationPayloadFingerprint.method.apply {
+            findInstructionIndicesReversedOrThrow(Opcode.RETURN_OBJECT).forEach { index ->
+                val register = getInstruction<OneRegisterInstruction>(index).registerA
+                addInstructionsAtControlFlowLabel(
+                    index,
+                    "invoke-static/range { v$register .. v$register }, " +
+                        "$PLAYLIST_LIKE_CLASS->onEntityMutationPayload([B)V"
+                )
             }
         }
-        if (methodHooked) count++
-    }
-    return count
-}
 
-private fun hookCronetRequestUrlCalls(
-    fingerprint: Fingerprint,
-    targetMethodName: String,
-    hookedMethods: MutableSet<String>
-): Int {
-    fingerprint.clearMatch()
-    val matches = runCatching { fingerprint.matchAll() }.getOrElse { emptyList() }
-    var count = 0
-    for (match in matches) {
-        val method = match.method
-        val key = "url:$targetMethodName:${playlistMethodKey(method)}"
-        if (!hookedMethods.add(key)) continue
-        val code = method.implementation?.instructions?.toList() ?: continue
+        // 3. Synchronize live like/dislike/removelike actions triggered anywhere in YouTube Music.
+        PlaylistEndpointServiceNameFingerprint.clearMatch()
+        PlaylistDislikeRequestFingerprint.clearMatch()
+        PlaylistLikeRequestParameterCheckFingerprint.clearMatch()
+        PlaylistLikeEndpointParserFingerprint.clearMatch()
 
-        var methodHooked = false
-        for (i in code.indices.reversed()) {
-            val insn = code[i]
-            val isInvoke = insn.opcode == Opcode.INVOKE_VIRTUAL ||
-                insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE ||
-                insn.opcode == Opcode.INVOKE_SUPER ||
-                insn.opcode == Opcode.INVOKE_SUPER_RANGE
-            if (!isInvoke) continue
-            val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>() ?: continue
-            val isCronetEngine = ref.definingClass in CRONET_ENGINE_TYPES ||
-                (ref.definingClass.startsWith("Lorg/chromium/net/") && ref.definingClass.contains("CronetEngine"))
-            if (ref.name != targetMethodName || !isCronetEngine) continue
-            if (ref.parameterTypes.size != 3 || ref.parameterTypes[0].toString() != "Ljava/lang/String;") continue
+        val serviceNameField = PlaylistEndpointServiceNameFingerprint.instructionMatches.last().fieldReference
+        val videoIdField = PlaylistLikeRequestParameterCheckFingerprint.instructionMatches.last().fieldReference
 
-            when {
-                insn is FiveRegisterInstruction && insn.registerCount == 4 -> {
-                    method.addInstruction(
-                        i,
-                        "invoke-static { v${insn.registerD}, v${insn.registerE} }, " +
-                            "$PLAYLIST_LIKE_CLASS->onCronetNewRequest(Ljava/lang/String;Ljava/lang/Object;)V"
-                    )
-                    methodHooked = true
-                }
-
-                insn is RegisterRangeInstruction && insn.registerCount == 4 -> {
-                    val urlReg = insn.startRegister + 1
-                    val cbReg = insn.startRegister + 2
-                    method.addInstruction(
-                        i,
-                        "invoke-static/range { v$urlReg .. v$cbReg }, " +
-                            "$PLAYLIST_LIKE_CLASS->onCronetNewRequest(Ljava/lang/String;Ljava/lang/Object;)V"
-                    )
-                    methodHooked = true
-                }
+        PlaylistLikeEndpointParserFingerprint.let { match ->
+            match.method.apply {
+                val insertIndex = match.instructionMatches[1].index + 1
+                val targetRegister = getInstruction<TwoRegisterInstruction>(insertIndex - 1).registerA
+                addInstructions(
+                    insertIndex,
+                    """
+                        iget-object t0, p0, $serviceNameField
+                        iget-object t1, v$targetRegister, $videoIdField
+                        invoke-static { t0, t1 }, $PLAYLIST_LIKE_CLASS->onLikeEndpointSent(Ljava/lang/String;Ljava/lang/String;)V
+                    """
+                )
             }
         }
-        if (methodHooked) count++
-    }
-    return count
-}
 
-private fun playlistMethodKey(method: Method): String =
-    "${method.definingClass}->${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
+        // 4. Bridge YouTube Music's own CommandResolver via a patch interface so toggling a song
+        //    dispatches a native LikeEndpoint Command through the app's own auth & EntityStore.
+        PlaylistWatchEndpointCommandBuilderFingerprint.clearMatch()
+        PlaylistCommandResolverFingerprint.clearMatch()
+
+        val builderMatches = PlaylistWatchEndpointCommandBuilderFingerprint.instructionMatches
+        val messageClass = builderMatches[1].getMethodCalled().definingClass
+        val commandDefaultInstanceField = builderMatches[7].fieldReference
+        val commandClass = commandDefaultInstanceField.definingClass
+
+        val resolverMatch = PlaylistCommandResolverFingerprint
+        val resolveMethod = resolverMatch.originalMethod
+
+        resolverMatch.classDef.apply {
+            addPatchInterface(
+                COMMAND_EXECUTOR_INTERFACE,
+                "patch_playlistLikeExecuteCommand",
+                """
+                    sget-object v0, $commandDefaultInstanceField
+                    invoke-static { }, $EXTENSION_REGISTRY_CLASS->getGeneratedRegistry()$EXTENSION_REGISTRY_CLASS
+                    move-result-object v1
+                    invoke-static { v0, p1, v1 }, $messageClass->parseFrom($messageClass[B$EXTENSION_REGISTRY_CLASS)$messageClass
+                    move-result-object v0
+                    check-cast v0, $commandClass
+                    invoke-static { }, Ljava/util/Collections;->emptyMap()Ljava/util/Map;
+                    move-result-object v1
+                    invoke-virtual { p0, v0, v1 }, $resolveMethod
+                    return-void
+                """
+            )
+            addPatchInterface(
+                COMMAND_EXECUTOR_INTERFACE,
+                "patch_playlistLikeSerializeCommand",
+                """
+                    check-cast p1, $messageClass
+                    invoke-virtual { p1 }, $messageClass->toByteArray()[B
+                    move-result-object v0
+                    return-object v0
+                """
+            )
+        }
+
+        resolverMatch.method.addInstruction(
+            0,
+            "invoke-static/range { p0 .. p1 }, " +
+                "$PLAYLIST_LIKE_CLASS->onCommandResolved(${COMMAND_EXECUTOR_INTERFACE}Ljava/lang/Object;)V"
+        )
+
+        // 5. Attach the like button drawable directly to each playlist row's ComponentHost overlay
+        //    and handle taps in ComponentHost.dispatchTouchEvent so scrolling, clipping, and
+        //    animations stay 100% native.
+        PlaylistComponentHostLayoutFingerprint.clearMatch()
+        PlaylistComponentHostLayoutFingerprint.method.apply {
+            findInstructionIndicesReversedOrThrow(Opcode.RETURN_VOID).forEach { index ->
+                addInstructionsAtControlFlowLabel(
+                    index,
+                    "invoke-static/range { p0 .. p0 }, $PLAYLIST_LIKE_CLASS->onComponentHostLayout($COMPONENT_HOST_CLASS)V"
+                )
+            }
+        }
+
+        PlaylistComponentHostTouchFingerprint.clearMatch()
+        PlaylistComponentHostTouchFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static/range { p0 .. p1 }, $PLAYLIST_LIKE_CLASS->onComponentHostTouch(${COMPONENT_HOST_CLASS}Landroid/view/MotionEvent;)Z
+                move-result t0
+                if-eqz t0, :original
+                return t0
+                :original
+                nop
+            """
+        )
+    }
+}
