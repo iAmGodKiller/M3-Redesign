@@ -23,21 +23,21 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Layout;
 import android.text.TextUtils;
 import android.util.Base64;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewParent;
 import android.view.Window;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.animation.OvershootInterpolator;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
-import android.widget.LinearLayout;
-import android.widget.RelativeLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -52,6 +52,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -101,7 +102,7 @@ public final class PlaylistLikeButtonFilter {
 
     private static final int MAX_BUFFERED_RESPONSE_BYTES = 6 * 1024 * 1024;
     private static final int MAX_PROTO_DEPTH = 32;
-    private static final int MAX_TREE_DEPTH = 24;
+    private static final int MAX_TREE_DEPTH = 28;
     private static final int MAX_CACHED_PREF_IDS = 1500;
     private static final int MAX_ENTRY_NAME_CACHE = 384;
     private static final int MAX_PLAYLIST_TRACKS = 2000;
@@ -230,10 +231,15 @@ public final class PlaylistLikeButtonFilter {
         MISSING_METHOD = m;
     }
 
+    private static final Map<Class<?>, Field[]> textLayoutFieldsCache =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Field[] NO_FIELDS = new Field[0];
+
     private static final int[] tmpLoc = new int[2];
     private static final int[] tmpLoc2 = new int[2];
     private static final int[] tmpLoc3 = new int[2];
     private static final Rect tmpClipRect = new Rect();
+    private static final Rect tmpA11yRect = new Rect();
 
     private static final Runnable UI_REFRESH_RUNNABLE = () -> {
         try {
@@ -362,7 +368,9 @@ public final class PlaylistLikeButtonFilter {
 
                 int start = 0;
                 ByteBuffer prevBuf = cap.lastBufferRef.get();
-                if (prevBuf == buffer && pos > cap.lastPosition) {
+                long prefixHash = computeBufferPrefixHash(buffer, pos);
+                if (prevBuf == buffer && pos > cap.lastPosition
+                        && cap.lastPosition >= 8 && prefixHash == cap.lastPrefixHash) {
                     start = cap.lastPosition;
                 }
                 int chunkLen = pos - start;
@@ -384,8 +392,18 @@ public final class PlaylistLikeButtonFilter {
                 }
                 cap.lastBufferRef = new WeakReference<>(buffer);
                 cap.lastPosition = pos;
+                cap.lastPrefixHash = prefixHash;
             }
         } catch (Throwable ignored) {}
+    }
+
+    private static long computeBufferPrefixHash(ByteBuffer buffer, int pos) {
+        int count = Math.min(pos, 8);
+        long h = 0L;
+        for (int i = 0; i < count; i++) {
+            h = (h << 8) | (buffer.get(i) & 0xFFL);
+        }
+        return h;
     }
 
     public static void onCronetSucceeded(
@@ -1581,7 +1599,15 @@ public final class PlaylistLikeButtonFilter {
                     trackedActivityRef = new WeakReference<>(act);
                 }
 
-                @Override public void onActivityStarted(@NonNull Activity act) {}
+                @Override
+                public void onActivityStarted(@NonNull Activity act) {
+                    try {
+                        if (!isMusicActivityClass(act)) return;
+                        pausedActivities.remove(act);
+                        trackedActivityRef = new WeakReference<>(act);
+                        attachToActivity(act);
+                    } catch (Throwable ignored) {}
+                }
 
                 @Override
                 public void onActivityResumed(@NonNull Activity act) {
@@ -1668,73 +1694,97 @@ public final class PlaylistLikeButtonFilter {
         int screenH = decorView.getHeight();
         if (screenW <= 0 || screenH <= 0) return;
 
+        decorView.getLocationOnScreen(tmpLoc2);
+        int decorLeft = tmpLoc2[0];
+        int decorTop = tmpLoc2[1];
+
         // Hide overlay whenever Now Playing covers the browse screen
         View playerPage = (playerPageId != 0) ? decorView.findViewById(playerPageId) : null;
         if (playerPage != null && playerPage.isShown()
                 && playerPage.getAlpha() > 0.15f
                 && playerPage.getHeight() >= Math.round(screenH * 0.45f)) {
             playerPage.getLocationOnScreen(tmpLoc);
-            decorView.getLocationOnScreen(tmpLoc2);
-            int playerTop = tmpLoc[1] - tmpLoc2[1];
+            int playerTop = tmpLoc[1] - decorTop;
             if (playerTop < Math.round(screenH * 0.55f)) {
                 hideOverlay(state);
                 return;
             }
         }
 
-        // Fast-path: reuse active playlist RecyclerView between layout changes so scroll sync is O(visible rows)
+        // Fast-path: reuse active playlist list between layout changes so scroll sync is O(visible rows)
         long now = SystemClock.uptimeMillis();
-        ViewGroup activeRv = state.activeRvRef.get();
-        boolean rvStillValid = activeRv != null && activeRv.isAttachedToWindow() && activeRv.isShown()
-                && activeRv.getWidth() >= Math.round(screenW * 0.80f)
-                && activeRv.getHeight() >= Math.round(screenH * 0.22f);
+        ViewGroup activeList = state.activeRvRef.get();
+        boolean listStillValid = activeList != null && activeList.isAttachedToWindow()
+                && activeList.isShown()
+                && activeList.getWidth() >= Math.round(screenW * 0.78f)
+                && activeList.getHeight() >= Math.round(screenH * 0.20f)
+                && isViewOnScreenHorizontally(activeList, decorLeft, screenW);
 
-        if (!rvStillValid || state.needsRescan || (now - state.lastStructureScanMs) > 450L) {
+        if (!listStillValid || state.needsRescan || (now - state.lastStructureScanMs) > 400L) {
             state.needsRescan = false;
             state.lastStructureScanMs = now;
 
             View pivotBar = (pivotBarId != 0) ? decorView.findViewById(pivotBarId) : null;
-            decorView.getLocationOnScreen(tmpLoc2);
-            int decorTop = tmpLoc2[1];
+            ViewGroup browseContainer = resolveBrowseContainer(decorView, playerPage, state);
+            View frontRoot = resolveFrontmostBrowseRoot(browseContainer, decorLeft, screenW, screenH);
+            View searchRoot = (frontRoot != null) ? frontRoot
+                    : ((browseContainer != null && browseContainer.isShown()) ? browseContainer : decorView);
 
-            // Never show on Search or on top-level tabs (Home / Samples / Explore / Library)
-            // that have no Back / Up navigation button in the window's top bar.
-            if (hasVisibleSearchInput(decorView, playerPage, pivotBar, decorTop, 0)
-                    || !isPlaylistDetailScreen(decorView, playerPage, pivotBar, screenW, decorTop)) {
+            // Never show on active Search screen
+            if (hasVisibleSearchInput(searchRoot, playerPage, pivotBar, decorLeft, decorTop, screenW, 0)
+                    || (searchRoot != decorView
+                            && hasVisibleSearchInput(decorView, playerPage, pivotBar, decorLeft, decorTop, screenW, 0))) {
                 state.activeRvRef = new WeakReference<>(null);
                 hideOverlay(state);
                 return;
             }
 
-            ViewGroup browseContainer = resolveBrowseContainer(decorView, playerPage, state);
-            View searchRoot = (browseContainer != null && browseContainer.isShown())
-                    ? browseContainer : decorView;
+            // Detect detail/playlist screen:
+            //  1) Primary: visible Back/Up button in top app bar (depth <= 28, handles Toolbar,
+            //     ImageButton, ImageView, and Litho ComponentHost back arrows, never skips ViewPager).
+            //  2) Secondary: not a top-level root tab (Home logo / Explore / Library root) AND has
+            //     a playlist header or active parsed playlist tracks.
+            boolean hasBackNav = hasVisibleBackNavigationButton(
+                    searchRoot, playerPage, pivotBar, decorLeft, decorTop, screenW, 0
+            ) || (searchRoot != decorView && hasVisibleBackNavigationButton(
+                    decorView, playerPage, pivotBar, decorLeft, decorTop, screenW, 0
+            ));
 
-            ViewGroup prevRv = state.activeRvRef.get();
-            activeRv = findPrimaryVerticalRecyclerView(searchRoot, playerPage, pivotBar, screenW, screenH, 0);
-            if (activeRv == null && searchRoot != decorView) {
-                activeRv = findPrimaryVerticalRecyclerView(decorView, playerPage, pivotBar, screenW, screenH, 0);
+            boolean isTopLevelRootTab = !hasBackNav
+                    && isTopLevelTabScreen(searchRoot, decorView, playerPage, pivotBar, decorLeft, decorTop, screenW);
+
+            if (isTopLevelRootTab) {
+                state.activeRvRef = new WeakReference<>(null);
+                hideOverlay(state);
+                return;
             }
-            if (activeRv != prevRv) {
+
+            ViewGroup prevList = state.activeRvRef.get();
+            activeList = findPrimaryVerticalList(searchRoot, playerPage, pivotBar, decorLeft, screenW, screenH, 0);
+            if (activeList == null && searchRoot != decorView) {
+                activeList = findPrimaryVerticalList(decorView, playerPage, pivotBar, decorLeft, screenW, screenH, 0);
+            }
+            if (activeList != prevList) {
                 state.adapterToTrackOffset = Integer.MIN_VALUE;
                 state.minSongAdapterPos = Integer.MAX_VALUE;
             }
-            state.activeRvRef = new WeakReference<>(activeRv);
+            state.activeRvRef = new WeakReference<>(activeList);
             state.activeFragmentRef = new WeakReference<>(searchRoot);
+            state.hasConfirmedBackNav = hasBackNav;
         }
 
-        if (activeRv == null || !activeRv.isAttachedToWindow() || !activeRv.isShown()) {
+        if (activeList == null || !activeList.isAttachedToWindow() || !activeList.isShown()) {
             hideOverlay(state);
             return;
         }
 
-        PlaylistLikeOverlayView overlay = ensureOverlayAttached(activeRv, decorView, state);
+        PlaylistLikeOverlayView overlay = ensureOverlayAttached(decorView, state);
         if (overlay == null) {
             hideOverlay(state);
             return;
         }
 
-        syncOverlayButtons(overlay, activeRv, decorView, playerPage, state);
+        syncOverlayButtons(overlay, activeList, decorView, playerPage, state);
     }
 
     private static void hideOverlay(DecorUiState state) {
@@ -1747,11 +1797,20 @@ public final class PlaylistLikeButtonFilter {
         }
     }
 
+    /**
+     * Attaches the overlay directly to android.R.id.content (the standard ContentFrameLayout used
+     * by M3NavigationFilter), positioned BEFORE any M3NavCapsulesView overlay so it is ALWAYS full-
+     * screen, NEVER collapsed to 0x0 or hidden by YouTube's LoadingFrameLayout, and always sits
+     * cleanly below M3 bottom navigation capsules and Android dialog/bottom-sheet windows.
+     */
     @Nullable
     private static PlaylistLikeOverlayView ensureOverlayAttached(
-            ViewGroup rv, View decorView, DecorUiState state
+            View decorView, DecorUiState state
     ) {
-        ViewGroup host = findSafeOverlayHost(rv, decorView, state);
+        View contentView = decorView.findViewById(android.R.id.content);
+        ViewGroup host = (contentView instanceof ViewGroup vg)
+                ? vg
+                : ((decorView instanceof ViewGroup vg) ? vg : null);
         if (host == null) return null;
 
         PlaylistLikeOverlayView existing = state.overlayRef.get();
@@ -1774,14 +1833,23 @@ public final class PlaylistLikeButtonFilter {
         overlay.setTag(OVERLAY_TAG);
         overlay.setClickable(false);
         overlay.setFocusable(false);
-        overlay.setTranslationZ(dpToPx(1f));
+        overlay.setTranslationZ(0f);
         overlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
+        int insertIndex = host.getChildCount();
+        for (int i = 0; i < host.getChildCount(); i++) {
+            View ch = host.getChildAt(i);
+            if (ch != null && ch.getClass().getName().startsWith("app.morphe.extension.")) {
+                insertIndex = i;
+                break;
+            }
+        }
         try {
-            host.addView(overlay, new ViewGroup.LayoutParams(
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
-            ));
-            overlay.bringToFront();
+            );
+            host.addView(overlay, insertIndex, lp);
             state.overlayRef = new WeakReference<>(overlay);
             return overlay;
         } catch (Throwable ignored) {
@@ -1789,53 +1857,9 @@ public final class PlaylistLikeButtonFilter {
         }
     }
 
-    /**
-     * Walks upward from the playlist RecyclerView to a guaranteed MATCH_PARENT-safe container
-     * (FrameLayout / RelativeLayout / CoordinatorLayout — never ConstraintLayout, LinearLayout,
-     * SwipeRefreshLayout, ViewPager, LithoView, ComponentHost, or WatchWhileLayout), falling back
-     * to browseContainer or android.R.id.content so the overlay never collapses to 0x0.
-     */
-    @Nullable
-    private static ViewGroup findSafeOverlayHost(
-            ViewGroup rv, View decorView, DecorUiState state
-    ) {
-        ViewParent p = rv.getParent();
-        int hops = 0;
-        while (p instanceof ViewGroup vg && hops < 10) {
-            Class<?> cls = vg.getClass();
-            if (isSubclassOf(cls, "WatchWhileLayout")) break;
-            if (isGuaranteedOverlayContainer(vg, cls)) {
-                return vg;
-            }
-            p = vg.getParent();
-            hops++;
-        }
-        ViewGroup browse = state.browseContainerRef.get();
-        if (browse != null && browse.isAttachedToWindow()
-                && isGuaranteedOverlayContainer(browse, browse.getClass())) {
-            return browse;
-        }
-        View content = decorView.findViewById(android.R.id.content);
-        if (content instanceof ViewGroup vg) return vg;
-        return (decorView instanceof ViewGroup vg) ? vg : null;
-    }
-
-    private static boolean isGuaranteedOverlayContainer(ViewGroup vg, Class<?> cls) {
-        if (isLithoHost(cls)) return false;
-        if (vg instanceof LinearLayout) return false;
-        if (isSubclassOf(cls, "RecyclerView") || isSubclassOf(cls, "SwipeRefreshLayout")
-                || isSubclassOf(cls, "ViewPager") || isSubclassOf(cls, "ConstraintLayout")
-                || isSubclassOf(cls, "WatchWhileLayout")) {
-            return false;
-        }
-        return (vg instanceof FrameLayout)
-                || (vg instanceof RelativeLayout)
-                || isSubclassOf(cls, "CoordinatorLayout");
-    }
-
     private static void syncOverlayButtons(
             PlaylistLikeOverlayView overlay,
-            ViewGroup rv,
+            ViewGroup listRoot,
             View decorView,
             @Nullable View playerPage,
             DecorUiState state
@@ -1845,27 +1869,26 @@ public final class PlaylistLikeButtonFilter {
         int hostH = host.getHeight();
         if (hostW <= 0 || hostH <= 0) return;
 
-        // Use overlay's own laid-out screen origin so host padding never shifts buttons
-        int originW;
-        int originH;
-        if (overlay.isLaidOut() && overlay.getWidth() > 0 && overlay.getHeight() > 0) {
-            overlay.getLocationOnScreen(tmpLoc);
-            originW = overlay.getWidth();
-            originH = overlay.getHeight();
-        } else {
-            host.getLocationOnScreen(tmpLoc);
-            originW = hostW;
-            originH = hostH;
-            overlay.requestLayout();
+        // Guarantee overlay is measured & laid out on its very first frame
+        if (!overlay.isLaidOut() || overlay.getWidth() != hostW || overlay.getHeight() != hostH) {
+            int wSpec = View.MeasureSpec.makeMeasureSpec(hostW, View.MeasureSpec.EXACTLY);
+            int hSpec = View.MeasureSpec.makeMeasureSpec(hostH, View.MeasureSpec.EXACTLY);
+            overlay.measure(wSpec, hSpec);
+            overlay.layout(0, 0, hostW, hostH);
         }
+
+        overlay.getLocationOnScreen(tmpLoc);
         int originScreenL = tmpLoc[0];
         int originScreenT = tmpLoc[1];
+        int originW = overlay.getWidth();
+        int originH = overlay.getHeight();
 
-        rv.getLocationOnScreen(tmpLoc2);
+        listRoot.getLocationOnScreen(tmpLoc2);
         int rvL = tmpLoc2[0] - originScreenL;
         int rvT = tmpLoc2[1] - originScreenT;
-        int rvR = rvL + rv.getWidth();
-        int rvB = rvT + rv.getHeight();
+        int rvW = listRoot.getWidth();
+        int rvR = rvL + rvW;
+        int rvB = rvT + listRoot.getHeight();
 
         // Clamp overlay bottom above miniplayer / pivot bar so buttons never draw over bottom chrome
         int bottomLimit = rvB;
@@ -1887,12 +1910,16 @@ public final class PlaylistLikeButtonFilter {
 
         // Clamp overlay top below any pinned Toolbar so scrolled rows clip cleanly beneath it
         int topLimit = rvT;
-        View topBar = findVisibleToolbarOrAppBar(decorView, playerPage, pivotBar, 0);
+        View activeRoot = state.activeFragmentRef.get();
+        View barSearchRoot = (activeRoot != null && activeRoot.isAttachedToWindow()) ? activeRoot : decorView;
+        View topBar = findVisibleToolbar(barSearchRoot, playerPage, pivotBar, originScreenT, 0);
+        if (topBar == null && barSearchRoot != decorView) {
+            topBar = findVisibleToolbar(decorView, playerPage, pivotBar, originScreenT, 0);
+        }
         if (topBar != null && topBar.isShown()) {
             topBar.getLocationOnScreen(tmpLoc3);
             int barBottomInOrigin = (tmpLoc3[1] + topBar.getHeight()) - originScreenT;
-            // Only clip below a pinned/collapsed toolbar height (<= 140dp); scrolling headers move with RV
-            if (topBar.getHeight() <= Math.round(dpToPx(140f))
+            if (topBar.getHeight() <= Math.round(dpToPx(150f))
                     && barBottomInOrigin > topLimit && barBottomInOrigin < bottomLimit) {
                 topLimit = barBottomInOrigin;
             }
@@ -1911,42 +1938,55 @@ public final class PlaylistLikeButtonFilter {
         }
         overlay.setViewportClip(tmpClipRect);
 
-        int rvW = rv.getWidth();
-        int minRowH = Math.round(dpToPx(44f));
-        int maxRowH = Math.round(dpToPx(112f));
-        int btnSize = Math.round(dpToPx(38f));
-        int gapBeforeMenu = Math.round(dpToPx(2f));
-        int flatMenuReserve = Math.round(dpToPx(50f));
-
         if (!activePlaylistId.equals(state.lastPlaylistId)) {
             state.lastPlaylistId = activePlaylistId;
             state.adapterToTrackOffset = Integer.MIN_VALUE;
             state.minSongAdapterPos = Integer.MAX_VALUE;
         }
 
+        int minRowH = Math.round(dpToPx(44f));
+        int maxRowH = Math.round(dpToPx(112f));
+        int minRowW = Math.round(rvW * 0.78f);
+
+        // Collect all visible song-sized row candidates recursively (handles BOTH direct RecyclerView
+        // item rows AND multi-song Litho/Elements shelf containers whose height > 112dp).
+        List<RowCandidate> candidates = new ArrayList<>(16);
+        collectSongRowCandidates(
+                listRoot, minRowW, minRowH, maxRowH, originScreenL, originScreenT, tmpClipRect, 0, candidates
+        );
+
+        if (candidates.isEmpty()) {
+            overlay.hideAllButtons();
+            overlay.setVisibility(View.GONE);
+            return;
+        }
+
+        // Compute dominant repeating song-row height (e.g. 64dp or 72dp) so completely flat/opaque
+        // Litho rows inside a playlist screen are still recognized reliably without R8 reflection.
+        int uniformBandMin = Math.round(dpToPx(52f));
+        int uniformBandMax = Math.round(dpToPx(92f));
+        int uniformTol = Math.round(dpToPx(4f));
+        int dominantUniformH = findDominantRepeatingRowHeight(candidates, uniformBandMin, uniformBandMax, uniformTol);
+
+        int btnSize = Math.round(dpToPx(38f));
+        int gapBeforeMenu = Math.round(dpToPx(2f));
+        int flatMenuReserve = Math.round(dpToPx(50f));
         int visibleMatchedCount = 0;
-        int childCount = rv.getChildCount();
 
-        for (int i = 0; i < childCount; i++) {
-            View row = rv.getChildAt(i);
-            if (row == null || row.getVisibility() != View.VISIBLE) continue;
+        for (int idx = 0; idx < candidates.size(); idx++) {
+            RowCandidate cand = candidates.get(idx);
+            View row = cand.view;
 
-            int rowW = row.getWidth();
-            int rowH = row.getHeight();
-            if (rowW < Math.round(rvW * 0.80f) || rowH < minRowH || rowH > maxRowH) continue;
+            View menuBtn = findRowMenuButton(row, cand.screenL, cand.screenR, cand.screenT, cand.height);
+            RowInspection inspected = inspectRow(row, cand.screenL, cand.screenR, cand.screenT, cand.height);
+            List<String> rowTexts = inspected.texts;
 
-            row.getLocationOnScreen(tmpLoc3);
-            int rowScreenL = tmpLoc3[0];
-            int rowScreenT = tmpLoc3[1];
-            int rowScreenR = rowScreenL + rowW;
-            int rowTopInOrigin = rowScreenT - originScreenT;
-            int rowBotInOrigin = rowTopInOrigin + rowH;
-            if (rowBotInOrigin <= tmpClipRect.top || rowTopInOrigin >= tmpClipRect.bottom) continue;
+            // Reject obvious section headers / playlist action bars / chip strips
+            if (isNonSongRow(row, rowTexts)) {
+                continue;
+            }
 
-            View menuBtn = findRowMenuButton(row, rowScreenL, rowScreenR, rowScreenT, rowH);
-            List<String> rowTexts = extractRowTexts(row);
-
-            int adapterPos = getRecyclerAdapterPosition(rv, row);
+            int adapterPos = getRecyclerAdapterPosition(listRoot, row);
             int songOffset = -1;
             if (adapterPos >= 0) {
                 if (state.adapterToTrackOffset != Integer.MIN_VALUE) {
@@ -1958,20 +1998,30 @@ public final class PlaylistLikeButtonFilter {
 
             TrackInfo track = resolveTrackForRow(rowTexts, songOffset, adapterPos, state);
 
-            // Validate genuine song row: either has a real 3-dot menu child View, matched a parsed
-            // playlist track, OR looks like a flat Litho song row (title + artist / thumbnail).
-            if (menuBtn == null && track == null && !isLikelyFlatLithoSongRow(row, rowTexts, rowScreenL, rowH)) {
+            boolean hasMenuAnchor = (menuBtn != null) || (inspected.virtualMenuRect != null);
+            boolean looksLikeFlatSong = isLikelyFlatLithoSongRow(row, rowTexts, cand.screenL, cand.height);
+            boolean matchesUniformStack = state.hasConfirmedBackNav
+                    && dominantUniformH > 0
+                    && Math.abs(cand.height - dominantUniformH) <= uniformTol;
+
+            if (!hasMenuAnchor && track == null && !looksLikeFlatSong && !matchesUniformStack) {
                 continue;
             }
+            if (!state.hasConfirmedBackNav && track == null && !hasMenuAnchor) {
+                // Without a confirmed Back button, require either a real/virtual 3-dot menu anchor
+                // or a Cronet-parsed track match so non-playlist pages never show spurious buttons.
+                continue;
+            }
+
             if (adapterPos >= 0 && adapterPos < state.minSongAdapterPos) {
                 state.minSongAdapterPos = adapterPos;
             }
 
-            // If this playlist was loaded from local cache without a fresh /browse response,
-            // bind a pending TrackInfo from the row's Accessibility/UI text so the button still
-            // appears and resolves the exact videoId on tap.
             if (track == null) {
-                track = buildPendingTrackFromRowTexts(rowTexts, adapterPos);
+                // Fall back to visual index if getChildAdapterPosition was R8-obfuscated so a valid
+                // song row is NEVER silently dropped.
+                int posFallback = (adapterPos >= 0) ? adapterPos : visibleMatchedCount;
+                track = buildPendingTrackFromRowTexts(rowTexts, posFallback);
                 if (track == null) continue;
             }
 
@@ -1982,10 +2032,14 @@ public final class PlaylistLikeButtonFilter {
                 int menuLeftInOrigin = tmpLoc3[0] - originScreenL;
                 btnRight = menuLeftInOrigin - gapBeforeMenu;
                 btnCenterY = (tmpLoc3[1] - originScreenT) + (menuBtn.getHeight() / 2);
+            } else if (inspected.virtualMenuRect != null) {
+                int menuLeftInOrigin = inspected.virtualMenuRect.left - originScreenL;
+                btnRight = menuLeftInOrigin - gapBeforeMenu;
+                btnCenterY = inspected.virtualMenuRect.centerY() - originScreenT;
             } else {
                 // Flat Litho ComponentHost row: 3-dot icon is drawn natively in the rightmost 48dp
-                btnRight = (rowScreenR - originScreenL) - flatMenuReserve;
-                btnCenterY = rowTopInOrigin + (rowH / 2);
+                btnRight = (cand.screenR - originScreenL) - flatMenuReserve;
+                btnCenterY = cand.topInOrigin + (cand.height / 2);
             }
 
             int btnLeft = btnRight - btnSize;
@@ -2011,41 +2065,63 @@ public final class PlaylistLikeButtonFilter {
     }
 
     // =========================================================================
-    // 5. Playlist Screen Detection, Row Menu Finder & Track Matcher
+    // 5. Playlist Screen Detection, Row Discovery, Accessibility & Track Matcher
     // =========================================================================
 
-    private static boolean isPlaylistDetailScreen(
-            View decorView, @Nullable View playerPage, @Nullable View pivotBar,
-            int screenW, int decorTop
+    @Nullable
+    private static View resolveFrontmostBrowseRoot(
+            @Nullable ViewGroup browseContainer, int decorLeft, int screenW, int screenH
     ) {
-        // Scan window chrome (excluding player_page, pivot_bar, and RecyclerViews) for a visible
-        // Back / Up navigation button — catches both fragment-owned and Activity-level Toolbars.
-        return hasVisibleBackNavigationButton(decorView, playerPage, pivotBar, screenW, decorTop, 0);
+        if (browseContainer == null || !browseContainer.isShown()) return null;
+        int minW = Math.round(screenW * 0.75f);
+        int minH = Math.round(screenH * 0.30f);
+        for (int i = browseContainer.getChildCount() - 1; i >= 0; i--) {
+            View child = browseContainer.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0.15f) continue;
+            if (child.getClass().getName().startsWith("app.morphe.extension.")) continue;
+            if (child instanceof ViewGroup vg && vg.getChildCount() == 0) continue;
+            if (child.getWidth() >= minW && child.getHeight() >= minH
+                    && isViewOnScreenHorizontally(child, decorLeft, screenW)) {
+                return child;
+            }
+        }
+        return browseContainer;
+    }
+
+    private static boolean isViewOnScreenHorizontally(View view, int decorLeft, int screenW) {
+        view.getLocationOnScreen(tmpLoc3);
+        int relL = tmpLoc3[0] - decorLeft;
+        int relR = relL + view.getWidth();
+        int visibleW = Math.min(screenW, relR) - Math.max(0, relL);
+        return visibleW >= Math.round(screenW * 0.50f);
     }
 
     private static boolean hasVisibleBackNavigationButton(
             View view, @Nullable View playerPage, @Nullable View pivotBar,
-            int screenW, int decorTop, int depth
+            int decorLeft, int decorTop, int screenW, int depth
     ) {
-        if (view == null || depth > 14 || view.getVisibility() != View.VISIBLE) return false;
+        if (view == null || depth > MAX_TREE_DEPTH || view.getVisibility() != View.VISIBLE) return false;
+        if (view.getAlpha() <= 0.10f) return false;
         if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return false;
         Class<?> cls = view.getClass();
         if (cls.getName().startsWith("app.morphe.extension.")) return false;
-        if (isSubclassOf(cls, "RecyclerView") || isSubclassOf(cls, "ViewPager")) return false;
+        // Skip vertical content lists (song items never hold the top app-bar Back button),
+        // but NEVER skip ViewPager / horizontal containers that may host the active playlist pane.
+        if (isSubclassOf(cls, "RecyclerView") && isVerticalScrollableContainer(view)) return false;
 
         if (isSubclassOf(cls, "Toolbar") && view instanceof ViewGroup tb) {
             for (int i = 0; i < tb.getChildCount(); i++) {
                 View ch = tb.getChildAt(i);
                 if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
-                if (isBackButtonCandidate(ch, tb, screenW, decorTop, true)) return true;
+                if (isBackButtonCandidate(ch, tb, decorLeft, decorTop, screenW, true)) return true;
             }
         }
-        if (isBackButtonCandidate(view, null, screenW, decorTop, false)) return true;
+        if (isBackButtonCandidate(view, null, decorLeft, decorTop, screenW, false)) return true;
 
         if (view instanceof ViewGroup vg) {
-            for (int i = 0; i < vg.getChildCount(); i++) {
+            for (int i = vg.getChildCount() - 1; i >= 0; i--) {
                 if (hasVisibleBackNavigationButton(
-                        vg.getChildAt(i), playerPage, pivotBar, screenW, decorTop, depth + 1)) {
+                        vg.getChildAt(i), playerPage, pivotBar, decorLeft, decorTop, screenW, depth + 1)) {
                     return true;
                 }
             }
@@ -2054,52 +2130,50 @@ public final class PlaylistLikeButtonFilter {
     }
 
     private static boolean isBackButtonCandidate(
-            View v, @Nullable ViewGroup toolbar, int screenW, int decorTop, boolean insideToolbar
+            View v, @Nullable ViewGroup toolbar, int decorLeft, int decorTop, int screenW, boolean insideToolbar
     ) {
-        if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) return false;
-        int maxBtnW = Math.round(dpToPx(72f));
+        if (!v.isShown() || v.getAlpha() <= 0.10f || v.getWidth() <= 0 || v.getHeight() <= 0) return false;
+        int maxBtnW = Math.round(dpToPx(76f));
         if (v.getWidth() > maxBtnW || v.getHeight() > maxBtnW) return false;
 
         // Only consider controls in the top app-bar region of the window
         v.getLocationOnScreen(tmpLoc3);
-        int topInWindow = tmpLoc3[1] - decorTop;
-        if (topInWindow < -Math.round(dpToPx(8f)) || topInWindow > Math.round(dpToPx(170f))) {
+        int leftInWin = tmpLoc3[0] - decorLeft;
+        int topInWin = tmpLoc3[1] - decorTop;
+        if (leftInWin + v.getWidth() <= 0 || leftInWin >= screenW) return false;
+        if (topInWin < -Math.round(dpToPx(8f)) || topInWin > Math.round(dpToPx(190f))) {
             return false;
         }
 
         CharSequence cd = v.getContentDescription();
         String cdLower = (cd != null) ? cd.toString().toLowerCase(Locale.US) : "";
-        if (!cdLower.isEmpty()) {
-            if (cdLower.contains("navigate up") || cdLower.equals("back")
-                    || cdLower.contains("go back") || cdLower.contains("navigate back")) {
-                return true;
-            }
-        }
+        if (isBackContentDescription(cdLower)) return true;
+
         String name = getEntryNameLower(v);
         if (name.contains("back_button") || name.contains("back_navigation")
                 || name.equals("navigation_button") || name.equals("up_button")) {
             return true;
         }
 
-        // Language-agnostic fallback: top-start clickable square ImageButton/ImageView
-        // (Home has a wide non-square logo; Explore/Library have a TextView title on the start edge)
+        // Language-agnostic fallback: top-start clickable square icon (ImageView, ImageButton,
+        // FrameLayout wrapper, or Litho ComponentHost)
         boolean clickableIcon = v.isClickable()
                 || (v.getParent() instanceof View pv && pv.isClickable() && pv.getWidth() <= maxBtnW);
-        if (v instanceof ImageView && clickableIcon) {
-            int minIcon = Math.round(dpToPx(24f));
-            int maxIcon = Math.round(dpToPx(64f));
+        boolean isIconType = (v instanceof ImageView) || insideToolbar || isLithoHost(v.getClass());
+        if (clickableIcon && isIconType) {
+            int minIcon = Math.round(dpToPx(20f));
+            int maxIcon = Math.round(dpToPx(68f));
             if (v.getWidth() >= minIcon && v.getWidth() <= maxIcon
                     && v.getHeight() >= minIcon && v.getHeight() <= maxIcon) {
                 boolean isRtl = (toolbar != null ? toolbar.getLayoutDirection() : v.getLayoutDirection())
                         == View.LAYOUT_DIRECTION_RTL;
-                int startMargin = Math.round(dpToPx(32f));
+                int startMargin = Math.round(dpToPx(36f));
                 boolean atStartEdge;
                 if (insideToolbar && toolbar != null) {
                     atStartEdge = isRtl
                             ? (v.getRight() >= toolbar.getWidth() - startMargin)
                             : (v.getLeft() <= startMargin);
                 } else {
-                    int leftInWin = tmpLoc3[0];
                     int rightInWin = leftInWin + v.getWidth();
                     atStartEdge = isRtl
                             ? (rightInWin >= screenW - startMargin)
@@ -2113,36 +2187,84 @@ public final class PlaylistLikeButtonFilter {
         return false;
     }
 
+    private static boolean isBackContentDescription(String cdLower) {
+        if (cdLower.isEmpty()) return false;
+        return cdLower.contains("navigate up") || cdLower.equals("back")
+                || cdLower.contains("go back") || cdLower.contains("navigate back")
+                || cdLower.equals("up");
+    }
+
     private static boolean isNonBackToolbarIcon(String cdLower, String entryName) {
         return cdLower.contains("search") || cdLower.contains("cast") || cdLower.contains("account")
                 || cdLower.contains("profile") || cdLower.contains("menu") || cdLower.contains("more")
                 || cdLower.contains("share") || cdLower.contains("settings") || cdLower.contains("logo")
                 || cdLower.contains("notification") || cdLower.contains("close")
+                || cdLower.contains("home") || cdLower.contains("youtube music")
                 || entryName.contains("search") || entryName.contains("cast") || entryName.contains("avatar")
                 || entryName.contains("profile") || entryName.contains("logo") || entryName.contains("menu")
-                || entryName.contains("close");
+                || entryName.contains("close") || entryName.contains("music_logo");
     }
 
-    private static boolean hasVisibleSearchInput(
-            View view, @Nullable View playerPage, @Nullable View pivotBar, int decorTop, int depth
+    /**
+     * Identifies top-level root tabs (Home logo, Explore/Library/Samples headers) when no Back
+     * button is visible, preventing false buttons on root tabs while allowing detail/playlist pages
+     * even if a future YT Music release changes how the Back button is rendered.
+     */
+    private static boolean isTopLevelTabScreen(
+            View searchRoot, View decorView, @Nullable View playerPage, @Nullable View pivotBar,
+            int decorLeft, int decorTop, int screenW
     ) {
-        if (view == null || depth > 12 || view.getVisibility() != View.VISIBLE) return false;
+        return hasTopLevelTabHeader(searchRoot, playerPage, pivotBar, decorLeft, decorTop, screenW, 0)
+                || (searchRoot != decorView
+                        && hasTopLevelTabHeader(decorView, playerPage, pivotBar, decorLeft, decorTop, screenW, 0));
+    }
+
+    private static boolean hasTopLevelTabHeader(
+            View view, @Nullable View playerPage, @Nullable View pivotBar,
+            int decorLeft, int decorTop, int screenW, int depth
+    ) {
+        if (view == null || depth > 16 || view.getVisibility() != View.VISIBLE || view.getAlpha() <= 0.1f) {
+            return false;
+        }
         if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return false;
         Class<?> cls = view.getClass();
-        if (isSubclassOf(cls, "RecyclerView")) return false;
+        if (cls.getName().startsWith("app.morphe.extension.")) return false;
+        if (isSubclassOf(cls, "RecyclerView") && isVerticalScrollableContainer(view)) return false;
 
-        if (view instanceof EditText et && et.isShown()) return true;
-        String name = getEntryNameLower(view);
-        if ((name.contains("search_edit_text") || name.contains("search_query") || name.contains("search_box"))
-                && view.isShown() && view.getWidth() > Math.round(dpToPx(120f))) {
+        int w = view.getWidth();
+        int h = view.getHeight();
+        if (w > 0 && h > 0) {
             view.getLocationOnScreen(tmpLoc3);
-            if (tmpLoc3[1] - decorTop <= Math.round(dpToPx(160f))) {
-                return true;
+            int topInWin = tmpLoc3[1] - decorTop;
+            int leftInWin = tmpLoc3[0] - decorLeft;
+            if (topInWin >= -Math.round(dpToPx(8f)) && topInWin <= Math.round(dpToPx(150f))
+                    && leftInWin >= 0 && leftInWin < Math.round(screenW * 0.45f)) {
+                String name = getEntryNameLower(view);
+                if (name.contains("music_logo") || name.contains("action_bar_logo")
+                        || name.contains("youtube_music_logo")) {
+                    return true;
+                }
+                if (view instanceof ImageView && w >= Math.round(dpToPx(64f))
+                        && h >= Math.round(dpToPx(18f)) && h <= Math.round(dpToPx(44f))
+                        && w > Math.round(h * 1.6f)) {
+                    CharSequence cd = view.getContentDescription();
+                    if (cd != null && cd.toString().toLowerCase(Locale.US).contains("music")) {
+                        return true;
+                    }
+                }
+                if (view instanceof TextView tv && tv.getText() != null) {
+                    String txt = tv.getText().toString().trim().toLowerCase(Locale.US);
+                    if (txt.equals("home") || txt.equals("explore") || txt.equals("samples")
+                            || txt.equals("library") || txt.equals("upgrade")) {
+                        return true;
+                    }
+                }
             }
         }
         if (view instanceof ViewGroup vg) {
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                if (hasVisibleSearchInput(vg.getChildAt(i), playerPage, pivotBar, decorTop, depth + 1)) {
+            for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+                if (hasTopLevelTabHeader(
+                        vg.getChildAt(i), playerPage, pivotBar, decorLeft, decorTop, screenW, depth + 1)) {
                     return true;
                 }
             }
@@ -2150,50 +2272,118 @@ public final class PlaylistLikeButtonFilter {
         return false;
     }
 
-    @Nullable
-    private static ViewGroup findPrimaryVerticalRecyclerView(
+    private static boolean hasVisibleSearchInput(
             View view, @Nullable View playerPage, @Nullable View pivotBar,
-            int screenW, int screenH, int depth
+            int decorLeft, int decorTop, int screenW, int depth
+    ) {
+        if (view == null || depth > 14 || view.getVisibility() != View.VISIBLE || view.getAlpha() <= 0.1f) {
+            return false;
+        }
+        if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return false;
+        Class<?> cls = view.getClass();
+        if (isSubclassOf(cls, "RecyclerView") && isVerticalScrollableContainer(view)) return false;
+
+        int w = view.getWidth();
+        int h = view.getHeight();
+        if (view instanceof EditText et && et.isShown()
+                && w >= Math.round(dpToPx(60f)) && h >= Math.round(dpToPx(16f))) {
+            et.getLocationOnScreen(tmpLoc3);
+            int relL = tmpLoc3[0] - decorLeft;
+            int relT = tmpLoc3[1] - decorTop;
+            if (relL + w > 0 && relL < screenW && relT >= -Math.round(dpToPx(8f))
+                    && relT <= Math.round(dpToPx(180f))) {
+                return true;
+            }
+        }
+        String name = getEntryNameLower(view);
+        if ((name.contains("search_edit_text") || name.contains("search_query") || name.contains("search_box"))
+                && view.isShown() && w > Math.round(dpToPx(120f)) && h >= Math.round(dpToPx(24f))) {
+            view.getLocationOnScreen(tmpLoc3);
+            int relL = tmpLoc3[0] - decorLeft;
+            int relT = tmpLoc3[1] - decorTop;
+            if (relL + w > 0 && relL < screenW && relT >= -Math.round(dpToPx(8f))
+                    && relT <= Math.round(dpToPx(160f))) {
+                return true;
+            }
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+                if (hasVisibleSearchInput(
+                        vg.getChildAt(i), playerPage, pivotBar, decorLeft, decorTop, screenW, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Finds the frontmost on-screen vertical scrollable song list container (works even if
+     * RecyclerView is R8-obfuscated or hosted inside ViewPager2's horizontal RecyclerViewImpl).
+     */
+    @Nullable
+    private static ViewGroup findPrimaryVerticalList(
+            View view, @Nullable View playerPage, @Nullable View pivotBar,
+            int decorLeft, int screenW, int screenH, int depth
     ) {
         if (view == null || depth > MAX_TREE_DEPTH || view.getVisibility() != View.VISIBLE) return null;
+        if (view.getAlpha() <= 0.10f) return null;
         if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return null;
         Class<?> cls = view.getClass();
         if (cls.getName().startsWith("app.morphe.extension.")) return null;
 
-        if (view instanceof ViewGroup vg && isSubclassOf(cls, "RecyclerView")) {
-            if (vg.isShown() && vg.getWidth() >= Math.round(screenW * 0.80f)
-                    && vg.getHeight() >= Math.round(screenH * 0.25f)
-                    && isVerticalRecyclerView(vg)) {
+        if (view instanceof ViewGroup vg) {
+            boolean bigEnough = vg.isShown()
+                    && vg.getWidth() >= Math.round(screenW * 0.78f)
+                    && vg.getHeight() >= Math.round(screenH * 0.20f)
+                    && isViewOnScreenHorizontally(vg, decorLeft, screenW);
+
+            boolean isVertScroll = bigEnough && isVerticalScrollableContainer(vg);
+            if (isVertScroll && vg.getChildCount() > 0) {
                 return vg;
             }
-            return null;
-        }
 
-        if (view instanceof ViewGroup vg) {
-            ViewGroup best = null;
-            int bestArea = 0;
+            // Recurse into children (frontmost z-order first!) — critically, NEVER abort on a
+            // horizontal RecyclerView (such as ViewPager2's internal RecyclerViewImpl) or ViewPager!
             for (int i = vg.getChildCount() - 1; i >= 0; i--) {
-                ViewGroup cand = findPrimaryVerticalRecyclerView(
-                        vg.getChildAt(i), playerPage, pivotBar, screenW, screenH, depth + 1);
-                if (cand != null) {
-                    int area = cand.getWidth() * cand.getHeight();
-                    if (area > bestArea) {
-                        bestArea = area;
-                        best = cand;
-                    }
+                ViewGroup found = findPrimaryVerticalList(
+                        vg.getChildAt(i), playerPage, pivotBar, decorLeft, screenW, screenH, depth + 1);
+                if (found != null) {
+                    return found;
                 }
             }
-            return best;
+
+            // Short non-scrolling RecyclerView fallback (e.g. a 1-3 song playlist)
+            if (bigEnough && isSubclassOf(cls, "RecyclerView") && isVerticalLayoutManagerOrTall(vg)) {
+                return vg;
+            }
         }
         return null;
     }
 
-    private static boolean isVerticalRecyclerView(ViewGroup rv) {
-        // 1. Unobfuscated Android SDK check
-        if (rv.canScrollVertically(1) || rv.canScrollVertically(-1)) {
+    private static boolean isVerticalScrollableContainer(View view) {
+        Class<?> cls = view.getClass();
+        if (isSubclassOf(cls, "ViewPager") || (view instanceof HorizontalScrollView)) {
+            return false;
+        }
+        // 1. 100% unobfuscated Android SDK vertical scroll check
+        if (view.canScrollVertically(1) || view.canScrollVertically(-1)) {
             return true;
         }
-        // 2. Reflection fallback (for short playlists that fit on 1 screen without scrolling)
+        // 2. RecyclerView / NestedScrollView check (for short playlists that fit on 1 screen)
+        if (isSubclassOf(cls, "NestedScrollView")) {
+            return true;
+        }
+        if (isSubclassOf(cls, "RecyclerView") && view instanceof ViewGroup vg) {
+            return isVerticalLayoutManagerOrTall(vg);
+        }
+        return false;
+    }
+
+    private static boolean isVerticalLayoutManagerOrTall(ViewGroup rv) {
+        if (rv.canScrollHorizontally(1) || rv.canScrollHorizontally(-1)) {
+            return false;
+        }
         try {
             Class<?> rvCls = rv.getClass();
             Method getLm = rvGetLayoutMgrCache.get(rvCls);
@@ -2217,7 +2407,135 @@ public final class PlaylistLikeButtonFilter {
                 }
             }
         } catch (Throwable ignored) {}
+
+        // Geometry fallback when LayoutManager methods are R8-obfuscated: verify stacked vertical children
+        if (rv.getChildCount() >= 2) {
+            View c0 = rv.getChildAt(0);
+            View c1 = rv.getChildAt(1);
+            if (c0 != null && c1 != null && c1.getTop() >= c0.getBottom() - Math.round(dpToPx(8f))) {
+                return true;
+            }
+        }
         return rv.getHeight() >= Math.round(dpToPx(240f));
+    }
+
+    /**
+     * Recursively collects visible song-sized row candidates from the vertical playlist list,
+     * supporting both direct RecyclerView item rows AND multi-song Litho/Elements shelf containers.
+     */
+    private static void collectSongRowCandidates(
+            ViewGroup container,
+            int minRowW,
+            int minRowH,
+            int maxRowH,
+            int originScreenL,
+            int originScreenT,
+            Rect clipRect,
+            int depth,
+            List<RowCandidate> out
+    ) {
+        if (container == null || depth > 6 || out.size() >= 48) return;
+        int count = container.getChildCount();
+        for (int i = 0; i < count && out.size() < 48; i++) {
+            View child = container.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0.10f) continue;
+
+            int w = child.getWidth();
+            int h = child.getHeight();
+            if (w < minRowW || h < minRowH) continue;
+
+            child.getLocationOnScreen(tmpLoc3);
+            int screenL = tmpLoc3[0];
+            int screenT = tmpLoc3[1];
+            int screenR = screenL + w;
+            int topInOrigin = screenT - originScreenT;
+            int botInOrigin = topInOrigin + h;
+            if (botInOrigin <= clipRect.top || topInOrigin >= clipRect.bottom) continue;
+
+            if (h <= maxRowH) {
+                // Skip horizontal scrollers / carousels
+                if (child instanceof HorizontalScrollView || isSubclassOf(child.getClass(), "ViewPager")) {
+                    continue;
+                }
+                if (isSubclassOf(child.getClass(), "RecyclerView")
+                        && (child.canScrollHorizontally(1) || child.canScrollHorizontally(-1))) {
+                    continue;
+                }
+                if (!overlapsExistingRow(out, topInOrigin, botInOrigin)) {
+                    out.add(new RowCandidate(child, screenL, screenT, screenR, topInOrigin, h));
+                }
+            } else if (child instanceof ViewGroup childVg) {
+                // Tall shelf / section container: recurse inside to find individual song rows
+                if (!isSubclassOf(child.getClass(), "ViewPager")
+                        && !(child instanceof HorizontalScrollView)) {
+                    collectSongRowCandidates(
+                            childVg, minRowW, minRowH, maxRowH,
+                            originScreenL, originScreenT, clipRect, depth + 1, out
+                    );
+                }
+            }
+        }
+    }
+
+    private static boolean overlapsExistingRow(List<RowCandidate> existing, int top, int bottom) {
+        int mid = (top + bottom) / 2;
+        for (int i = 0; i < existing.size(); i++) {
+            RowCandidate c = existing.get(i);
+            if (mid >= c.topInOrigin && mid <= c.topInOrigin + c.height) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int findDominantRepeatingRowHeight(
+            List<RowCandidate> candidates, int minH, int maxH, int tol
+    ) {
+        int bestH = 0;
+        int bestCount = 0;
+        int n = candidates.size();
+        for (int i = 0; i < n; i++) {
+            int h = candidates.get(i).height;
+            if (h < minH || h > maxH) continue;
+            int count = 0;
+            for (int j = 0; j < n; j++) {
+                if (Math.abs(candidates.get(j).height - h) <= tol) {
+                    count++;
+                }
+            }
+            if (count > bestCount) {
+                bestCount = count;
+                bestH = h;
+            }
+        }
+        return (bestCount >= 2) ? bestH : 0;
+    }
+
+    private static boolean isNonSongRow(View row, List<String> rowTexts) {
+        // Reject rows that contain a horizontal carousel or chip strip
+        if (containsHorizontalScroller(row, 0)) return true;
+        if (!rowTexts.isEmpty()) {
+            String firstLower = rowTexts.get(0).trim().toLowerCase(Locale.US);
+            if (isSectionHeaderOrActionRow(firstLower)) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsHorizontalScroller(View view, int depth) {
+        if (view == null || depth > 3 || view.getVisibility() != View.VISIBLE) return false;
+        if (view instanceof HorizontalScrollView) return true;
+        Class<?> cls = view.getClass();
+        if (isSubclassOf(cls, "ViewPager")) return true;
+        if (isSubclassOf(cls, "RecyclerView")
+                && (view.canScrollHorizontally(1) || view.canScrollHorizontally(-1))) {
+            return true;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (containsHorizontalScroller(vg.getChildAt(i), depth + 1)) return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2228,10 +2546,10 @@ public final class PlaylistLikeButtonFilter {
     private static View findRowMenuButton(
             View row, int rowScreenL, int rowScreenR, int rowScreenT, int rowH
     ) {
-        int minW = Math.round(dpToPx(22f));
+        int minW = Math.round(dpToPx(20f));
         int maxW = Math.round(dpToPx(68f));
-        int minH = Math.round(dpToPx(22f));
-        int rightTol = Math.round(dpToPx(28f));
+        int minH = Math.round(dpToPx(20f));
+        int rightTol = Math.round(dpToPx(32f));
 
         BestMenuHolder holder = new BestMenuHolder();
         scanForMenuButton(row, row, rowScreenL, rowScreenR, rowScreenT, rowH, minW, maxW, minH, rightTol, 0, holder);
@@ -2274,9 +2592,7 @@ public final class PlaylistLikeButtonFilter {
                     }
                     if (view.isClickable()) score += 45;
                     if (view instanceof ImageView) score += 20;
-                    // Prefer the clickable wrapper (36-48dp) over its inner 24dp ImageView
                     if (view.isClickable() && w >= Math.round(dpToPx(32f))) score += 25;
-                    // Favor rightmost position
                     score += Math.max(0, 20 - (rowScreenR - vR) / 4);
 
                     if (score > holder.score) {
@@ -2371,6 +2687,8 @@ public final class PlaylistLikeButtonFilter {
                 || lower.equals("related") || lower.equals("about")
                 || lower.equals("sort by") || lower.equals("playlist settings")
                 || lower.equals("play all") || lower.equals("shuffle")
+                || lower.equals("play") || lower.equals("download")
+                || lower.equals("share") || lower.equals("edit playlist")
                 || lower.startsWith("refresh") || lower.startsWith("show more")
                 || lower.startsWith("see all");
     }
@@ -2398,7 +2716,7 @@ public final class PlaylistLikeButtonFilter {
     }
 
     @Nullable
-    private static TrackInfo buildPendingTrackFromRowTexts(List<String> rowTexts, int adapterPos) {
+    private static TrackInfo buildPendingTrackFromRowTexts(List<String> rowTexts, int posFallback) {
         String title = "";
         String subtitle = "";
         for (String raw : rowTexts) {
@@ -2414,8 +2732,8 @@ public final class PlaylistLikeButtonFilter {
             }
         }
         if (title.isEmpty()) {
-            if (adapterPos < 0) return null;
-            title = "Track " + (adapterPos + 1);
+            if (posFallback < 0) return null;
+            title = "Track " + (posFallback + 1);
         }
         return new TrackInfo("", title, subtitle, normalizeText(title), normalizeText(subtitle), "", "");
     }
@@ -2466,33 +2784,39 @@ public final class PlaylistLikeButtonFilter {
         return (bestScore >= 65) ? best : null;
     }
 
-    private static List<String> extractRowTexts(View row) {
-        List<String> out = new ArrayList<>(6);
-        collectRowTextsRec(row, 0, out);
-        return out;
+    private static RowInspection inspectRow(
+            View row, int rowScreenL, int rowScreenR, int rowScreenT, int rowH
+    ) {
+        RowInspection result = new RowInspection();
+        inspectRowRec(row, rowScreenL, rowScreenR, rowScreenT, rowH, 0, result);
+        return result;
     }
 
-    private static void collectRowTextsRec(View view, int depth, List<String> out) {
-        if (view == null || depth > 8 || view.getVisibility() != View.VISIBLE || out.size() >= 12) return;
+    private static void inspectRowRec(
+            View view, int rowScreenL, int rowScreenR, int rowScreenT, int rowH,
+            int depth, RowInspection out
+    ) {
+        if (view == null || depth > 8 || view.getVisibility() != View.VISIBLE) return;
 
-        addRowTextCandidate(view.getContentDescription(), out);
+        addRowTextCandidate(view.getContentDescription(), out.texts);
 
         if (view instanceof TextView tv) {
-            addRowTextCandidate(tv.getText(), out);
+            addRowTextCandidate(tv.getText(), out.texts);
         }
 
-        // Unobfuscated Android SDK AccessibilityNodeInfo works even on R8-obfuscated Litho hosts
-        if (out.size() < 4) {
-            extractAccessibilityNodeTexts(view, out);
+        // Unobfuscated Android SDK AccessibilityNodeInfo + AccessibilityNodeProvider virtual nodes
+        // (Litho's ComponentHost exposes song title/artist AND virtual 3-dot menu button bounds here!)
+        if (out.texts.size() < 6 || out.virtualMenuRect == null) {
+            extractAccessibilityInfoAndProvider(view, rowScreenL, rowScreenR, rowScreenT, rowH, out);
         }
 
-        if (out.size() < 4 && isLithoHost(view.getClass())) {
-            extractLithoHostTexts(view, out);
+        if (out.texts.size() < 4 && isLithoHost(view.getClass())) {
+            extractLithoHostTexts(view, out.texts);
         }
 
         if (view instanceof ViewGroup vg) {
             for (int i = 0; i < vg.getChildCount(); i++) {
-                collectRowTextsRec(vg.getChildAt(i), depth + 1, out);
+                inspectRowRec(vg.getChildAt(i), rowScreenL, rowScreenR, rowScreenT, rowH, depth + 1, out);
             }
         }
     }
@@ -2517,13 +2841,16 @@ public final class PlaylistLikeButtonFilter {
         }
     }
 
-    private static void extractAccessibilityNodeTexts(View view, List<String> out) {
+    private static void extractAccessibilityInfoAndProvider(
+            View view, int rowScreenL, int rowScreenR, int rowScreenT, int rowH, RowInspection out
+    ) {
+        // 1. Direct View AccessibilityNodeInfo
         AccessibilityNodeInfo info = null;
         try {
             info = AccessibilityNodeInfo.obtain();
             view.onInitializeAccessibilityNodeInfo(info);
-            addRowTextCandidate(info.getText(), out);
-            addRowTextCandidate(info.getContentDescription(), out);
+            addRowTextCandidate(info.getText(), out.texts);
+            addRowTextCandidate(info.getContentDescription(), out.texts);
         } catch (Throwable ignored) {
         } finally {
             if (info != null) {
@@ -2532,6 +2859,70 @@ public final class PlaylistLikeButtonFilter {
                 } catch (Throwable ignored) {}
             }
         }
+
+        // 2. Virtual AccessibilityNodeProvider (used by Litho ComponentHost / ExploreByTouchHelper)
+        try {
+            AccessibilityNodeProvider provider = view.getAccessibilityNodeProvider();
+            if (provider == null) return;
+
+            AccessibilityNodeInfo hostInfo = null;
+            int childCount = 0;
+            try {
+                hostInfo = provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID);
+                if (hostInfo != null) {
+                    addRowTextCandidate(hostInfo.getText(), out.texts);
+                    addRowTextCandidate(hostInfo.getContentDescription(), out.texts);
+                    childCount = Math.min(12, Math.max(0, hostInfo.getChildCount()));
+                }
+            } finally {
+                if (hostInfo != null) {
+                    try {
+                        hostInfo.recycle();
+                    } catch (Throwable ignored) {}
+                }
+            }
+
+            int probeMax = Math.max(childCount, 6);
+            int minW = Math.round(dpToPx(18f));
+            int maxW = Math.round(dpToPx(68f));
+            int rightTol = Math.round(dpToPx(32f));
+            for (int vid = 0; vid < probeMax; vid++) {
+                AccessibilityNodeInfo childInfo = null;
+                try {
+                    childInfo = provider.createAccessibilityNodeInfo(vid);
+                    if (childInfo == null) continue;
+                    CharSequence cText = childInfo.getText();
+                    CharSequence cDesc = childInfo.getContentDescription();
+                    addRowTextCandidate(cText, out.texts);
+                    addRowTextCandidate(cDesc, out.texts);
+
+                    // Detect virtual 3-dot overflow menu button bounds on the right edge
+                    if (out.virtualMenuRect == null) {
+                        childInfo.getBoundsInScreen(tmpA11yRect);
+                        int bw = tmpA11yRect.width();
+                        int bh = tmpA11yRect.height();
+                        if (bw >= minW && bw <= maxW && bh >= minW && bh <= rowH + Math.round(dpToPx(8f))
+                                && tmpA11yRect.right >= rowScreenR - rightTol
+                                && tmpA11yRect.left > rowScreenL + (rowScreenR - rowScreenL) / 2
+                                && tmpA11yRect.centerY() >= rowScreenT - Math.round(dpToPx(4f))
+                                && tmpA11yRect.centerY() <= rowScreenT + rowH + Math.round(dpToPx(4f))) {
+                            boolean isMenuDesc = (cDesc != null && isMenuContentDescription(cDesc.toString()))
+                                    || (cText != null && isMenuContentDescription(cText.toString()));
+                            if (isMenuDesc || childInfo.isClickable()) {
+                                out.virtualMenuRect = new Rect(tmpA11yRect);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (childInfo != null) {
+                        try {
+                            childInfo.recycle();
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void extractLithoHostTexts(View host, List<String> out) {
@@ -2568,7 +2959,7 @@ public final class PlaylistLikeButtonFilter {
             }
         } catch (Throwable ignored) {}
 
-        // Strategy B: ComponentHost.getDrawables() -> TextDrawable.getText()
+        // Strategy B: ComponentHost.getDrawables() -> TextDrawable.getText() or android.text.Layout field
         if (out.size() < 4) {
             try {
                 Method getDr = getDrawablesCache.get(cls);
@@ -2581,20 +2972,57 @@ public final class PlaylistLikeButtonFilter {
                     if (drs instanceof List<?> list) {
                         for (Object d : list) {
                             if (d == null) continue;
-                            Class<?> dCls = d.getClass();
-                            Method getText = drawableGetTextCache.get(dCls);
-                            if (getText == null) {
-                                getText = findAccessibleMethod(dCls, "getText");
-                                drawableGetTextCache.put(dCls, getText);
-                            }
-                            if (getText != MISSING_METHOD) {
-                                Object t = getText.invoke(d);
-                                if (t instanceof CharSequence cs) {
-                                    addRowTextCandidate(cs, out);
-                                }
-                            }
+                            extractDrawableText(d, out);
                         }
                     }
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void extractDrawableText(Object drawable, List<String> out) {
+        if (out.size() >= 12) return;
+        Class<?> dCls = drawable.getClass();
+        try {
+            Method getText = drawableGetTextCache.get(dCls);
+            if (getText == null) {
+                getText = findAccessibleMethod(dCls, "getText");
+                drawableGetTextCache.put(dCls, getText);
+            }
+            if (getText != MISSING_METHOD) {
+                Object t = getText.invoke(drawable);
+                if (t instanceof CharSequence cs) {
+                    addRowTextCandidate(cs, out);
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // R8-proof type-based scan: android.text.Layout and CharSequence fields on TextDrawable
+        Field[] fields = textLayoutFieldsCache.get(dCls);
+        if (fields == null) {
+            List<Field> found = new ArrayList<>(2);
+            for (Class<?> c = dCls; c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    for (Field f : c.getDeclaredFields()) {
+                        Class<?> ft = f.getType();
+                        if (Layout.class.isAssignableFrom(ft) || CharSequence.class.isAssignableFrom(ft)) {
+                            f.setAccessible(true);
+                            found.add(f);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            fields = found.isEmpty() ? NO_FIELDS : found.toArray(new Field[0]);
+            textLayoutFieldsCache.put(dCls, fields);
+        }
+        for (Field f : fields) {
+            try {
+                Object val = f.get(drawable);
+                if (val instanceof Layout layout) {
+                    addRowTextCandidate(layout.getText(), out);
+                } else if (val instanceof CharSequence cs) {
+                    addRowTextCandidate(cs, out);
                 }
             } catch (Throwable ignored) {}
         }
@@ -2616,8 +3044,15 @@ public final class PlaylistLikeButtonFilter {
                 rvAdapterPosCache.put(cls, m);
             }
             if (m != MISSING_METHOD) {
-                Object res = m.invoke(rv, child);
-                if (res instanceof Integer pos) return pos;
+                // Walk up to direct child of rv if row was nested inside a shelf container
+                View cur = child;
+                while (cur != null && cur.getParent() != rv && cur.getParent() instanceof View pv) {
+                    cur = pv;
+                }
+                if (cur != null && cur.getParent() == rv) {
+                    Object res = m.invoke(rv, cur);
+                    if (res instanceof Integer pos) return pos;
+                }
             }
         } catch (Throwable ignored) {}
         return -1;
@@ -3134,19 +3569,25 @@ public final class PlaylistLikeButtonFilter {
     }
 
     @Nullable
-    private static View findVisibleToolbarOrAppBar(
-            View view, @Nullable View playerPage, @Nullable View pivotBar, int depth
+    private static View findVisibleToolbar(
+            View view, @Nullable View playerPage, @Nullable View pivotBar,
+            int originScreenT, int depth
     ) {
-        if (view == null || depth > 14 || view.getVisibility() != View.VISIBLE) return null;
+        if (view == null || depth > 24 || view.getVisibility() != View.VISIBLE || view.getAlpha() <= 0.1f) {
+            return null;
+        }
         if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return null;
         Class<?> cls = view.getClass();
         if (cls.getName().startsWith("app.morphe.extension.")) return null;
-        if (isSubclassOf(cls, "Toolbar") || isSubclassOf(cls, "AppBarLayout")) {
-            return view;
+        if (isSubclassOf(cls, "Toolbar") && view.getHeight() > 0 && view.getHeight() <= Math.round(dpToPx(150f))) {
+            view.getLocationOnScreen(tmpLoc3);
+            if (tmpLoc3[1] - originScreenT <= Math.round(dpToPx(120f))) {
+                return view;
+            }
         }
-        if (view instanceof ViewGroup vg && !isSubclassOf(cls, "RecyclerView")) {
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                View found = findVisibleToolbarOrAppBar(vg.getChildAt(i), playerPage, pivotBar, depth + 1);
+        if (view instanceof ViewGroup vg && !(isSubclassOf(cls, "RecyclerView") && isVerticalScrollableContainer(vg))) {
+            for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+                View found = findVisibleToolbar(vg.getChildAt(i), playerPage, pivotBar, originScreenT, depth + 1);
                 if (found != null) return found;
             }
         }
@@ -3157,10 +3598,10 @@ public final class PlaylistLikeButtonFilter {
         return isSubclassOf(cls, "ComponentHost") || isSubclassOf(cls, "LithoView");
     }
 
-    private static boolean isSubclassOf(Class<?> cls, String simpleName) {
+    private static boolean isSubclassOf(Class<?> cls, String needle) {
         Map<String, Boolean> map = classHierarchyCache.get(cls);
         if (map != null) {
-            Boolean cached = map.get(simpleName);
+            Boolean cached = map.get(needle);
             if (cached != null) return cached;
         } else {
             map = new HashMap<>(8);
@@ -3168,12 +3609,12 @@ public final class PlaylistLikeButtonFilter {
         }
         boolean matched = false;
         for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
-            if (simpleName.equals(cur.getSimpleName())) {
+            if (cur.getName().contains(needle)) {
                 matched = true;
                 break;
             }
         }
-        map.put(simpleName, matched);
+        map.put(needle, matched);
         return matched;
     }
 
@@ -3249,11 +3690,35 @@ public final class PlaylistLikeButtonFilter {
         final ByteArrayOutputStream out = new ByteArrayOutputStream(8192);
         WeakReference<ByteBuffer> lastBufferRef = new WeakReference<>(null);
         int lastPosition = 0;
+        long lastPrefixHash = 0L;
         boolean overflowed = false;
 
         CaptureBuffer(@Nullable String url) {
             this.url = url;
         }
+    }
+
+    private static final class RowCandidate {
+        final View view;
+        final int screenL;
+        final int screenT;
+        final int screenR;
+        final int topInOrigin;
+        final int height;
+
+        RowCandidate(View view, int screenL, int screenT, int screenR, int topInOrigin, int height) {
+            this.view = view;
+            this.screenL = screenL;
+            this.screenT = screenT;
+            this.screenR = screenR;
+            this.topInOrigin = topInOrigin;
+            this.height = height;
+        }
+    }
+
+    private static final class RowInspection {
+        final List<String> texts = new ArrayList<>(6);
+        @Nullable Rect virtualMenuRect = null;
     }
 
     private static final class TrackCandidate {
@@ -3326,6 +3791,7 @@ public final class PlaylistLikeButtonFilter {
 
     private static final class DecorUiState {
         boolean needsRescan = true;
+        boolean hasConfirmedBackNav = false;
         long lastStructureScanMs = 0L;
         String lastPlaylistId = "";
         int adapterToTrackOffset = Integer.MIN_VALUE;
