@@ -222,29 +222,11 @@ private object PlaylistPanelMenuAnchorIdFingerprint : Fingerprint(
 )
 
 /**
- * Now Playing "Up Next" queue byline container (artist/duration metadata row).
- */
-private object PlaylistPanelBylineContainerIdFingerprint : Fingerprint(
-    filters = listOf(
-        resourceLiteral(ResourceType.ID, "byline_container")
-    )
-)
-
-/**
  * Now Playing "Up Next" queue drag handle indicator.
  */
 private object PlaylistPanelDragHandleIdFingerprint : Fingerprint(
     filters = listOf(
         resourceLiteral(ResourceType.ID, "drag_handle_indicator")
-    )
-)
-
-/**
- * Now Playing "Up Next" queue active-track playing indicator.
- */
-private object PlaylistPanelNowPlayingIndicatorIdFingerprint : Fingerprint(
-    filters = listOf(
-        resourceLiteral(ResourceType.ID, "now_playing_indicator")
     )
 )
 
@@ -720,9 +702,7 @@ val playlistLikeButtonPatch = patch(
             PlaylistContributorAvatarsIdFingerprint,
             PlaylistPanelVideoItemLayoutFingerprint,
             PlaylistPanelMenuAnchorIdFingerprint,
-            PlaylistPanelBylineContainerIdFingerprint,
-            PlaylistPanelDragHandleIdFingerprint,
-            PlaylistPanelNowPlayingIndicatorIdFingerprint
+            PlaylistPanelDragHandleIdFingerprint
         )
 
         val hookedPresenterClasses = HashSet<String>()

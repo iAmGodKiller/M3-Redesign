@@ -15,7 +15,6 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
-import android.graphics.PorterDuffColorFilter;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.graphics.Shader;
@@ -32,7 +31,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
-import android.view.animation.DecelerateInterpolator;
+import android.view.animation.LinearInterpolator;
 import android.widget.ImageView;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
@@ -189,7 +188,7 @@ public final class PlaylistLikeButtonFilter {
     private static final float MAX_ROW_HEIGHT_DP = 116f;
     private static final float MIN_ROW_WIDTH_RATIO = 0.65f;
     private static final float BUTTON_HIT_SIZE_DP = 40f;
-    private static final float BUTTON_ICON_SIZE_DP = 21f;
+    private static final float BUTTON_ICON_SIZE_DP = 22f;
     private static final float DEFAULT_MENU_RESERVE_DP = 48f;
     private static final float MAX_MENU_BUTTON_SIZE_DP = 64f;
     private static final float MIN_MENU_BUTTON_SIZE_DP = 24f;
@@ -197,31 +196,10 @@ public final class PlaylistLikeButtonFilter {
     private static final float LITHO_TEXT_GAP_DP = 4f;
     private static final float LITHO_TEXT_FADE_DP = 16f;
     private static final long REFRESH_DEBOUNCE_MS = 32L;
-    private static final long ANIMATION_DURATION_MS = 230L;
+    private static final long LIKE_ANIMATION_DURATION_MS = 460L;
+    private static final long UNLIKE_ANIMATION_DURATION_MS = 220L;
 
     private static final String PREFS_NAME = "morphe_playlist_like_state";
-
-    // Modern YouTube / YouTube Music Cairo thumb-up drawable candidates (both must resolve).
-    private static final String[] NATIVE_OUTLINE_ICON_NAMES = {
-            "yt_outline_thumb_up_cairo_black_24",
-            "yt_outline_thumb_up_cairo_white_24",
-            "yt_outline_thumb_up_cairo_24",
-            "yt_outline_thumb_up_black_24",
-            "yt_outline_thumb_up_vd_theme_24",
-            "yt_outline_thumb_up_white_24",
-            "yt_outline_thumb_up_24",
-            "ic_yt_outline_thumb_up_24"
-    };
-    private static final String[] NATIVE_FILL_ICON_NAMES = {
-            "yt_fill_thumb_up_cairo_black_24",
-            "yt_fill_thumb_up_cairo_white_24",
-            "yt_fill_thumb_up_cairo_24",
-            "yt_fill_thumb_up_black_24",
-            "yt_fill_thumb_up_vd_theme_24",
-            "yt_fill_thumb_up_white_24",
-            "yt_fill_thumb_up_24",
-            "ic_yt_fill_thumb_up_24"
-    };
 
     // App-range IDs to avoid collisions with framework or APK resources.
     private static final int TAG_ROW_HOLDER = 0x7F0A5E11;
@@ -260,11 +238,6 @@ public final class PlaylistLikeButtonFilter {
     private static volatile Context appContext;
     private static volatile boolean prefsLoaded = false;
     private static volatile boolean entityStoreSyncStarted = false;
-
-    // Cached modern YouTube vector drawable resource IDs (0 if unavailable).
-    private static volatile boolean nativeIconIdsResolved = false;
-    private static int nativeOutlineThumbResId = 0;
-    private static int nativeFillThumbResId = 0;
 
     // Cached view resource IDs resolved lazily from Context.
     private static volatile boolean viewIdsResolved = false;
@@ -593,6 +566,18 @@ public final class PlaylistLikeButtonFilter {
             @Nullable ComponentHost host,
             @Nullable Canvas canvas
     ) {
+        if (dispatchDrawCallDepth < 0) {
+            dispatchDrawCallDepth = 0;
+        }
+        if (dispatchDrawCallDepth == 0 && drawStackDepth > 0) {
+            // Self-heal stale draw stack entries if a prior frame aborted via exception.
+            for (int i = 0; i < drawStackDepth; i++) {
+                drawStackHosts[i] = null;
+                drawStackCanvases[i] = null;
+                drawStackSpecs[i] = null;
+            }
+            drawStackDepth = 0;
+        }
         final int callDepth = dispatchDrawCallDepth++;
         if (host == null || canvas == null) {
             return;
@@ -838,10 +823,20 @@ public final class PlaylistLikeButtonFilter {
         rootView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override
             public void onViewAttachedToWindow(@NonNull View v) {
-                try {
-                    updateClassicRowButton(v, holder, false);
-                } catch (Exception ex) {
-                    Log.e(TAG, "ClassicRowHolder onViewAttachedToWindow failure", ex);
+                // Defer past RecyclerView.onLayoutChildren so we never call addView/setLayoutParams
+                // synchronously mid-layout (which can cause blank Up Next rows or scroll lock).
+                if (!holder.deferredAttachPosted) {
+                    holder.deferredAttachPosted = true;
+                    v.post(() -> {
+                        holder.deferredAttachPosted = false;
+                        if (v.isAttachedToWindow()) {
+                            try {
+                                updateClassicRowButton(v, holder, false);
+                            } catch (Exception ex) {
+                                Log.e(TAG, "ClassicRowHolder deferred attach update failure", ex);
+                            }
+                        }
+                    });
                 }
             }
 
@@ -860,6 +855,22 @@ public final class PlaylistLikeButtonFilter {
             ClassicRowHolder holder,
             boolean animate
     ) {
+        if (rootView.isInLayout()) {
+            if (!holder.deferredAttachPosted) {
+                holder.deferredAttachPosted = true;
+                rootView.post(() -> {
+                    holder.deferredAttachPosted = false;
+                    if (rootView.isAttachedToWindow()) {
+                        try {
+                            updateClassicRowButton(rootView, holder, animate);
+                        } catch (Exception ex) {
+                            Log.e(TAG, "ClassicRowHolder deferred layout update failure", ex);
+                        }
+                    }
+                });
+            }
+            return;
+        }
         TrackEntry track = holder.boundTrack;
         if (track == null) {
             holder.hideButton();
@@ -1100,35 +1111,6 @@ public final class PlaylistLikeButtonFilter {
         idPlayerPage = res.getIdentifier("player_page", "id", pkg);
         idMiniPlayer = res.getIdentifier("mini_player", "id", pkg);
         viewIdsResolved = true;
-    }
-
-    private static void ensureNativeIconIds(Context context) {
-        if (nativeIconIdsResolved) {
-            return;
-        }
-        Resources res = context.getResources();
-        String pkg = context.getPackageName();
-        int outlineId = 0;
-        for (String name : NATIVE_OUTLINE_ICON_NAMES) {
-            int id = res.getIdentifier(name, "drawable", pkg);
-            if (id != 0) {
-                outlineId = id;
-                break;
-            }
-        }
-        int fillId = 0;
-        for (String name : NATIVE_FILL_ICON_NAMES) {
-            int id = res.getIdentifier(name, "drawable", pkg);
-            if (id != 0) {
-                fillId = id;
-                break;
-            }
-        }
-        if (outlineId != 0 && fillId != 0) {
-            nativeOutlineThumbResId = outlineId;
-            nativeFillThumbResId = fillId;
-        }
-        nativeIconIdsResolved = true;
     }
 
     // =========================================================================
@@ -2317,18 +2299,27 @@ public final class PlaylistLikeButtonFilter {
     }
 
     private static void refreshAllTrackedRows() {
-        // Refresh classic XML playlist & Up Next queue rows.
+        // Refresh classic XML playlist & Up Next queue rows without triggering layout churn mid-scroll.
         if (!trackedClassicRows.isEmpty()) {
             List<View> rows = new ArrayList<>(trackedClassicRows.keySet());
             for (View row : rows) {
                 ClassicRowHolder holder = trackedClassicRows.get(row);
-                if (holder == null) {
+                if (holder == null || !row.isAttachedToWindow()) {
                     continue;
                 }
-                if (!row.isAttachedToWindow()) {
-                    continue;
+                TrackEntry track = holder.boundTrack;
+                if (track != null && holder.buttonView != null
+                        && holder.buttonView.getVisibility() == View.VISIBLE) {
+                    if (!isPlaylistPanelRow(row) && isLikedMusicTrack(track)) {
+                        if (!row.isInLayout()) {
+                            holder.hideButton();
+                        }
+                    } else {
+                        holder.updateLikedState(isVideoLiked(track), false);
+                    }
+                } else if (!row.isInLayout()) {
+                    updateClassicRowButton(row, holder, false);
                 }
-                updateClassicRowButton(row, holder, false);
             }
         }
 
@@ -3292,6 +3283,7 @@ public final class PlaylistLikeButtonFilter {
         int originalDetailsStartOf;
         int originalDetailsLeftOf;
         boolean adjustedDetailsRule;
+        boolean deferredAttachPosted;
 
         ClassicRowHolder(View rootView) {
             this.rootView = rootView;
@@ -3326,7 +3318,8 @@ public final class PlaylistLikeButtonFilter {
                 iv.setId(LIKE_BUTTON_VIEW_ID);
                 iv.setScaleType(ImageView.ScaleType.FIT_XY);
                 iv.setClickable(true);
-                iv.setFocusable(true);
+                iv.setFocusable(false);
+                iv.setFocusableInTouchMode(false);
                 iv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
 
                 TypedValue ripple = new TypedValue();
@@ -3336,7 +3329,7 @@ public final class PlaylistLikeButtonFilter {
                     iv.setBackgroundResource(ripple.resourceId);
                 }
 
-                LikeButtonDrawable d = new LikeButtonDrawable(ctx, density, iconSize);
+                LikeButtonDrawable d = new LikeButtonDrawable(density, iconSize);
                 iv.setImageDrawable(d);
                 iv.setOnClickListener(v -> onClassicLikeButtonTapped(v, this));
 
@@ -3353,7 +3346,7 @@ public final class PlaylistLikeButtonFilter {
                 buttonView = iv;
                 drawable = d;
             } else if (drawable == null) {
-                drawable = new LikeButtonDrawable(ctx, density, iconSize);
+                drawable = new LikeButtonDrawable(density, iconSize);
                 buttonView.setImageDrawable(drawable);
             }
 
@@ -3477,6 +3470,7 @@ public final class PlaylistLikeButtonFilter {
         private final Rect hitRect = new Rect();
         private final List<WeakReference<ComponentHost>> maskedTextHosts = new ArrayList<>(2);
         private boolean trackingPress;
+        private boolean consumedGesture;
         private float downX;
         private float downY;
 
@@ -3503,7 +3497,7 @@ public final class PlaylistLikeButtonFilter {
             hitRect.set(left, top, right, bottom);
 
             if (drawable == null) {
-                drawable = new LikeButtonDrawable(host.getContext(), density, iconSize);
+                drawable = new LikeButtonDrawable(density, iconSize);
             }
             if (!active) {
                 host.getOverlay().add(drawable);
@@ -3514,6 +3508,7 @@ public final class PlaylistLikeButtonFilter {
             if (trackChanged) {
                 drawable.setLikedImmediate(liked);
                 trackingPress = false;
+                consumedGesture = false;
                 drawable.setPressed(false);
             } else {
                 drawable.setLiked(liked, false);
@@ -3636,6 +3631,7 @@ public final class PlaylistLikeButtonFilter {
 
         void deactivate(ComponentHost host) {
             trackingPress = false;
+            consumedGesture = false;
             boundTrack = null;
             clearTextFadeMasks();
             if (active && drawable != null) {
@@ -3655,9 +3651,11 @@ public final class PlaylistLikeButtonFilter {
                 case MotionEvent.ACTION_DOWN -> {
                     if (!hitRect.contains(Math.round(x), Math.round(y))) {
                         trackingPress = false;
+                        consumedGesture = false;
                         return false;
                     }
                     trackingPress = true;
+                    consumedGesture = true;
                     downX = x;
                     downY = y;
                     if (drawable != null) {
@@ -3666,37 +3664,44 @@ public final class PlaylistLikeButtonFilter {
                     return true;
                 }
                 case MotionEvent.ACTION_MOVE -> {
-                    if (!trackingPress) {
+                    if (!consumedGesture) {
                         return false;
                     }
-                    final float dx = Math.abs(x - downX);
-                    final float dy = Math.abs(y - downY);
-                    if (dx > touchSlop || dy > touchSlop
-                            || !hitRect.contains(Math.round(x), Math.round(y))) {
-                        trackingPress = false;
-                        if (drawable != null) {
-                            drawable.setPressed(false);
+                    if (trackingPress) {
+                        final float dx = Math.abs(x - downX);
+                        final float dy = Math.abs(y - downY);
+                        if (dx > touchSlop || dy > touchSlop
+                                || !hitRect.contains(Math.round(x), Math.round(y))) {
+                            trackingPress = false;
+                            if (drawable != null) {
+                                drawable.setPressed(false);
+                            }
                         }
-                        return false;
                     }
+                    // Keep consuming the tail of a gesture whose ACTION_DOWN we owned so
+                    // ComponentHost never sees an orphan MOVE without DOWN; RecyclerView's
+                    // onInterceptTouchEvent runs before dispatchTouchEvent and still scrolls freely.
                     return true;
                 }
                 case MotionEvent.ACTION_UP -> {
-                    if (!trackingPress) {
+                    if (!consumedGesture) {
                         return false;
                     }
+                    final boolean fireTap = trackingPress && hitRect.contains(Math.round(x), Math.round(y));
                     trackingPress = false;
+                    consumedGesture = false;
                     if (drawable != null) {
                         drawable.setPressed(false);
                     }
-                    if (hitRect.contains(Math.round(x), Math.round(y))) {
+                    if (fireTap) {
                         onLithoLikeButtonTapped(host, this);
                     }
                     return true;
                 }
                 case MotionEvent.ACTION_CANCEL -> {
-                    if (trackingPress) {
+                    if (consumedGesture || trackingPress) {
                         trackingPress = false;
+                        consumedGesture = false;
                         if (drawable != null) {
                             drawable.setPressed(false);
                         }
@@ -3704,39 +3709,57 @@ public final class PlaylistLikeButtonFilter {
                     return false;
                 }
                 default -> {
-                    return trackingPress;
+                    return consumedGesture;
                 }
             }
         }
     }
 
     /**
-     * Modern YouTube Cairo thumbs-up Drawable shared by classic/queue ImageViews and Litho overlays.
-     * Uses YouTube Music's own native Cairo vector drawables when available, falling back to a
-     * matching modern rounded YouTube thumbs-up vector path.
+     * New YouTube app player-style plump rounded thumbs-up Drawable with celebratory
+     * spring-tilt + radial sparkle & glow ring micro-animation shared across playlists and Up Next.
      */
     private static final class LikeButtonDrawable extends Drawable {
 
         private static final int COLOR_LIKED = 0xFFFFFFFF;
-        private static final int COLOR_UNLIKED = 0xD9FFFFFF;
+        private static final int COLOR_UNLIKED = 0xF2FFFFFF;
         private static final int COLOR_RIPPLE = 0x2EFFFFFF;
+        private static final int COLOR_RING = 0xFFFF2A6D;
 
+        // 7 celebratory radial sparkle angles (degrees) & YouTube player accent palette.
+        private static final float[] SPARK_ANGLES_DEG = {
+                -142f, -104f, -66f, -26f, 22f, 138f, 174f
+        };
+        private static final int[] SPARK_COLORS = {
+                0xFFFF2A6D, // YouTube pink-red
+                0xFFFFD43B, // Warm gold
+                0xFF38D9F5, // Cyan highlight
+                0xFFFF5E3A, // Coral orange
+                0xFFFFFFFF, // Crisp white
+                0xFFFF6B9D, // Soft magenta
+                0xFFFFA94D  // Amber spark
+        };
+        private static final float[] SPARK_COS = new float[SPARK_ANGLES_DEG.length];
+        private static final float[] SPARK_SIN = new float[SPARK_ANGLES_DEG.length];
+
+        static {
+            for (int i = 0; i < SPARK_ANGLES_DEG.length; i++) {
+                double rad = Math.toRadians(SPARK_ANGLES_DEG[i]);
+                SPARK_COS[i] = (float) Math.cos(rad);
+                SPARK_SIN[i] = (float) Math.sin(rad);
+            }
+        }
+
+        private final float density;
         private final int iconSize;
-        @Nullable
-        private final Drawable nativeOutlineDrawable;
-        @Nullable
-        private final Drawable nativeFillDrawable;
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillEdgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path outlineContourPath = new Path();
-        private final Path outlineDividerPath = new Path();
-        private final Path fillCuffPath = new Path();
-        private final Path fillHandPath = new Path();
-        private final Path scaledOutlineContour = new Path();
-        private final Path scaledOutlineDivider = new Path();
-        private final Path scaledFillCuff = new Path();
-        private final Path scaledFillHand = new Path();
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sparkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path thumbContourPath = new Path();
+        private final Path scaledThumbPath = new Path();
         private final Matrix pathMatrix = new Matrix();
 
         private boolean liked;
@@ -3744,39 +3767,28 @@ public final class PlaylistLikeButtonFilter {
         private int alpha = 255;
         private float animScale = 1f;
         private float animRotationDeg = 0f;
+        private float animTranslateYPx = 0f;
+        private float burstProgress = 0f;
+        private boolean burstActive = false;
         @Nullable
         private ValueAnimator animator;
 
-        LikeButtonDrawable(Context context, float density, int iconSize) {
+        LikeButtonDrawable(float density, int iconSize) {
+            this.density = density;
             this.iconSize = iconSize;
-            ensureNativeIconIds(context);
-
-            Drawable loadedOutline = null;
-            Drawable loadedFill = null;
-            if (nativeOutlineThumbResId != 0 && nativeFillThumbResId != 0) {
-                try {
-                    Drawable rawOutline = context.getDrawable(nativeOutlineThumbResId);
-                    Drawable rawFill = context.getDrawable(nativeFillThumbResId);
-                    if (rawOutline != null && rawFill != null) {
-                        loadedOutline = rawOutline.mutate();
-                        loadedFill = rawFill.mutate();
-                        loadedOutline.setColorFilter(new PorterDuffColorFilter(COLOR_UNLIKED, PorterDuff.Mode.SRC_IN));
-                        loadedFill.setColorFilter(new PorterDuffColorFilter(COLOR_LIKED, PorterDuff.Mode.SRC_IN));
-                    }
-                } catch (Exception ex) {
-                    Log.d(TAG, "Falling back to built-in modern Cairo thumb icon", ex);
-                    loadedOutline = null;
-                    loadedFill = null;
-                }
-            }
-            this.nativeOutlineDrawable = loadedOutline;
-            this.nativeFillDrawable = loadedFill;
 
             fillPaint.setStyle(Paint.Style.FILL);
             fillPaint.setColor(COLOR_LIKED);
 
+            // Subtle matching round edge stroke keeps filled icon optically balanced with outline.
+            fillEdgePaint.setStyle(Paint.Style.STROKE);
+            fillEdgePaint.setStrokeWidth(0.75f * density);
+            fillEdgePaint.setStrokeCap(Paint.Cap.ROUND);
+            fillEdgePaint.setStrokeJoin(Paint.Join.ROUND);
+            fillEdgePaint.setColor(COLOR_LIKED);
+
             strokePaint.setStyle(Paint.Style.STROKE);
-            strokePaint.setStrokeWidth(1.5f * density);
+            strokePaint.setStrokeWidth(1.85f * density);
             strokePaint.setStrokeCap(Paint.Cap.ROUND);
             strokePaint.setStrokeJoin(Paint.Join.ROUND);
             strokePaint.setColor(COLOR_UNLIKED);
@@ -3784,48 +3796,44 @@ public final class PlaylistLikeButtonFilter {
             ripplePaint.setStyle(Paint.Style.FILL);
             ripplePaint.setColor(COLOR_RIPPLE);
 
-            buildModernCairoThumbPaths();
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setColor(COLOR_RING);
+
+            sparkPaint.setStyle(Paint.Style.STROKE);
+            sparkPaint.setStrokeCap(Paint.Cap.ROUND);
+
+            buildModernYouTubePlayerThumbPath();
         }
 
-        private void buildModernCairoThumbPaths() {
-            // Modern YouTube 2024+ Cairo outline thumbs-up: unified rounded silhouette + crisp wrist divider.
-            outlineContourPath.reset();
-            outlineContourPath.moveTo(7.4f, 10.2f);
-            outlineContourPath.lineTo(11.6f, 3.6f);
-            outlineContourPath.cubicTo(12.2f, 2.7f, 13.5f, 2.5f, 14.3f, 3.2f);
-            outlineContourPath.cubicTo(15.0f, 3.8f, 15.2f, 4.8f, 14.9f, 5.7f);
-            outlineContourPath.lineTo(13.8f, 9.2f);
-            outlineContourPath.lineTo(18.7f, 9.2f);
-            outlineContourPath.cubicTo(20.2f, 9.2f, 21.3f, 10.5f, 21.0f, 12.0f);
-            outlineContourPath.lineTo(19.7f, 18.2f);
-            outlineContourPath.cubicTo(19.4f, 19.5f, 18.2f, 20.5f, 16.8f, 20.5f);
-            outlineContourPath.lineTo(4.2f, 20.5f);
-            outlineContourPath.cubicTo(3.4f, 20.5f, 2.8f, 19.9f, 2.8f, 19.1f);
-            outlineContourPath.lineTo(2.8f, 11.6f);
-            outlineContourPath.cubicTo(2.8f, 10.8f, 3.4f, 10.2f, 4.2f, 10.2f);
-            outlineContourPath.close();
-
-            outlineDividerPath.reset();
-            outlineDividerPath.moveTo(7.4f, 10.2f);
-            outlineDividerPath.lineTo(7.4f, 20.5f);
-
-            // Modern YouTube 2024+ Cairo filled thumbs-up: rounded cuff with clean modern cut + smooth hand.
-            fillCuffPath.reset();
-            fillCuffPath.addRoundRect(2.5f, 9.8f, 6.2f, 20.8f, 1.4f, 1.4f, Path.Direction.CW);
-
-            fillHandPath.reset();
-            fillHandPath.moveTo(8.0f, 9.9f);
-            fillHandPath.lineTo(11.9f, 3.4f);
-            fillHandPath.cubicTo(12.5f, 2.4f, 13.9f, 2.2f, 14.8f, 2.9f);
-            fillHandPath.cubicTo(15.5f, 3.6f, 15.8f, 4.6f, 15.4f, 5.6f);
-            fillHandPath.lineTo(14.3f, 8.9f);
-            fillHandPath.lineTo(18.8f, 8.9f);
-            fillHandPath.cubicTo(20.5f, 8.9f, 21.7f, 10.4f, 21.3f, 12.1f);
-            fillHandPath.lineTo(20.0f, 18.3f);
-            fillHandPath.cubicTo(19.6f, 19.8f, 18.3f, 20.8f, 16.8f, 20.8f);
-            fillHandPath.lineTo(9.2f, 20.8f);
-            fillHandPath.cubicTo(8.5f, 20.8f, 8.0f, 20.3f, 8.0f, 19.6f);
-            fillHandPath.close();
+        /**
+         * Continuous plump rounded thumbs-up contour matching the new YouTube app player button
+         * (no separate cuff box or wrist divider line, smooth tilted thumb, subtle scalloped fingers).
+         */
+        private void buildModernYouTubePlayerThumbPath() {
+            thumbContourPath.reset();
+            // Short rounded left wrist edge
+            thumbContourPath.moveTo(3.8f, 17.5f);
+            thumbContourPath.lineTo(3.8f, 11.4f);
+            thumbContourPath.quadTo(3.8f, 9.8f, 5.4f, 9.8f);
+            thumbContourPath.lineTo(6.5f, 9.8f);
+            // Smooth transition into tilted plump thumb
+            thumbContourPath.cubicTo(7.5f, 9.8f, 8.2f, 9.2f, 8.6f, 8.2f);
+            thumbContourPath.lineTo(10.4f, 3.8f);
+            thumbContourPath.cubicTo(10.9f, 2.6f, 12.4f, 2.4f, 13.4f, 3.1f);
+            thumbContourPath.cubicTo(14.3f, 3.8f, 14.5f, 5.0f, 14.0f, 6.2f);
+            thumbContourPath.lineTo(13.0f, 8.7f);
+            // Index shoulder and subtle organic rounded finger scallops along the right edge
+            thumbContourPath.quadTo(13.0f, 8.8f, 13.4f, 8.8f);
+            thumbContourPath.lineTo(17.9f, 8.8f);
+            thumbContourPath.cubicTo(19.6f, 8.8f, 20.8f, 10.0f, 20.5f, 11.5f);
+            thumbContourPath.cubicTo(20.6f, 12.6f, 20.3f, 13.6f, 19.7f, 14.2f);
+            thumbContourPath.cubicTo(19.9f, 15.2f, 19.5f, 16.3f, 18.8f, 16.9f);
+            thumbContourPath.cubicTo(18.8f, 18.4f, 17.6f, 19.7f, 15.9f, 19.7f);
+            // Smooth palm bottom sloping gently back into wrist heel
+            thumbContourPath.lineTo(8.4f, 19.7f);
+            thumbContourPath.cubicTo(7.0f, 19.7f, 6.0f, 19.3f, 4.9f, 19.1f);
+            thumbContourPath.cubicTo(4.1f, 18.9f, 3.8f, 18.3f, 3.8f, 17.5f);
+            thumbContourPath.close();
         }
 
         void setLikedImmediate(boolean newLiked) {
@@ -3833,6 +3841,9 @@ public final class PlaylistLikeButtonFilter {
             liked = newLiked;
             animScale = 1f;
             animRotationDeg = 0f;
+            animTranslateYPx = 0f;
+            burstActive = false;
+            burstProgress = 0f;
             invalidateSelf();
         }
 
@@ -3845,10 +3856,13 @@ public final class PlaylistLikeButtonFilter {
                 cancelAnimation();
                 animScale = 1f;
                 animRotationDeg = 0f;
+                animTranslateYPx = 0f;
+                burstActive = false;
+                burstProgress = 0f;
                 invalidateSelf();
                 return;
             }
-            startBounceAnimation(newLiked);
+            startPlayerLikeAnimation(newLiked);
         }
 
         void setPressed(boolean newPressed) {
@@ -3863,33 +3877,69 @@ public final class PlaylistLikeButtonFilter {
                 animator.cancel();
                 animator = null;
             }
+            burstActive = false;
+            burstProgress = 0f;
         }
 
-        private void startBounceAnimation(boolean liking) {
+        private static float easeOutCubic(float x) {
+            float inv = 1f - x;
+            return 1f - inv * inv * inv;
+        }
+
+        private static float easeInOutCubic(float x) {
+            return x < 0.5f ? (4f * x * x * x) : (1f - (float) Math.pow(-2f * x + 2f, 3) * 0.5f);
+        }
+
+        private void startPlayerLikeAnimation(boolean liking) {
             cancelAnimation();
+            final float liftMaxPx = 2.0f * density;
             ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
-            va.setDuration(ANIMATION_DURATION_MS);
-            va.setInterpolator(new DecelerateInterpolator());
+            va.setDuration(liking ? LIKE_ANIMATION_DURATION_MS : UNLIKE_ANIMATION_DURATION_MS);
+            va.setInterpolator(new LinearInterpolator());
             va.addUpdateListener(a -> {
                 final float t = (float) a.getAnimatedValue();
                 if (liking) {
-                    if (t < 0.35f) {
-                        final float p = t / 0.35f;
-                        animScale = 1f - 0.16f * p;
-                        animRotationDeg = -8f * p;
-                    } else if (t < 0.72f) {
-                        final float p = (t - 0.35f) / 0.37f;
-                        animScale = 0.84f + 0.32f * p;
-                        animRotationDeg = -8f + 10f * p;
+                    if (t < 0.18f) {
+                        // Anticipation squeeze + tilt back
+                        final float p = easeOutCubic(t / 0.18f);
+                        animScale = 1f - 0.20f * p;
+                        animRotationDeg = -16f * p;
+                        animTranslateYPx = 0.8f * density * p;
+                    } else if (t < 0.50f) {
+                        // Energetic spring pop + playful forward tilt + upward lift
+                        final float p = easeOutCubic((t - 0.18f) / 0.32f);
+                        animScale = 0.80f + 0.44f * p;
+                        animRotationDeg = -16f + 29f * p;
+                        animTranslateYPx = (0.8f * density) - (0.8f * density + liftMaxPx) * p;
+                    } else if (t < 0.76f) {
+                        // Elastic rebound undershoot
+                        final float p = easeInOutCubic((t - 0.50f) / 0.26f);
+                        animScale = 1.24f - 0.29f * p;
+                        animRotationDeg = 13f - 16f * p;
+                        animTranslateYPx = -liftMaxPx + (liftMaxPx + 0.3f * density) * p;
                     } else {
-                        final float p = (t - 0.72f) / 0.28f;
-                        animScale = 1.16f - 0.16f * p;
-                        animRotationDeg = 2f - 2f * p;
+                        // Crisp settle
+                        final float p = easeOutCubic((t - 0.76f) / 0.24f);
+                        animScale = 0.95f + 0.05f * p;
+                        animRotationDeg = -3f + 3f * p;
+                        animTranslateYPx = (0.3f * density) * (1f - p);
+                    }
+
+                    if (t >= 0.14f && t <= 0.92f) {
+                        burstActive = true;
+                        burstProgress = (t - 0.14f) / 0.78f;
+                    } else {
+                        burstActive = false;
+                        burstProgress = 0f;
                     }
                 } else {
+                    // Clean snappy dip on unlike (no sparkles)
+                    burstActive = false;
+                    burstProgress = 0f;
                     final float wave = (float) Math.sin(t * Math.PI);
-                    animScale = 1f - 0.14f * wave;
-                    animRotationDeg = 0f;
+                    animScale = 1f - 0.16f * wave;
+                    animRotationDeg = -6f * wave;
+                    animTranslateYPx = 0.6f * density * wave;
                 }
                 invalidateSelf();
             });
@@ -3902,26 +3952,13 @@ public final class PlaylistLikeButtonFilter {
             super.onBoundsChange(bounds);
             final float cx = bounds.exactCenterX();
             final float cy = bounds.exactCenterY();
-            final int half = iconSize / 2;
-            final int iconLeft = Math.round(cx - half);
-            final int iconTop = Math.round(cy - half);
-            if (nativeOutlineDrawable != null) {
-                nativeOutlineDrawable.setBounds(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize);
-            }
-            if (nativeFillDrawable != null) {
-                nativeFillDrawable.setBounds(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize);
-            }
-
             final float scale = iconSize / 24f;
             final float dx = cx - (iconSize * 0.5f);
             final float dy = cy - (iconSize * 0.5f);
             pathMatrix.reset();
             pathMatrix.setScale(scale, scale);
             pathMatrix.postTranslate(dx, dy);
-            outlineContourPath.transform(pathMatrix, scaledOutlineContour);
-            outlineDividerPath.transform(pathMatrix, scaledOutlineDivider);
-            fillCuffPath.transform(pathMatrix, scaledFillCuff);
-            fillHandPath.transform(pathMatrix, scaledFillHand);
+            thumbContourPath.transform(pathMatrix, scaledThumbPath);
         }
 
         @Override
@@ -3932,37 +3969,82 @@ public final class PlaylistLikeButtonFilter {
             }
             final float cx = bounds.exactCenterX();
             final float cy = bounds.exactCenterY();
+            final float maxRadius = Math.min(bounds.width(), bounds.height()) * 0.48f;
 
             if (pressed) {
-                final float radius = Math.min(bounds.width(), bounds.height()) * 0.45f;
                 ripplePaint.setAlpha((Color.alpha(COLOR_RIPPLE) * alpha) / 255);
-                canvas.drawCircle(cx, cy, radius, ripplePaint);
+                canvas.drawCircle(cx, cy, maxRadius * 0.92f, ripplePaint);
+            }
+
+            // Celebratory YouTube player expanding glow ring + radial sparkles on Like.
+            if (burstActive && burstProgress > 0f && burstProgress < 1f) {
+                final float bp = burstProgress;
+                final float eased = easeOutCubic(bp);
+
+                // Expanding soft ring halo (first 62% of burst)
+                if (bp < 0.62f) {
+                    final float rp = easeOutCubic(bp / 0.62f);
+                    final float ringR = (iconSize * 0.30f) + (maxRadius - iconSize * 0.28f) * rp;
+                    final float ringStroke = Math.max(0.5f, (2.2f * density) * (1f - rp));
+                    final int ringAlpha = Math.round(165f * (1f - rp) * (alpha / 255f));
+                    if (ringAlpha > 2) {
+                        ringPaint.setStrokeWidth(ringStroke);
+                        ringPaint.setAlpha(ringAlpha);
+                        canvas.drawCircle(cx, cy, ringR, ringPaint);
+                    }
+                }
+
+                // 7 colorful radial sparkles shooting outward and tapering to zero
+                final float sparkAlphaFactor = (bp < 0.25f)
+                        ? (bp / 0.25f)
+                        : Math.max(0f, 1f - ((bp - 0.25f) / 0.75f));
+                final float baseStartR = iconSize * 0.42f;
+                final float outerR = baseStartR + (maxRadius - baseStartR) * eased;
+                final float rayLen = (3.4f * density) * (1f - 0.85f * bp);
+                final float innerR = Math.max(baseStartR * 0.85f, outerR - rayLen);
+                final float sparkStroke = Math.max(0.9f * density, (2.1f * density) * (1f - 0.55f * bp));
+
+                if (sparkAlphaFactor > 0.02f) {
+                    sparkPaint.setStrokeWidth(sparkStroke);
+                    final int sAlpha = Math.round(255f * sparkAlphaFactor * (alpha / 255f));
+                    for (int i = 0; i < SPARK_ANGLES_DEG.length; i++) {
+                        final float cos = SPARK_COS[i];
+                        final float sin = SPARK_SIN[i];
+                        // Subtle per-spark radial stagger for organic celebratory feel
+                        final float radiusBoost = (i % 2 == 0) ? 1.0f : 0.86f;
+                        final float r1 = innerR * radiusBoost;
+                        final float r2 = Math.min(maxRadius, outerR * radiusBoost);
+                        sparkPaint.setColor(SPARK_COLORS[i]);
+                        sparkPaint.setAlpha(sAlpha);
+                        canvas.drawLine(
+                                cx + cos * r1,
+                                cy + sin * r1,
+                                cx + cos * r2,
+                                cy + sin * r2,
+                                sparkPaint
+                        );
+                    }
+                }
             }
 
             canvas.save();
+            if (animTranslateYPx != 0f) {
+                canvas.translate(0f, animTranslateYPx);
+            }
             if (animScale != 1f || animRotationDeg != 0f) {
                 canvas.scale(animScale, animScale, cx, cy);
                 canvas.rotate(animRotationDeg, cx, cy);
             }
 
             if (liked) {
-                if (nativeFillDrawable != null) {
-                    nativeFillDrawable.setAlpha(alpha);
-                    nativeFillDrawable.draw(canvas);
-                } else {
-                    fillPaint.setAlpha((Color.alpha(COLOR_LIKED) * alpha) / 255);
-                    canvas.drawPath(scaledFillCuff, fillPaint);
-                    canvas.drawPath(scaledFillHand, fillPaint);
-                }
+                final int a = (Color.alpha(COLOR_LIKED) * alpha) / 255;
+                fillPaint.setAlpha(a);
+                fillEdgePaint.setAlpha(a);
+                canvas.drawPath(scaledThumbPath, fillPaint);
+                canvas.drawPath(scaledThumbPath, fillEdgePaint);
             } else {
-                if (nativeOutlineDrawable != null) {
-                    nativeOutlineDrawable.setAlpha((Color.alpha(COLOR_UNLIKED) * alpha) / 255);
-                    nativeOutlineDrawable.draw(canvas);
-                } else {
-                    strokePaint.setAlpha((Color.alpha(COLOR_UNLIKED) * alpha) / 255);
-                    canvas.drawPath(scaledOutlineContour, strokePaint);
-                    canvas.drawPath(scaledOutlineDivider, strokePaint);
-                }
+                strokePaint.setAlpha((Color.alpha(COLOR_UNLIKED) * alpha) / 255);
+                canvas.drawPath(scaledThumbPath, strokePaint);
             }
             canvas.restore();
         }
@@ -3976,15 +4058,8 @@ public final class PlaylistLikeButtonFilter {
         @Override
         public void setColorFilter(@Nullable ColorFilter colorFilter) {
             fillPaint.setColorFilter(colorFilter);
+            fillEdgePaint.setColorFilter(colorFilter);
             strokePaint.setColorFilter(colorFilter);
-            if (colorFilter != null) {
-                if (nativeOutlineDrawable != null) {
-                    nativeOutlineDrawable.setColorFilter(colorFilter);
-                }
-                if (nativeFillDrawable != null) {
-                    nativeFillDrawable.setColorFilter(colorFilter);
-                }
-            }
             invalidateSelf();
         }
 
