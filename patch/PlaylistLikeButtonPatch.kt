@@ -839,19 +839,23 @@ val playlistLikeButtonPatch = patch(
                     it.parameterTypes == bindTarget.method.parameterTypes
             }
 
-            // Consecutive range p0 .. pN is 100% register-safe regardless of local register count.
-            val hookInsn = when (bindTarget.itemParamIndex) {
+            // Capture p0 .. pN at index 0 (guaranteed valid parameter types) and trigger zero-arg
+            // End() before every return-void so R8 parameter register reuse can never fail ART verify.
+            val bindStartInsn = when (bindTarget.itemParamIndex) {
                 0 -> "invoke-static/range { p0 .. p1 }, " +
-                    "$PLAYLIST_LIKE_CLASS->onTwoColumnItemBound1(${TWO_COLUMN_BRIDGE_INTERFACE}Ljava/lang/Object;)V"
+                    "$PLAYLIST_LIKE_CLASS->onTwoColumnItemBindStart1(${TWO_COLUMN_BRIDGE_INTERFACE}Ljava/lang/Object;)V"
                 1 -> "invoke-static/range { p0 .. p2 }, " +
-                    "$PLAYLIST_LIKE_CLASS->onTwoColumnItemBound2(${TWO_COLUMN_BRIDGE_INTERFACE}Ljava/lang/Object;Ljava/lang/Object;)V"
+                    "$PLAYLIST_LIKE_CLASS->onTwoColumnItemBindStart2(${TWO_COLUMN_BRIDGE_INTERFACE}Ljava/lang/Object;Ljava/lang/Object;)V"
                 else -> "invoke-static/range { p0 .. p3 }, " +
-                    "$PLAYLIST_LIKE_CLASS->onTwoColumnItemBound3(${TWO_COLUMN_BRIDGE_INTERFACE}Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"
+                    "$PLAYLIST_LIKE_CLASS->onTwoColumnItemBindStart3(${TWO_COLUMN_BRIDGE_INTERFACE}Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"
             }
+            val bindEndInsn = "invoke-static { }, $PLAYLIST_LIKE_CLASS->onTwoColumnItemBindEnd()V"
 
+            // Insert higher return-void indices BEFORE index 0 so instruction indices stay valid.
             mutableBindMethod.findInstructionIndicesReversedOrThrow(Opcode.RETURN_VOID).forEach { index ->
-                mutableBindMethod.addInstructionsAtControlFlowLabel(index, hookInsn)
+                mutableBindMethod.addInstructionsAtControlFlowLabel(index, bindEndInsn)
             }
+            mutableBindMethod.addInstruction(0, bindStartInsn)
             classicPresenterHooksInstalled++
         }
 
@@ -877,8 +881,7 @@ val playlistLikeButtonPatch = patch(
             findInstructionIndicesReversedOrThrow(Opcode.RETURN_VOID).forEach { index ->
                 addInstructionsAtControlFlowLabel(
                     index,
-                    "invoke-static/range { p0 .. p1 }, " +
-                        "$PLAYLIST_LIKE_CLASS->onComponentHostDispatchDrawEnd(${COMPONENT_HOST_CLASS}Landroid/graphics/Canvas;)V"
+                    "invoke-static { }, $PLAYLIST_LIKE_CLASS->onComponentHostDispatchDrawEnd()V"
                 )
             }
             addInstruction(

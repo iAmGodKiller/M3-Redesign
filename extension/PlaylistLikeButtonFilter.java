@@ -285,12 +285,21 @@ public final class PlaylistLikeButtonFilter {
     private static int idPlayerPage;
     private static int idMiniPlayer;
 
-    // Main-thread stack for ComponentHost.dispatchDraw text fade-out masking (zero alloc on fast path).
+    // Main-thread stack for classic/queue presenter bind entry->exit (verifier-safe zero-arg exit).
+    private static final int BIND_STACK_MAX = 8;
+    private static final TwoColumnPresenterBridge[] bindStackBridges = new TwoColumnPresenterBridge[BIND_STACK_MAX];
+    private static final Object[] bindStackItems = new Object[BIND_STACK_MAX];
+    private static int bindStackDepth = 0;
+
+    // Main-thread stack for ComponentHost.dispatchDraw text fade-out masking (verifier-safe zero-arg exit).
     private static final int DRAW_STACK_MAX = 8;
+    private static final int[] drawStackCallDepths = new int[DRAW_STACK_MAX];
     private static final ComponentHost[] drawStackHosts = new ComponentHost[DRAW_STACK_MAX];
+    private static final Canvas[] drawStackCanvases = new Canvas[DRAW_STACK_MAX];
     private static final int[] drawStackSaveCounts = new int[DRAW_STACK_MAX];
     private static final TextFadeSpec[] drawStackSpecs = new TextFadeSpec[DRAW_STACK_MAX];
     private static int drawStackDepth = 0;
+    private static int dispatchDrawCallDepth = 0;
     @Nullable
     private static Paint fadeMaskPaint;
     @Nullable
@@ -398,36 +407,64 @@ public final class PlaylistLikeButtonFilter {
     }
 
     /**
-     * Injection point for 1-arg MusicTwoColumnItemPresenter bind methods.
+     * Injection point at entry of 1-arg classic/queue presenter bind methods.
      */
-    public static void onTwoColumnItemBound1(
+    public static void onTwoColumnItemBindStart1(
             @Nullable TwoColumnPresenterBridge bridge,
             @Nullable Object item
     ) {
-        handleTwoColumnItemBound(bridge, item);
+        pushPendingBind(bridge, item);
     }
 
     /**
-     * Injection point for 2-arg MusicTwoColumnItemPresenter bind methods.
+     * Injection point at entry of 2-arg classic/queue presenter bind methods.
      */
-    public static void onTwoColumnItemBound2(
+    public static void onTwoColumnItemBindStart2(
             @Nullable TwoColumnPresenterBridge bridge,
             @Nullable Object presentContext,
             @Nullable Object item
     ) {
-        handleTwoColumnItemBound(bridge, item);
+        pushPendingBind(bridge, item);
     }
 
     /**
-     * Injection point for 3-arg MusicTwoColumnItemPresenter bind methods.
+     * Injection point at entry of 3-arg classic/queue presenter bind methods.
      */
-    public static void onTwoColumnItemBound3(
+    public static void onTwoColumnItemBindStart3(
             @Nullable TwoColumnPresenterBridge bridge,
             @Nullable Object arg1,
             @Nullable Object arg2,
             @Nullable Object item
     ) {
+        pushPendingBind(bridge, item);
+    }
+
+    /**
+     * Zero-arg injection point before every return-void in classic/queue presenter bind methods.
+     */
+    public static void onTwoColumnItemBindEnd() {
+        if (bindStackDepth <= 0) {
+            return;
+        }
+        final int top = --bindStackDepth;
+        final TwoColumnPresenterBridge bridge = bindStackBridges[top];
+        final Object item = bindStackItems[top];
+        bindStackBridges[top] = null;
+        bindStackItems[top] = null;
         handleTwoColumnItemBound(bridge, item);
+    }
+
+    private static void pushPendingBind(
+            @Nullable TwoColumnPresenterBridge bridge,
+            @Nullable Object item
+    ) {
+        if (bindStackDepth >= BIND_STACK_MAX) {
+            // Recover cleanly if a prior bind aborted via exception.
+            bindStackDepth = BIND_STACK_MAX - 1;
+        }
+        bindStackBridges[bindStackDepth] = bridge;
+        bindStackItems[bindStackDepth] = item;
+        bindStackDepth++;
     }
 
     /**
@@ -556,6 +593,7 @@ public final class PlaylistLikeButtonFilter {
             @Nullable ComponentHost host,
             @Nullable Canvas canvas
     ) {
+        final int callDepth = dispatchDrawCallDepth++;
         if (host == null || canvas == null) {
             return;
         }
@@ -569,12 +607,6 @@ public final class PlaylistLikeButtonFilter {
             if (w <= 0 || h <= 0 || drawStackDepth >= DRAW_STACK_MAX) {
                 return;
             }
-            // Guard against any stale entry for the same host if a prior draw threw.
-            if (drawStackDepth > 0 && drawStackHosts[drawStackDepth - 1] == host) {
-                drawStackDepth--;
-                drawStackHosts[drawStackDepth] = null;
-                drawStackSpecs[drawStackDepth] = null;
-            }
             final int saveCount;
             if (spec.useSaveLayer) {
                 saveCount = canvas.saveLayer(0f, 0f, w, h, null);
@@ -582,7 +614,9 @@ public final class PlaylistLikeButtonFilter {
                 saveCount = canvas.save();
                 canvas.clipOutRect(spec.clearLeft, 0, spec.clearRight, h);
             }
+            drawStackCallDepths[drawStackDepth] = callDepth;
             drawStackHosts[drawStackDepth] = host;
+            drawStackCanvases[drawStackDepth] = canvas;
             drawStackSaveCounts[drawStackDepth] = saveCount;
             drawStackSpecs[drawStackDepth] = spec;
             drawStackDepth++;
@@ -592,48 +626,49 @@ public final class PlaylistLikeButtonFilter {
     }
 
     /**
-     * Injection point. Called before every return in ComponentHost.dispatchDraw(Canvas)V.
+     * Zero-arg injection point called before every return-void in ComponentHost.dispatchDraw(Canvas)V.
      */
-    public static void onComponentHostDispatchDrawEnd(
-            @Nullable ComponentHost host,
-            @Nullable Canvas canvas
-    ) {
-        if (drawStackDepth <= 0 || host == null || canvas == null) {
-            return;
+    public static void onComponentHostDispatchDrawEnd() {
+        final int closingDepth = --dispatchDrawCallDepth;
+        if (closingDepth < 0) {
+            dispatchDrawCallDepth = 0;
         }
-        final int top = drawStackDepth - 1;
-        if (drawStackHosts[top] != host) {
-            return;
-        }
-        final int saveCount = drawStackSaveCounts[top];
-        final TextFadeSpec spec = drawStackSpecs[top];
-        drawStackHosts[top] = null;
-        drawStackSpecs[top] = null;
-        drawStackDepth = top;
-
-        try {
-            if (spec != null && spec.useSaveLayer) {
-                final float h = host.getHeight();
-                if (fadeMaskPaint == null) {
-                    fadeMaskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-                    fadeMaskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
-                }
-                if (clearMaskPaint == null) {
-                    clearMaskPaint = new Paint();
-                    clearMaskPaint.setColor(0xFF000000);
-                    clearMaskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
-                }
-                if (spec.fadeEnd > spec.fadeStart) {
-                    fadeMaskPaint.setShader(spec.getOrCreateShader());
-                    canvas.drawRect(spec.fadeStart, 0f, spec.fadeEnd, h, fadeMaskPaint);
-                }
-                if (spec.clearRight > spec.clearLeft) {
-                    canvas.drawRect(spec.clearLeft, 0f, spec.clearRight, h, clearMaskPaint);
-                }
+        while (drawStackDepth > 0 && drawStackCallDepths[drawStackDepth - 1] >= closingDepth) {
+            final int top = --drawStackDepth;
+            final ComponentHost host = drawStackHosts[top];
+            final Canvas canvas = drawStackCanvases[top];
+            final int saveCount = drawStackSaveCounts[top];
+            final TextFadeSpec spec = drawStackSpecs[top];
+            drawStackHosts[top] = null;
+            drawStackCanvases[top] = null;
+            drawStackSpecs[top] = null;
+            if (host == null || canvas == null) {
+                continue;
             }
-            canvas.restoreToCount(saveCount);
-        } catch (Exception ex) {
-            Log.e(TAG, "onComponentHostDispatchDrawEnd failure", ex);
+            try {
+                if (spec != null && spec.useSaveLayer) {
+                    final float h = host.getHeight();
+                    if (fadeMaskPaint == null) {
+                        fadeMaskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                        fadeMaskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
+                    }
+                    if (clearMaskPaint == null) {
+                        clearMaskPaint = new Paint();
+                        clearMaskPaint.setColor(0xFF000000);
+                        clearMaskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
+                    }
+                    if (spec.fadeEnd > spec.fadeStart) {
+                        fadeMaskPaint.setShader(spec.getOrCreateShader());
+                        canvas.drawRect(spec.fadeStart, 0f, spec.fadeEnd, h, fadeMaskPaint);
+                    }
+                    if (spec.clearRight > spec.clearLeft) {
+                        canvas.drawRect(spec.clearLeft, 0f, spec.clearRight, h, clearMaskPaint);
+                    }
+                }
+                canvas.restoreToCount(saveCount);
+            } catch (Exception ex) {
+                Log.e(TAG, "onComponentHostDispatchDrawEnd failure", ex);
+            }
         }
     }
 
