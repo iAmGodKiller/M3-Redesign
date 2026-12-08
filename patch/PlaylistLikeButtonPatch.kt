@@ -218,17 +218,19 @@ val playlistLikeButtonPatch = patch(
 
         // 3. Hook Cronet UrlRequest.Callback & BidirectionalStream.Callback overrides to observe
         //    playlist browse responses (track videoIds + like status entities) and live like updates.
+        //    Pass p0 (Callback) as arg 0 so we can resolve the URL even if GMS UrlResponseInfoImpl
+        //    blocks reflection on getUrl().
         networkHooks += hookMethodEntry(
             UrlRequestOnReadCompletedFingerprint,
             hookedMethods,
-            "invoke-static/range { p1 .. p3 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetReadCompleted(Ljava/lang/Object;Ljava/lang/Object;Ljava/nio/ByteBuffer;)V"
+            "invoke-static/range { p0 .. p3 }, " +
+                "$PLAYLIST_LIKE_CLASS->onCronetReadCompleted(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/nio/ByteBuffer;)V"
         )
         networkHooks += hookMethodEntry(
             UrlRequestOnSucceededFingerprint,
             hookedMethods,
-            "invoke-static/range { p1 .. p2 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetSucceeded(Ljava/lang/Object;Ljava/lang/Object;)V"
+            "invoke-static/range { p0 .. p2 }, " +
+                "$PLAYLIST_LIKE_CLASS->onCronetSucceeded(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"
         )
         networkHooks += hookMethodEntry(
             UrlRequestOnFailedFingerprint,
@@ -246,14 +248,14 @@ val playlistLikeButtonPatch = patch(
         networkHooks += hookMethodEntry(
             BidiStreamOnReadCompletedFingerprint,
             hookedMethods,
-            "invoke-static/range { p1 .. p3 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetReadCompleted(Ljava/lang/Object;Ljava/lang/Object;Ljava/nio/ByteBuffer;)V"
+            "invoke-static/range { p0 .. p3 }, " +
+                "$PLAYLIST_LIKE_CLASS->onCronetReadCompleted(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/nio/ByteBuffer;)V"
         )
         networkHooks += hookMethodEntry(
             BidiStreamOnSucceededFingerprint,
             hookedMethods,
-            "invoke-static/range { p1 .. p2 }, " +
-                "$PLAYLIST_LIKE_CLASS->onCronetSucceeded(Ljava/lang/Object;Ljava/lang/Object;)V"
+            "invoke-static/range { p0 .. p2 }, " +
+                "$PLAYLIST_LIKE_CLASS->onCronetSucceeded(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"
         )
         networkHooks += hookMethodEntry(
             BidiStreamOnFailedFingerprint,
@@ -312,9 +314,13 @@ private fun hookCronetAddHeaderCalls(hookedMethods: MutableSet<String>): Int {
         var methodHooked = false
         for (i in code.indices.reversed()) {
             val insn = code[i]
-            if (insn.opcode != Opcode.INVOKE_VIRTUAL && insn.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
-                continue
-            }
+            val isInvoke = insn.opcode == Opcode.INVOKE_VIRTUAL ||
+                insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE ||
+                insn.opcode == Opcode.INVOKE_INTERFACE ||
+                insn.opcode == Opcode.INVOKE_INTERFACE_RANGE ||
+                insn.opcode == Opcode.INVOKE_SUPER ||
+                insn.opcode == Opcode.INVOKE_SUPER_RANGE
+            if (!isInvoke) continue
             val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>() ?: continue
             val isCronetBuilder = ref.definingClass in CRONET_BUILDER_TYPES ||
                 (ref.definingClass.startsWith("Lorg/chromium/net/") && ref.definingClass.contains("Builder"))
@@ -327,7 +333,7 @@ private fun hookCronetAddHeaderCalls(hookedMethods: MutableSet<String>): Int {
             }
 
             when {
-                insn.opcode == Opcode.INVOKE_VIRTUAL && insn is FiveRegisterInstruction && insn.registerCount == 3 -> {
+                insn is FiveRegisterInstruction && insn.registerCount == 3 -> {
                     method.addInstruction(
                         i,
                         "invoke-static { v${insn.registerC}, v${insn.registerD}, v${insn.registerE} }, " +
@@ -336,7 +342,7 @@ private fun hookCronetAddHeaderCalls(hookedMethods: MutableSet<String>): Int {
                     methodHooked = true
                 }
 
-                insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE && insn is RegisterRangeInstruction && insn.registerCount == 3 -> {
+                insn is RegisterRangeInstruction && insn.registerCount == 3 -> {
                     val start = insn.startRegister
                     method.addInstruction(
                         i,
@@ -369,31 +375,37 @@ private fun hookCronetRequestUrlCalls(
         var methodHooked = false
         for (i in code.indices.reversed()) {
             val insn = code[i]
-            if (insn.opcode != Opcode.INVOKE_VIRTUAL && insn.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
-                continue
-            }
+            val isInvoke = insn.opcode == Opcode.INVOKE_VIRTUAL ||
+                insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE ||
+                insn.opcode == Opcode.INVOKE_SUPER ||
+                insn.opcode == Opcode.INVOKE_SUPER_RANGE
+            if (!isInvoke) continue
             val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>() ?: continue
             val isCronetEngine = ref.definingClass in CRONET_ENGINE_TYPES ||
                 (ref.definingClass.startsWith("Lorg/chromium/net/") && ref.definingClass.contains("CronetEngine"))
             if (ref.name != targetMethodName || !isCronetEngine) continue
             if (ref.parameterTypes.size != 3 || ref.parameterTypes[0].toString() != "Ljava/lang/String;") continue
 
-            val urlReg = when {
-                insn.opcode == Opcode.INVOKE_VIRTUAL && insn is FiveRegisterInstruction && insn.registerCount == 4 ->
-                    insn.registerD
+            when {
+                insn is FiveRegisterInstruction && insn.registerCount == 4 -> {
+                    method.addInstruction(
+                        i,
+                        "invoke-static { v${insn.registerD}, v${insn.registerE} }, " +
+                            "$PLAYLIST_LIKE_CLASS->onCronetNewRequest(Ljava/lang/String;Ljava/lang/Object;)V"
+                    )
+                    methodHooked = true
+                }
 
-                insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE && insn is RegisterRangeInstruction && insn.registerCount == 4 ->
-                    insn.startRegister + 1
-
-                else -> -1
-            }
-            if (urlReg >= 0) {
-                method.addInstruction(
-                    i,
-                    "invoke-static/range { v$urlReg .. v$urlReg }, " +
-                        "$PLAYLIST_LIKE_CLASS->onCronetRequestUrl(Ljava/lang/String;)V"
-                )
-                methodHooked = true
+                insn is RegisterRangeInstruction && insn.registerCount == 4 -> {
+                    val urlReg = insn.startRegister + 1
+                    val cbReg = insn.startRegister + 2
+                    method.addInstruction(
+                        i,
+                        "invoke-static/range { v$urlReg .. v$cbReg }, " +
+                            "$PLAYLIST_LIKE_CLASS->onCronetNewRequest(Ljava/lang/String;Ljava/lang/Object;)V"
+                    )
+                    methodHooked = true
+                }
             }
         }
         if (methodHooked) count++

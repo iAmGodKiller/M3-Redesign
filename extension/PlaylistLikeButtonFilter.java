@@ -31,11 +31,13 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.Window;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.OvershootInterpolator;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -98,8 +100,8 @@ public final class PlaylistLikeButtonFilter {
     private static final String OVERLAY_TAG = "morphe_playlist_like_overlay";
 
     private static final int MAX_BUFFERED_RESPONSE_BYTES = 6 * 1024 * 1024;
-    private static final int MAX_PROTO_DEPTH = 14;
-    private static final int MAX_TREE_DEPTH = 22;
+    private static final int MAX_PROTO_DEPTH = 32;
+    private static final int MAX_TREE_DEPTH = 24;
     private static final int MAX_CACHED_PREF_IDS = 1500;
     private static final int MAX_ENTRY_NAME_CACHE = 384;
     private static final int MAX_PLAYLIST_TRACKS = 2000;
@@ -164,9 +166,10 @@ public final class PlaylistLikeButtonFilter {
     private static volatile String liveApiKey = "";
     private static volatile String cachedAppVersion = "";
 
-    // In-flight Cronet response capture buffers
+    // In-flight Cronet response capture buffers & callback -> URL mapping
     private static final Object STREAM_LOCK = new Object();
     private static final Map<Object, CaptureBuffer> activeBuffers = new WeakHashMap<>();
+    private static final Map<Object, String> urlByCallback = new WeakHashMap<>();
 
     // Parsed playlist track catalog & live like state
     private static final Object CATALOG_LOCK = new Object();
@@ -269,10 +272,17 @@ public final class PlaylistLikeButtonFilter {
         } catch (Throwable ignored) {}
     }
 
-    public static void onCronetRequestUrl(@Nullable String url) {
-        if (url == null || !url.contains("/youtubei/v1/")) return;
+    public static void onCronetNewRequest(@Nullable String url, @Nullable Object callback) {
+        if (url == null) return;
         try {
-            captureUrlMetadata(url);
+            if (url.contains("/youtubei/v1/")) {
+                captureUrlMetadata(url);
+            }
+            if (callback != null && isInterestingInnerTubeUrl(url)) {
+                synchronized (STREAM_LOCK) {
+                    urlByCallback.put(callback, url);
+                }
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -292,12 +302,19 @@ public final class PlaylistLikeButtonFilter {
                 staged.put(lower, value);
 
                 // Commit staged headers to the live InnerTube session once this builder shows
-                // an InnerTube-exclusive signature header so GMS/Phenotype requests never poison auth.
+                // an InnerTube-exclusive signature header or YouTube Music User-Agent so GMS/Phenotype
+                // requests never poison InnerTube auth or API key.
                 boolean isInnerTube = false;
                 for (String sig : INNERTUBE_SIGNATURE_HEADERS) {
                     if (staged.containsKey(sig)) {
                         isInnerTube = true;
                         break;
+                    }
+                }
+                if (!isInnerTube) {
+                    String ua = staged.get("user-agent");
+                    if (ua != null && ua.toLowerCase(Locale.US).contains("youtube.music")) {
+                        isInnerTube = true;
                     }
                 }
                 if (isInnerTube) {
@@ -317,11 +334,14 @@ public final class PlaylistLikeButtonFilter {
     }
 
     public static void onCronetReadCompleted(
-            @Nullable Object request, @Nullable Object responseInfo, @Nullable ByteBuffer buffer
+            @Nullable Object callback,
+            @Nullable Object request,
+            @Nullable Object responseInfo,
+            @Nullable ByteBuffer buffer
     ) {
-        if (request == null || responseInfo == null || buffer == null) return;
+        if (request == null || buffer == null) return;
         try {
-            String url = readResponseUrl(responseInfo);
+            String url = resolveCronetUrl(callback, responseInfo);
             if (!isInterestingInnerTubeUrl(url)) return;
             captureUrlMetadata(url);
 
@@ -368,7 +388,9 @@ public final class PlaylistLikeButtonFilter {
         } catch (Throwable ignored) {}
     }
 
-    public static void onCronetSucceeded(@Nullable Object request, @Nullable Object responseInfo) {
+    public static void onCronetSucceeded(
+            @Nullable Object callback, @Nullable Object request, @Nullable Object responseInfo
+    ) {
         if (request == null) return;
         try {
             CaptureBuffer cap;
@@ -381,7 +403,7 @@ public final class PlaylistLikeButtonFilter {
                 if (cap.overflowed || cap.out.size() < 16) return;
                 payload = cap.out.toByteArray();
             }
-            final String url = (cap.url != null) ? cap.url : readResponseUrl(responseInfo);
+            final String url = (cap.url != null) ? cap.url : resolveCronetUrl(callback, responseInfo);
             BG_EXECUTOR.execute(() -> {
                 try {
                     processInnerTubeResponse(payload, url);
@@ -407,6 +429,17 @@ public final class PlaylistLikeButtonFilter {
         if (url == null) return false;
         return url.contains("/youtubei/v1/browse")
                 || url.contains("/youtubei/v1/like/");
+    }
+
+    @Nullable
+    private static String resolveCronetUrl(@Nullable Object callback, @Nullable Object responseInfo) {
+        if (callback != null) {
+            synchronized (STREAM_LOCK) {
+                String mapped = urlByCallback.get(callback);
+                if (mapped != null) return mapped;
+            }
+        }
+        return readResponseUrl(responseInfo);
     }
 
     private static void captureUrlMetadata(@Nullable String url) {
@@ -439,11 +472,7 @@ public final class PlaylistLikeButtonFilter {
         Class<?> cls = responseInfo.getClass();
         Method m = responseGetUrlCache.get(cls);
         if (m == null) {
-            try {
-                m = cls.getMethod("getUrl");
-            } catch (Throwable ignored) {
-                m = MISSING_METHOD;
-            }
+            m = findAccessibleMethod(cls, "getUrl");
             responseGetUrlCache.put(cls, m);
         }
         if (m == MISSING_METHOD) return null;
@@ -455,8 +484,36 @@ public final class PlaylistLikeButtonFilter {
         }
     }
 
+    /**
+     * Resolves a method across public superclasses/interfaces first and sets it accessible so
+     * reflection never throws IllegalAccessException on package-private GMS Cronet or R8 subclasses.
+     */
+    private static Method findAccessibleMethod(Class<?> cls, String name, Class<?>... paramTypes) {
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                Method m = cur.getDeclaredMethod(name, paramTypes);
+                m.setAccessible(true);
+                return m;
+            } catch (Throwable ignored) {}
+            for (Class<?> iface : cur.getInterfaces()) {
+                try {
+                    Method m = iface.getMethod(name, paramTypes);
+                    m.setAccessible(true);
+                    return m;
+                } catch (Throwable ignored) {}
+            }
+        }
+        try {
+            Method m = cls.getMethod(name, paramTypes);
+            m.setAccessible(true);
+            return m;
+        } catch (Throwable ignored) {
+            return MISSING_METHOD;
+        }
+    }
+
     private static void processInnerTubeResponse(byte[] rawBytes, @Nullable String url) {
-        byte[] data = maybeGunzip(rawBytes);
+        byte[] data = unwrapGrpcAndGunzip(rawBytes);
         if (data == null || data.length < 16) return;
 
         int firstNonWs = 0;
@@ -470,6 +527,24 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
         parseInnerTubeProtobuf(data, url);
+    }
+
+    private static byte[] unwrapGrpcAndGunzip(byte[] raw) {
+        if (raw == null || raw.length < 5) return raw;
+        // Detect 5-byte gRPC length-prefixed frame: [compressedFlag:0|1][big-endian len:4][payload]
+        int flag = raw[0] & 0xFF;
+        if (flag == 0 || flag == 1) {
+            int frameLen = ((raw[1] & 0xFF) << 24)
+                    | ((raw[2] & 0xFF) << 16)
+                    | ((raw[3] & 0xFF) << 8)
+                    | (raw[4] & 0xFF);
+            if (frameLen > 0 && 5 + frameLen <= raw.length && frameLen <= MAX_BUFFERED_RESPONSE_BYTES) {
+                byte[] frame = new byte[frameLen];
+                System.arraycopy(raw, 5, frame, 0, frameLen);
+                return maybeGunzip(frame);
+            }
+        }
+        return maybeGunzip(raw);
     }
 
     private static byte[] maybeGunzip(byte[] raw) {
@@ -677,12 +752,16 @@ public final class PlaylistLikeButtonFilter {
             }
         }
 
-        // Pattern 2: WatchEndpoint { field 1: videoId, field 2: playlistId }
-        if (watchVideoId != null && watchPlaylistId != null) {
-            if (confirmedVideoIds == null) confirmedVideoIds = new LinkedHashSet<>(2);
-            confirmedVideoIds.add(watchVideoId);
-            batch.playlistIdCounts.merge(watchPlaylistId, 1, Integer::sum);
-            batch.videoIdToPlaylistId.putIfAbsent(watchVideoId, watchPlaylistId);
+        // Pattern 2: WatchEndpoint { field 1: videoId, field 2: playlistId (or field 2/3 index/params) }
+        if (watchVideoId != null && (watchPlaylistId != null || (fieldCount >= 2 && fieldCount <= 12))) {
+            if (watchPlaylistId != null || field2Varint >= 0L) {
+                if (confirmedVideoIds == null) confirmedVideoIds = new LinkedHashSet<>(2);
+                confirmedVideoIds.add(watchVideoId);
+                if (watchPlaylistId != null) {
+                    batch.playlistIdCounts.merge(watchPlaylistId, 1, Integer::sum);
+                    batch.videoIdToPlaylistId.putIfAbsent(watchVideoId, watchPlaylistId);
+                }
+            }
         }
 
         // Pattern 3: LikeEndpoint { field 1: status in {0,1,2}, field 2: LikeTarget{videoId}, field 3/5: params }
@@ -785,7 +864,7 @@ public final class PlaylistLikeButtonFilter {
     private static void collectDisplayTextsRec(
             byte[] data, int start, int end, int depth, List<String> out
     ) {
-        if (depth > 8 || start >= end || out.size() >= 40) return;
+        if (depth > 20 || start >= end || out.size() >= 40) return;
         int pos = start;
         while (pos < end && out.size() < 40) {
             long tagVal = readVarint(data, pos, end);
@@ -1075,20 +1154,20 @@ public final class PlaylistLikeButtonFilter {
     // 3. Authenticated InnerTube Like / Unlike Network Execution
     // =========================================================================
 
-    private static boolean isSongLiked(String videoId) {
-        Integer st = likeStateByVideoId.get(videoId);
+    private static boolean isSongLiked(String stateKey) {
+        Integer st = likeStateByVideoId.get(stateKey);
         if (st != null) return st == LIKE_STATE_LIKED;
         return activePlaylistIsLikedMusic;
     }
 
     private static void toggleSongLike(Context context, TrackInfo track, LikeButtonView button) {
-        final String videoId = track.videoId;
-        final boolean currentlyLiked = isSongLiked(videoId);
+        final String stateKey = track.stateKey();
+        final boolean currentlyLiked = isSongLiked(stateKey);
         final boolean targetLiked = !currentlyLiked;
 
         // Optimistic immediate UI feedback
-        likeStateByVideoId.put(videoId, targetLiked ? LIKE_STATE_LIKED : LIKE_STATE_UNLIKED);
-        inFlightVideoIds.add(videoId);
+        likeStateByVideoId.put(stateKey, targetLiked ? LIKE_STATE_LIKED : LIKE_STATE_UNLIKED);
+        inFlightVideoIds.add(stateKey);
         button.setLiked(targetLiked, true);
         button.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
 
@@ -1096,30 +1175,156 @@ public final class PlaylistLikeButtonFilter {
         final Context appCtx = context.getApplicationContext();
 
         BG_EXECUTOR.execute(() -> {
-            int result = sendInnerTubeLikeRequest(appCtx, track, targetLiked);
-            inFlightVideoIds.remove(videoId);
+            TrackInfo resolved = track;
+            // If the playlist was loaded from local cache before Cronet observed /browse,
+            // resolve the exact videoId on-demand via authenticated InnerTube search.
+            if (!isValidVideoId(resolved.videoId)) {
+                String foundVid = searchVideoIdForTrack(appCtx, track);
+                if (isValidVideoId(foundVid)) {
+                    resolved = new TrackInfo(
+                            foundVid, track.title, track.subtitle,
+                            track.normTitle, track.normSubtitle, "", ""
+                    );
+                    synchronized (CATALOG_LOCK) {
+                        trackByVideoId.put(foundVid, resolved);
+                        if (!resolved.normTitle.isEmpty()) {
+                            List<TrackInfo> list = tracksByNormTitle.get(resolved.normTitle);
+                            if (list == null) {
+                                list = new ArrayList<>(2);
+                                tracksByNormTitle.put(resolved.normTitle, list);
+                            }
+                            boolean exists = false;
+                            for (TrackInfo t : list) {
+                                if (foundVid.equals(t.videoId)) {
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                            if (!exists) list.add(resolved);
+                        }
+                    }
+                    likeStateByVideoId.put(foundVid, targetLiked ? LIKE_STATE_LIKED : LIKE_STATE_UNLIKED);
+                } else {
+                    inFlightVideoIds.remove(stateKey);
+                    revertLikeOnMainThread(appCtx, btnRef, stateKey, currentlyLiked,
+                            foundVid == null ? -2 : -1);
+                    return;
+                }
+            }
+
+            int result = sendInnerTubeLikeRequest(appCtx, resolved, targetLiked);
+            inFlightVideoIds.remove(stateKey);
 
             if (result == 0) {
+                likeStateByVideoId.put(resolved.videoId, targetLiked ? LIKE_STATE_LIKED : LIKE_STATE_UNLIKED);
                 persistLikeCacheAsync();
                 postUiRefresh();
             } else {
-                // Revert optimistic state on failure
-                likeStateByVideoId.put(videoId, currentlyLiked ? LIKE_STATE_LIKED : LIKE_STATE_UNLIKED);
-                MAIN_HANDLER.post(() -> {
-                    LikeButtonView b = btnRef.get();
-                    if (b != null && videoId.equals(b.boundVideoId)) {
-                        b.setLiked(currentlyLiked, false);
-                    }
-                    String msg = (result == -2)
-                            ? "Sign in to YouTube Music to like songs"
-                            : "Couldn't update like status";
-                    try {
-                        Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show();
-                    } catch (Throwable ignored) {}
-                    postUiRefresh();
-                });
+                likeStateByVideoId.put(resolved.videoId, currentlyLiked ? LIKE_STATE_LIKED : LIKE_STATE_UNLIKED);
+                revertLikeOnMainThread(appCtx, btnRef, stateKey, currentlyLiked, result);
             }
         });
+    }
+
+    private static void revertLikeOnMainThread(
+            Context appCtx,
+            WeakReference<LikeButtonView> btnRef,
+            String stateKey,
+            boolean prevLiked,
+            int errorCode
+    ) {
+        likeStateByVideoId.put(stateKey, prevLiked ? LIKE_STATE_LIKED : LIKE_STATE_UNLIKED);
+        MAIN_HANDLER.post(() -> {
+            LikeButtonView b = btnRef.get();
+            if (b != null && stateKey.equals(b.boundStateKey)) {
+                b.setLiked(prevLiked, false);
+            }
+            String msg = (errorCode == -2)
+                    ? "Sign in to YouTube Music to like songs"
+                    : "Couldn't update like status";
+            try {
+                Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show();
+            } catch (Throwable ignored) {}
+            postUiRefresh();
+        });
+    }
+
+    /**
+     * Resolves a cached/offline playlist song's videoId via authenticated InnerTube search.
+     * @return valid 11-char videoId, "" if not found/network error, or null if not signed in
+     */
+    @Nullable
+    private static String searchVideoIdForTrack(Context appCtx, TrackInfo track) {
+        String query = (track.title + " " + track.subtitle).trim();
+        if (query.isEmpty()) return "";
+
+        Map<String, String> headersSnapshot;
+        String baseUrl;
+        String apiKey;
+        synchronized (AUTH_LOCK) {
+            headersSnapshot = new HashMap<>(liveAuthHeaders);
+            baseUrl = liveInnerTubeBaseUrl;
+            apiKey = liveApiKey;
+        }
+        String auth = headersSnapshot.get("authorization");
+        String cookie = headersSnapshot.get("cookie");
+        if (TextUtils.isEmpty(auth) && TextUtils.isEmpty(cookie)) {
+            return null;
+        }
+
+        String fullUrl = baseUrl + "/youtubei/v1/search?alt=json";
+        if (!TextUtils.isEmpty(apiKey) && !headersSnapshot.containsKey("x-goog-api-key")) {
+            fullUrl = fullUrl + "&key=" + Uri.encode(apiKey);
+        }
+
+        HttpURLConnection conn = null;
+        try {
+            JSONObject bodyObj = new JSONObject();
+            bodyObj.put("context", buildInnerTubeContextJson(appCtx, headersSnapshot));
+            bodyObj.put("query", query);
+            // Filter to Songs tab in YouTube Music search
+            bodyObj.put("params", "EgWKAQIIAWoMEAMQBBAJEAoQBRAV");
+
+            byte[] bodyBytes = bodyObj.toString().getBytes(StandardCharsets.UTF_8);
+            conn = openInnerTubePost(fullUrl, headersSnapshot, apiKey);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bodyBytes);
+            }
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return "";
+            String respText = readStreamAsUtf8(conn);
+            if (TextUtils.isEmpty(respText)) return "";
+
+            JSONObject root = new JSONObject(respText);
+            ParseBatch searchBatch = new ParseBatch();
+            walkJson(root, searchBatch, 0);
+            if (!searchBatch.tracks.isEmpty()) {
+                // Prefer best title+artist match, else top song result
+                TrackInfo best = null;
+                List<String> rowTexts = new ArrayList<>(2);
+                rowTexts.add(track.title);
+                if (!track.subtitle.isEmpty()) rowTexts.add(track.subtitle);
+                String combined = normalizeText(query);
+                List<TrackInfo> cands = new ArrayList<>(searchBatch.tracks.size());
+                for (TrackCandidate c : searchBatch.tracks) {
+                    cands.add(new TrackInfo(c.videoId, c.title, c.subtitle,
+                            normalizeText(c.title), normalizeText(c.subtitle), "", ""));
+                }
+                best = findBestTextMatch(cands, rowTexts, combined);
+                return (best != null) ? best.videoId : searchBatch.tracks.get(0).videoId;
+            }
+            String fallbackVid = findJsonStringField(root, "videoId", 0);
+            return isValidVideoId(fallbackVid) ? fallbackVid : "";
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {}
+            }
+        }
     }
 
     /**
@@ -1142,43 +1347,18 @@ public final class PlaylistLikeButtonFilter {
         }
 
         String endpointPath = like ? "/youtubei/v1/like/like" : "/youtubei/v1/like/removelike";
-        String fullUrl = baseUrl + endpointPath;
+        String fullUrl = baseUrl + endpointPath + "?alt=json";
         if (!TextUtils.isEmpty(apiKey) && !headersSnapshot.containsKey("x-goog-api-key")) {
-            fullUrl = fullUrl + "?key=" + Uri.encode(apiKey);
+            fullUrl = fullUrl + "&key=" + Uri.encode(apiKey);
         }
 
         HttpURLConnection conn = null;
         try {
-            String clientVersion = headersSnapshot.get("x-youtube-client-version");
-            if (TextUtils.isEmpty(clientVersion)) {
-                clientVersion = resolveAppVersion(appCtx);
-            }
-            String visitorData = headersSnapshot.get("x-goog-visitor-id");
-
-            Locale loc = Locale.getDefault();
-            String hl = (loc != null && !TextUtils.isEmpty(loc.getLanguage())) ? loc.getLanguage() : "en";
-            String gl = (loc != null && !TextUtils.isEmpty(loc.getCountry())) ? loc.getCountry() : "US";
-
-            JSONObject clientObj = new JSONObject();
-            clientObj.put("clientName", "ANDROID_MUSIC");
-            clientObj.put("clientVersion", clientVersion);
-            clientObj.put("androidSdkVersion", Build.VERSION.SDK_INT);
-            clientObj.put("osName", "Android");
-            clientObj.put("osVersion", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "14");
-            clientObj.put("hl", hl);
-            clientObj.put("gl", gl);
-            if (!TextUtils.isEmpty(visitorData)) {
-                clientObj.put("visitorData", visitorData);
-            }
-
-            JSONObject contextObj = new JSONObject();
-            contextObj.put("client", clientObj);
-
             JSONObject targetObj = new JSONObject();
             targetObj.put("videoId", track.videoId);
 
             JSONObject bodyObj = new JSONObject();
-            bodyObj.put("context", contextObj);
+            bodyObj.put("context", buildInnerTubeContextJson(appCtx, headersSnapshot));
             bodyObj.put("target", targetObj);
             String params = like ? track.likeParams : track.removeLikeParams;
             if (!TextUtils.isEmpty(params)) {
@@ -1186,27 +1366,7 @@ public final class PlaylistLikeButtonFilter {
             }
 
             byte[] bodyBytes = bodyObj.toString().getBytes(StandardCharsets.UTF_8);
-
-            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(12000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("Accept-Encoding", "gzip");
-
-            for (Map.Entry<String, String> h : headersSnapshot.entrySet()) {
-                String k = h.getKey();
-                String v = h.getValue();
-                if (!TextUtils.isEmpty(v)) {
-                    conn.setRequestProperty(canonicalHeaderName(k), v);
-                }
-            }
-            if (!TextUtils.isEmpty(apiKey) && !headersSnapshot.containsKey("x-goog-api-key")) {
-                conn.setRequestProperty("X-Goog-Api-Key", apiKey);
-            }
-
+            conn = openInnerTubePost(fullUrl, headersSnapshot, apiKey);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(bodyBytes);
             }
@@ -1230,6 +1390,81 @@ public final class PlaylistLikeButtonFilter {
                     conn.disconnect();
                 } catch (Throwable ignored) {}
             }
+        }
+    }
+
+    private static JSONObject buildInnerTubeContextJson(
+            Context appCtx, Map<String, String> headersSnapshot
+    ) throws Exception {
+        String clientVersion = headersSnapshot.get("x-youtube-client-version");
+        if (TextUtils.isEmpty(clientVersion)) {
+            clientVersion = resolveAppVersion(appCtx);
+        }
+        String visitorData = headersSnapshot.get("x-goog-visitor-id");
+
+        Locale loc = Locale.getDefault();
+        String hl = (loc != null && !TextUtils.isEmpty(loc.getLanguage())) ? loc.getLanguage() : "en";
+        String gl = (loc != null && !TextUtils.isEmpty(loc.getCountry())) ? loc.getCountry() : "US";
+
+        JSONObject clientObj = new JSONObject();
+        clientObj.put("clientName", "ANDROID_MUSIC");
+        clientObj.put("clientVersion", clientVersion);
+        clientObj.put("androidSdkVersion", Build.VERSION.SDK_INT);
+        clientObj.put("osName", "Android");
+        clientObj.put("osVersion", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "14");
+        clientObj.put("hl", hl);
+        clientObj.put("gl", gl);
+        if (!TextUtils.isEmpty(visitorData)) {
+            clientObj.put("visitorData", visitorData);
+        }
+        JSONObject contextObj = new JSONObject();
+        contextObj.put("client", clientObj);
+        return contextObj;
+    }
+
+    private static HttpURLConnection openInnerTubePost(
+            String fullUrl, Map<String, String> headersSnapshot, String apiKey
+    ) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(12000);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        conn.setRequestProperty("Accept", "application/json");
+        conn.setRequestProperty("Accept-Encoding", "gzip");
+
+        for (Map.Entry<String, String> h : headersSnapshot.entrySet()) {
+            String k = h.getKey();
+            String v = h.getValue();
+            if (!TextUtils.isEmpty(v)) {
+                conn.setRequestProperty(canonicalHeaderName(k), v);
+            }
+        }
+        if (!TextUtils.isEmpty(apiKey) && !headersSnapshot.containsKey("x-goog-api-key")) {
+            conn.setRequestProperty("X-Goog-Api-Key", apiKey);
+        }
+        return conn;
+    }
+
+    private static String readStreamAsUtf8(HttpURLConnection conn) {
+        try (InputStream rawIs = conn.getInputStream()) {
+            if (rawIs == null) return "";
+            String enc = conn.getContentEncoding();
+            InputStream is = (enc != null && enc.toLowerCase(Locale.US).contains("gzip"))
+                    ? new GZIPInputStream(rawIs) : rawIs;
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
+            byte[] buf = new byte[4096];
+            int n;
+            int total = 0;
+            while ((n = is.read(buf)) > 0) {
+                total += n;
+                if (total > 2 * 1024 * 1024) break;
+                baos.write(buf, 0, n);
+            }
+            return baos.toString(StandardCharsets.UTF_8.name());
+        } catch (Throwable ignored) {
+            return "";
         }
     }
 
@@ -1435,7 +1670,9 @@ public final class PlaylistLikeButtonFilter {
 
         // Hide overlay whenever Now Playing covers the browse screen
         View playerPage = (playerPageId != 0) ? decorView.findViewById(playerPageId) : null;
-        if (playerPage != null && playerPage.isShown()) {
+        if (playerPage != null && playerPage.isShown()
+                && playerPage.getAlpha() > 0.15f
+                && playerPage.getHeight() >= Math.round(screenH * 0.45f)) {
             playerPage.getLocationOnScreen(tmpLoc);
             decorView.getLocationOnScreen(tmpLoc2);
             int playerTop = tmpLoc[1] - tmpLoc2[1];
@@ -1456,33 +1693,34 @@ public final class PlaylistLikeButtonFilter {
             state.needsRescan = false;
             state.lastStructureScanMs = now;
 
-            ViewGroup browseContainer = resolveBrowseContainer(decorView, playerPage, state);
-            if (browseContainer == null || !browseContainer.isShown()) {
-                hideOverlay(state);
-                return;
-            }
+            View pivotBar = (pivotBarId != 0) ? decorView.findViewById(pivotBarId) : null;
+            decorView.getLocationOnScreen(tmpLoc2);
+            int decorTop = tmpLoc2[1];
 
-            View topFragment = findTopVisibleChild(browseContainer);
-            if (topFragment == null || !topFragment.isShown()) {
-                hideOverlay(state);
-                return;
-            }
-
-            // Never show on Search or top-level tabs without a detail/playlist Back button
-            if (hasVisibleSearchInput(topFragment, 0) || !isPlaylistDetailFragment(topFragment, screenW)) {
+            // Never show on Search or on top-level tabs (Home / Samples / Explore / Library)
+            // that have no Back / Up navigation button in the window's top bar.
+            if (hasVisibleSearchInput(decorView, playerPage, pivotBar, decorTop, 0)
+                    || !isPlaylistDetailScreen(decorView, playerPage, pivotBar, screenW, decorTop)) {
                 state.activeRvRef = new WeakReference<>(null);
                 hideOverlay(state);
                 return;
             }
 
+            ViewGroup browseContainer = resolveBrowseContainer(decorView, playerPage, state);
+            View searchRoot = (browseContainer != null && browseContainer.isShown())
+                    ? browseContainer : decorView;
+
             ViewGroup prevRv = state.activeRvRef.get();
-            activeRv = findPrimaryVerticalRecyclerView(topFragment, screenW, screenH, 0);
+            activeRv = findPrimaryVerticalRecyclerView(searchRoot, playerPage, pivotBar, screenW, screenH, 0);
+            if (activeRv == null && searchRoot != decorView) {
+                activeRv = findPrimaryVerticalRecyclerView(decorView, playerPage, pivotBar, screenW, screenH, 0);
+            }
             if (activeRv != prevRv) {
                 state.adapterToTrackOffset = Integer.MIN_VALUE;
                 state.minSongAdapterPos = Integer.MAX_VALUE;
             }
             state.activeRvRef = new WeakReference<>(activeRv);
-            state.activeFragmentRef = new WeakReference<>(topFragment);
+            state.activeFragmentRef = new WeakReference<>(searchRoot);
         }
 
         if (activeRv == null || !activeRv.isAttachedToWindow() || !activeRv.isShown()) {
@@ -1490,17 +1728,7 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
 
-        // Ensure we have parsed playlist tracks to bind to rows
-        boolean hasTracks;
-        synchronized (CATALOG_LOCK) {
-            hasTracks = !activePlaylistTracks.isEmpty() || !tracksByNormTitle.isEmpty();
-        }
-        if (!hasTracks) {
-            hideOverlay(state);
-            return;
-        }
-
-        PlaylistLikeOverlayView overlay = ensureOverlayAttached(activeRv, state);
+        PlaylistLikeOverlayView overlay = ensureOverlayAttached(activeRv, decorView, state);
         if (overlay == null) {
             hideOverlay(state);
             return;
@@ -1520,8 +1748,10 @@ public final class PlaylistLikeButtonFilter {
     }
 
     @Nullable
-    private static PlaylistLikeOverlayView ensureOverlayAttached(ViewGroup rv, DecorUiState state) {
-        ViewGroup host = findSafeOverlayHost(rv, state.activeFragmentRef.get());
+    private static PlaylistLikeOverlayView ensureOverlayAttached(
+            ViewGroup rv, View decorView, DecorUiState state
+    ) {
+        ViewGroup host = findSafeOverlayHost(rv, decorView, state);
         if (host == null) return null;
 
         PlaylistLikeOverlayView existing = state.overlayRef.get();
@@ -1544,6 +1774,7 @@ public final class PlaylistLikeButtonFilter {
         overlay.setTag(OVERLAY_TAG);
         overlay.setClickable(false);
         overlay.setFocusable(false);
+        overlay.setTranslationZ(dpToPx(1f));
         overlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         try {
             host.addView(overlay, new ViewGroup.LayoutParams(
@@ -1559,28 +1790,47 @@ public final class PlaylistLikeButtonFilter {
     }
 
     /**
-     * Walks upward from the playlist RecyclerView to the nearest non-Litho overlay-safe container
-     * (FrameLayout / CoordinatorLayout / RelativeLayout / ConstraintLayout / SwipeRefreshLayout)
-     * strictly inside the active browse fragment. Never touches ComponentHost / LithoView!
+     * Walks upward from the playlist RecyclerView to a guaranteed MATCH_PARENT-safe container
+     * (FrameLayout / RelativeLayout / CoordinatorLayout — never ConstraintLayout, LinearLayout,
+     * SwipeRefreshLayout, ViewPager, LithoView, ComponentHost, or WatchWhileLayout), falling back
+     * to browseContainer or android.R.id.content so the overlay never collapses to 0x0.
      */
     @Nullable
-    private static ViewGroup findSafeOverlayHost(ViewGroup rv, @Nullable View fragmentRoot) {
+    private static ViewGroup findSafeOverlayHost(
+            ViewGroup rv, View decorView, DecorUiState state
+    ) {
         ViewParent p = rv.getParent();
         int hops = 0;
-        while (p instanceof ViewGroup vg && hops < 8) {
+        while (p instanceof ViewGroup vg && hops < 10) {
             Class<?> cls = vg.getClass();
             if (isSubclassOf(cls, "WatchWhileLayout")) break;
-            if (!isLithoHost(cls) && !(vg instanceof LinearLayout)
-                    && !isSubclassOf(cls, "RecyclerView")
-                    && !isSubclassOf(cls, "SwipeRefreshLayout")
-                    && !isSubclassOf(cls, "ViewPager")) {
+            if (isGuaranteedOverlayContainer(vg, cls)) {
                 return vg;
             }
-            if (vg == fragmentRoot) break;
             p = vg.getParent();
             hops++;
         }
-        return null;
+        ViewGroup browse = state.browseContainerRef.get();
+        if (browse != null && browse.isAttachedToWindow()
+                && isGuaranteedOverlayContainer(browse, browse.getClass())) {
+            return browse;
+        }
+        View content = decorView.findViewById(android.R.id.content);
+        if (content instanceof ViewGroup vg) return vg;
+        return (decorView instanceof ViewGroup vg) ? vg : null;
+    }
+
+    private static boolean isGuaranteedOverlayContainer(ViewGroup vg, Class<?> cls) {
+        if (isLithoHost(cls)) return false;
+        if (vg instanceof LinearLayout) return false;
+        if (isSubclassOf(cls, "RecyclerView") || isSubclassOf(cls, "SwipeRefreshLayout")
+                || isSubclassOf(cls, "ViewPager") || isSubclassOf(cls, "ConstraintLayout")
+                || isSubclassOf(cls, "WatchWhileLayout")) {
+            return false;
+        }
+        return (vg instanceof FrameLayout)
+                || (vg instanceof RelativeLayout)
+                || isSubclassOf(cls, "CoordinatorLayout");
     }
 
     private static void syncOverlayButtons(
@@ -1595,55 +1845,64 @@ public final class PlaylistLikeButtonFilter {
         int hostH = host.getHeight();
         if (hostW <= 0 || hostH <= 0) return;
 
-        host.getLocationOnScreen(tmpLoc);
-        int hostScreenL = tmpLoc[0];
-        int hostScreenT = tmpLoc[1];
+        // Use overlay's own laid-out screen origin so host padding never shifts buttons
+        int originW;
+        int originH;
+        if (overlay.isLaidOut() && overlay.getWidth() > 0 && overlay.getHeight() > 0) {
+            overlay.getLocationOnScreen(tmpLoc);
+            originW = overlay.getWidth();
+            originH = overlay.getHeight();
+        } else {
+            host.getLocationOnScreen(tmpLoc);
+            originW = hostW;
+            originH = hostH;
+            overlay.requestLayout();
+        }
+        int originScreenL = tmpLoc[0];
+        int originScreenT = tmpLoc[1];
 
         rv.getLocationOnScreen(tmpLoc2);
-        int rvL = tmpLoc2[0] - hostScreenL;
-        int rvT = tmpLoc2[1] - hostScreenT;
+        int rvL = tmpLoc2[0] - originScreenL;
+        int rvT = tmpLoc2[1] - originScreenT;
         int rvR = rvL + rv.getWidth();
         int rvB = rvT + rv.getHeight();
 
         // Clamp overlay bottom above miniplayer / pivot bar so buttons never draw over bottom chrome
         int bottomLimit = rvB;
-        if (playerPage != null && playerPage.isShown()) {
+        if (playerPage != null && playerPage.isShown() && playerPage.getAlpha() > 0.15f) {
             playerPage.getLocationOnScreen(tmpLoc3);
-            int pTopInHost = tmpLoc3[1] - hostScreenT;
-            if (pTopInHost > rvT && pTopInHost < bottomLimit) {
-                bottomLimit = pTopInHost;
+            int pTopInOrigin = tmpLoc3[1] - originScreenT;
+            if (pTopInOrigin > rvT && pTopInOrigin < bottomLimit) {
+                bottomLimit = pTopInOrigin;
             }
         }
         View pivotBar = (pivotBarId != 0) ? decorView.findViewById(pivotBarId) : null;
         if (pivotBar != null && pivotBar.isShown()) {
             pivotBar.getLocationOnScreen(tmpLoc3);
-            int pbTopInHost = tmpLoc3[1] - hostScreenT;
-            if (pbTopInHost > rvT && pbTopInHost < bottomLimit) {
-                bottomLimit = pbTopInHost;
+            int pbTopInOrigin = tmpLoc3[1] - originScreenT;
+            if (pbTopInOrigin > rvT && pbTopInOrigin < bottomLimit) {
+                bottomLimit = pbTopInOrigin;
             }
         }
 
-        // Clamp overlay top below any pinned Toolbar inside the active fragment
+        // Clamp overlay top below any pinned Toolbar so scrolled rows clip cleanly beneath it
         int topLimit = rvT;
-        View frag = state.activeFragmentRef.get();
-        if (frag != null) {
-            View topBar = findVisibleToolbarOrAppBar(frag, 0);
-            if (topBar != null && topBar.isShown()) {
-                topBar.getLocationOnScreen(tmpLoc3);
-                int barBottomInHost = (tmpLoc3[1] + topBar.getHeight()) - hostScreenT;
-                // Only clip below a pinned/collapsed toolbar height (<= 140dp); scrolling headers move with RV
-                if (topBar.getHeight() <= Math.round(dpToPx(140f))
-                        && barBottomInHost > topLimit && barBottomInHost < bottomLimit) {
-                    topLimit = barBottomInHost;
-                }
+        View topBar = findVisibleToolbarOrAppBar(decorView, playerPage, pivotBar, 0);
+        if (topBar != null && topBar.isShown()) {
+            topBar.getLocationOnScreen(tmpLoc3);
+            int barBottomInOrigin = (tmpLoc3[1] + topBar.getHeight()) - originScreenT;
+            // Only clip below a pinned/collapsed toolbar height (<= 140dp); scrolling headers move with RV
+            if (topBar.getHeight() <= Math.round(dpToPx(140f))
+                    && barBottomInOrigin > topLimit && barBottomInOrigin < bottomLimit) {
+                topLimit = barBottomInOrigin;
             }
         }
 
         tmpClipRect.set(
                 Math.max(0, rvL),
                 Math.max(0, topLimit),
-                Math.min(hostW, rvR),
-                Math.min(hostH, bottomLimit)
+                Math.min(originW, rvR),
+                Math.min(originH, bottomLimit)
         );
         if (tmpClipRect.isEmpty()) {
             overlay.hideAllButtons();
@@ -1657,6 +1916,7 @@ public final class PlaylistLikeButtonFilter {
         int maxRowH = Math.round(dpToPx(112f));
         int btnSize = Math.round(dpToPx(38f));
         int gapBeforeMenu = Math.round(dpToPx(2f));
+        int flatMenuReserve = Math.round(dpToPx(50f));
 
         if (!activePlaylistId.equals(state.lastPlaylistId)) {
             state.lastPlaylistId = activePlaylistId;
@@ -1673,22 +1933,20 @@ public final class PlaylistLikeButtonFilter {
 
             int rowW = row.getWidth();
             int rowH = row.getHeight();
-            if (rowW < Math.round(rvW * 0.82f) || rowH < minRowH || rowH > maxRowH) continue;
+            if (rowW < Math.round(rvW * 0.80f) || rowH < minRowH || rowH > maxRowH) continue;
 
             row.getLocationOnScreen(tmpLoc3);
             int rowScreenL = tmpLoc3[0];
             int rowScreenT = tmpLoc3[1];
-            int rowTopInHost = rowScreenT - hostScreenT;
-            int rowBotInHost = rowTopInHost + rowH;
-            if (rowBotInHost <= tmpClipRect.top || rowTopInHost >= tmpClipRect.bottom) continue;
+            int rowScreenR = rowScreenL + rowW;
+            int rowTopInOrigin = rowScreenT - originScreenT;
+            int rowBotInOrigin = rowTopInOrigin + rowH;
+            if (rowBotInOrigin <= tmpClipRect.top || rowTopInOrigin >= tmpClipRect.bottom) continue;
 
-            View menuBtn = findRowMenuButton(row, rowScreenL, rowScreenL + rowW, rowScreenT, rowH);
-            if (menuBtn == null) continue;
+            View menuBtn = findRowMenuButton(row, rowScreenL, rowScreenR, rowScreenT, rowH);
+            List<String> rowTexts = extractRowTexts(row);
 
             int adapterPos = getRecyclerAdapterPosition(rv, row);
-            if (adapterPos >= 0 && adapterPos < state.minSongAdapterPos) {
-                state.minSongAdapterPos = adapterPos;
-            }
             int songOffset = -1;
             if (adapterPos >= 0) {
                 if (state.adapterToTrackOffset != Integer.MIN_VALUE) {
@@ -1698,22 +1956,46 @@ public final class PlaylistLikeButtonFilter {
                 }
             }
 
-            TrackInfo track = resolveTrackForRow(row, songOffset, adapterPos, state);
-            if (track == null) continue;
+            TrackInfo track = resolveTrackForRow(rowTexts, songOffset, adapterPos, state);
 
-            menuBtn.getLocationOnScreen(tmpLoc3);
-            int menuLeftInHost = tmpLoc3[0] - hostScreenL;
-            int menuCenterYInHost = (tmpLoc3[1] - hostScreenT) + (menuBtn.getHeight() / 2);
+            // Validate genuine song row: either has a real 3-dot menu child View, matched a parsed
+            // playlist track, OR looks like a flat Litho song row (title + artist / thumbnail).
+            if (menuBtn == null && track == null && !isLikelyFlatLithoSongRow(row, rowTexts, rowScreenL, rowH)) {
+                continue;
+            }
+            if (adapterPos >= 0 && adapterPos < state.minSongAdapterPos) {
+                state.minSongAdapterPos = adapterPos;
+            }
 
-            int btnRight = menuLeftInHost - gapBeforeMenu;
+            // If this playlist was loaded from local cache without a fresh /browse response,
+            // bind a pending TrackInfo from the row's Accessibility/UI text so the button still
+            // appears and resolves the exact videoId on tap.
+            if (track == null) {
+                track = buildPendingTrackFromRowTexts(rowTexts, adapterPos);
+                if (track == null) continue;
+            }
+
+            int btnRight;
+            int btnCenterY;
+            if (menuBtn != null) {
+                menuBtn.getLocationOnScreen(tmpLoc3);
+                int menuLeftInOrigin = tmpLoc3[0] - originScreenL;
+                btnRight = menuLeftInOrigin - gapBeforeMenu;
+                btnCenterY = (tmpLoc3[1] - originScreenT) + (menuBtn.getHeight() / 2);
+            } else {
+                // Flat Litho ComponentHost row: 3-dot icon is drawn natively in the rightmost 48dp
+                btnRight = (rowScreenR - originScreenL) - flatMenuReserve;
+                btnCenterY = rowTopInOrigin + (rowH / 2);
+            }
+
             int btnLeft = btnRight - btnSize;
-            int btnTop = menuCenterYInHost - (btnSize / 2);
+            int btnTop = btnCenterY - (btnSize / 2);
             if (btnLeft < Math.round(dpToPx(80f))) continue;
 
             overlay.placeButton(
                     visibleMatchedCount,
                     track,
-                    isSongLiked(track.videoId),
+                    isSongLiked(track.stateKey()),
                     btnLeft,
                     btnTop,
                     btnSize
@@ -1732,29 +2014,38 @@ public final class PlaylistLikeButtonFilter {
     // 5. Playlist Screen Detection, Row Menu Finder & Track Matcher
     // =========================================================================
 
-    private static boolean isPlaylistDetailFragment(View fragmentRoot, int screenW) {
-        // Detail/playlist screens always have a Back / Up navigation button on the top-left of their
-        // Toolbar or AppBar header (unlike Home / Samples / Explore / Library top-level tabs).
-        return hasVisibleBackNavigationButton(fragmentRoot, screenW, 0);
+    private static boolean isPlaylistDetailScreen(
+            View decorView, @Nullable View playerPage, @Nullable View pivotBar,
+            int screenW, int decorTop
+    ) {
+        // Scan window chrome (excluding player_page, pivot_bar, and RecyclerViews) for a visible
+        // Back / Up navigation button — catches both fragment-owned and Activity-level Toolbars.
+        return hasVisibleBackNavigationButton(decorView, playerPage, pivotBar, screenW, decorTop, 0);
     }
 
-    private static boolean hasVisibleBackNavigationButton(View view, int screenW, int depth) {
-        if (view == null || depth > 10 || view.getVisibility() != View.VISIBLE) return false;
+    private static boolean hasVisibleBackNavigationButton(
+            View view, @Nullable View playerPage, @Nullable View pivotBar,
+            int screenW, int decorTop, int depth
+    ) {
+        if (view == null || depth > 14 || view.getVisibility() != View.VISIBLE) return false;
+        if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return false;
         Class<?> cls = view.getClass();
+        if (cls.getName().startsWith("app.morphe.extension.")) return false;
         if (isSubclassOf(cls, "RecyclerView") || isSubclassOf(cls, "ViewPager")) return false;
 
         if (isSubclassOf(cls, "Toolbar") && view instanceof ViewGroup tb) {
             for (int i = 0; i < tb.getChildCount(); i++) {
                 View ch = tb.getChildAt(i);
                 if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
-                if (isBackButtonCandidate(ch, tb, screenW, true)) return true;
+                if (isBackButtonCandidate(ch, tb, screenW, decorTop, true)) return true;
             }
         }
-        if (isBackButtonCandidate(view, null, screenW, false)) return true;
+        if (isBackButtonCandidate(view, null, screenW, decorTop, false)) return true;
 
         if (view instanceof ViewGroup vg) {
             for (int i = 0; i < vg.getChildCount(); i++) {
-                if (hasVisibleBackNavigationButton(vg.getChildAt(i), screenW, depth + 1)) {
+                if (hasVisibleBackNavigationButton(
+                        vg.getChildAt(i), playerPage, pivotBar, screenW, decorTop, depth + 1)) {
                     return true;
                 }
             }
@@ -1763,11 +2054,18 @@ public final class PlaylistLikeButtonFilter {
     }
 
     private static boolean isBackButtonCandidate(
-            View v, @Nullable ViewGroup toolbar, int screenW, boolean insideToolbar
+            View v, @Nullable ViewGroup toolbar, int screenW, int decorTop, boolean insideToolbar
     ) {
         if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) return false;
         int maxBtnW = Math.round(dpToPx(72f));
         if (v.getWidth() > maxBtnW || v.getHeight() > maxBtnW) return false;
+
+        // Only consider controls in the top app-bar region of the window
+        v.getLocationOnScreen(tmpLoc3);
+        int topInWindow = tmpLoc3[1] - decorTop;
+        if (topInWindow < -Math.round(dpToPx(8f)) || topInWindow > Math.round(dpToPx(170f))) {
+            return false;
+        }
 
         CharSequence cd = v.getContentDescription();
         String cdLower = (cd != null) ? cd.toString().toLowerCase(Locale.US) : "";
@@ -1783,18 +2081,30 @@ public final class PlaylistLikeButtonFilter {
             return true;
         }
 
-        // Language-agnostic fallback: Toolbar's start-edge clickable ImageButton/ImageView
+        // Language-agnostic fallback: top-start clickable square ImageButton/ImageView
         // (Home has a wide non-square logo; Explore/Library have a TextView title on the start edge)
-        if (insideToolbar && toolbar != null && v instanceof ImageView && v.isClickable()) {
+        boolean clickableIcon = v.isClickable()
+                || (v.getParent() instanceof View pv && pv.isClickable() && pv.getWidth() <= maxBtnW);
+        if (v instanceof ImageView && clickableIcon) {
             int minIcon = Math.round(dpToPx(24f));
             int maxIcon = Math.round(dpToPx(64f));
             if (v.getWidth() >= minIcon && v.getWidth() <= maxIcon
                     && v.getHeight() >= minIcon && v.getHeight() <= maxIcon) {
-                boolean isRtl = toolbar.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
-                int startMargin = Math.round(dpToPx(24f));
-                boolean atStartEdge = isRtl
-                        ? (v.getRight() >= toolbar.getWidth() - startMargin)
-                        : (v.getLeft() <= startMargin);
+                boolean isRtl = (toolbar != null ? toolbar.getLayoutDirection() : v.getLayoutDirection())
+                        == View.LAYOUT_DIRECTION_RTL;
+                int startMargin = Math.round(dpToPx(32f));
+                boolean atStartEdge;
+                if (insideToolbar && toolbar != null) {
+                    atStartEdge = isRtl
+                            ? (v.getRight() >= toolbar.getWidth() - startMargin)
+                            : (v.getLeft() <= startMargin);
+                } else {
+                    int leftInWin = tmpLoc3[0];
+                    int rightInWin = leftInWin + v.getWidth();
+                    atStartEdge = isRtl
+                            ? (rightInWin >= screenW - startMargin)
+                            : (leftInWin <= startMargin);
+                }
                 if (atStartEdge && !isNonBackToolbarIcon(cdLower, name)) {
                     return true;
                 }
@@ -1807,16 +2117,34 @@ public final class PlaylistLikeButtonFilter {
         return cdLower.contains("search") || cdLower.contains("cast") || cdLower.contains("account")
                 || cdLower.contains("profile") || cdLower.contains("menu") || cdLower.contains("more")
                 || cdLower.contains("share") || cdLower.contains("settings") || cdLower.contains("logo")
+                || cdLower.contains("notification") || cdLower.contains("close")
                 || entryName.contains("search") || entryName.contains("cast") || entryName.contains("avatar")
-                || entryName.contains("profile") || entryName.contains("logo") || entryName.contains("menu");
+                || entryName.contains("profile") || entryName.contains("logo") || entryName.contains("menu")
+                || entryName.contains("close");
     }
 
-    private static boolean hasVisibleSearchInput(View view, int depth) {
-        if (view == null || depth > 8 || view.getVisibility() != View.VISIBLE) return false;
+    private static boolean hasVisibleSearchInput(
+            View view, @Nullable View playerPage, @Nullable View pivotBar, int decorTop, int depth
+    ) {
+        if (view == null || depth > 12 || view.getVisibility() != View.VISIBLE) return false;
+        if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return false;
+        Class<?> cls = view.getClass();
+        if (isSubclassOf(cls, "RecyclerView")) return false;
+
         if (view instanceof EditText et && et.isShown()) return true;
-        if (view instanceof ViewGroup vg && !isSubclassOf(vg.getClass(), "RecyclerView")) {
+        String name = getEntryNameLower(view);
+        if ((name.contains("search_edit_text") || name.contains("search_query") || name.contains("search_box"))
+                && view.isShown() && view.getWidth() > Math.round(dpToPx(120f))) {
+            view.getLocationOnScreen(tmpLoc3);
+            if (tmpLoc3[1] - decorTop <= Math.round(dpToPx(160f))) {
+                return true;
+            }
+        }
+        if (view instanceof ViewGroup vg) {
             for (int i = 0; i < vg.getChildCount(); i++) {
-                if (hasVisibleSearchInput(vg.getChildAt(i), depth + 1)) return true;
+                if (hasVisibleSearchInput(vg.getChildAt(i), playerPage, pivotBar, decorTop, depth + 1)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -1824,10 +2152,11 @@ public final class PlaylistLikeButtonFilter {
 
     @Nullable
     private static ViewGroup findPrimaryVerticalRecyclerView(
-            View view, int screenW, int screenH, int depth
+            View view, @Nullable View playerPage, @Nullable View pivotBar,
+            int screenW, int screenH, int depth
     ) {
         if (view == null || depth > MAX_TREE_DEPTH || view.getVisibility() != View.VISIBLE) return null;
-        if (OVERLAY_TAG.equals(view.getTag())) return null;
+        if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return null;
         Class<?> cls = view.getClass();
         if (cls.getName().startsWith("app.morphe.extension.")) return null;
 
@@ -1844,7 +2173,8 @@ public final class PlaylistLikeButtonFilter {
             ViewGroup best = null;
             int bestArea = 0;
             for (int i = vg.getChildCount() - 1; i >= 0; i--) {
-                ViewGroup cand = findPrimaryVerticalRecyclerView(vg.getChildAt(i), screenW, screenH, depth + 1);
+                ViewGroup cand = findPrimaryVerticalRecyclerView(
+                        vg.getChildAt(i), playerPage, pivotBar, screenW, screenH, depth + 1);
                 if (cand != null) {
                     int area = cand.getWidth() * cand.getHeight();
                     if (area > bestArea) {
@@ -1859,15 +2189,16 @@ public final class PlaylistLikeButtonFilter {
     }
 
     private static boolean isVerticalRecyclerView(ViewGroup rv) {
+        // 1. Unobfuscated Android SDK check
+        if (rv.canScrollVertically(1) || rv.canScrollVertically(-1)) {
+            return true;
+        }
+        // 2. Reflection fallback (for short playlists that fit on 1 screen without scrolling)
         try {
             Class<?> rvCls = rv.getClass();
             Method getLm = rvGetLayoutMgrCache.get(rvCls);
             if (getLm == null) {
-                try {
-                    getLm = rvCls.getMethod("getLayoutManager");
-                } catch (Throwable ignored) {
-                    getLm = MISSING_METHOD;
-                }
+                getLm = findAccessibleMethod(rvCls, "getLayoutManager");
                 rvGetLayoutMgrCache.put(rvCls, getLm);
             }
             if (getLm != MISSING_METHOD) {
@@ -1876,11 +2207,7 @@ public final class PlaylistLikeButtonFilter {
                     Class<?> lmCls = lm.getClass();
                     Method canVert = lmCanScrollVertCache.get(lmCls);
                     if (canVert == null) {
-                        try {
-                            canVert = lmCls.getMethod("canScrollVertically");
-                        } catch (Throwable ignored) {
-                            canVert = MISSING_METHOD;
-                        }
+                        canVert = findAccessibleMethod(lmCls, "canScrollVertically");
                         lmCanScrollVertCache.put(lmCls, canVert);
                     }
                     if (canVert != MISSING_METHOD) {
@@ -1971,9 +2298,8 @@ public final class PlaylistLikeButtonFilter {
 
     @Nullable
     private static TrackInfo resolveTrackForRow(
-            View row, int songOffset, int adapterPos, DecorUiState state
+            List<String> rowTexts, int songOffset, int adapterPos, DecorUiState state
     ) {
-        List<String> rowTexts = extractRowTexts(row);
         String combinedNorm = "";
         if (!rowTexts.isEmpty()) {
             StringBuilder sb = new StringBuilder(96);
@@ -2018,6 +2344,80 @@ public final class PlaylistLikeButtonFilter {
             }
         }
         return null;
+    }
+
+    /**
+     * Identifies a genuine flat Litho song row (which renders its 3-dot icon as a Drawable rather
+     * than a separate child View) while rejecting section headers ("Suggestions"), chip strips,
+     * and "Add a song" action rows.
+     */
+    private static boolean isLikelyFlatLithoSongRow(
+            View row, List<String> rowTexts, int rowScreenL, int rowH
+    ) {
+        if (rowH < Math.round(dpToPx(48f)) || rowH > Math.round(dpToPx(104f))) return false;
+        if (!rowTexts.isEmpty()) {
+            String firstLower = rowTexts.get(0).trim().toLowerCase(Locale.US);
+            if (isSectionHeaderOrActionRow(firstLower)) return false;
+            if (rowTexts.size() >= 2) return true;
+            String joined = rowTexts.get(0);
+            if (joined.contains("•") || joined.contains("·") || joined.contains(",")) return true;
+        }
+        return hasLeftSideThumbnail(row, rowScreenL, 0);
+    }
+
+    private static boolean isSectionHeaderOrActionRow(String lower) {
+        return lower.equals("suggestions") || lower.equals("recommended songs")
+                || lower.equals("add a song") || lower.equals("add songs")
+                || lower.equals("related") || lower.equals("about")
+                || lower.equals("sort by") || lower.equals("playlist settings")
+                || lower.equals("play all") || lower.equals("shuffle")
+                || lower.startsWith("refresh") || lower.startsWith("show more")
+                || lower.startsWith("see all");
+    }
+
+    private static boolean hasLeftSideThumbnail(View view, int rowScreenL, int depth) {
+        if (view == null || depth > 5 || view.getVisibility() != View.VISIBLE) return false;
+        if (view instanceof ImageView iv && iv.isShown()) {
+            int w = iv.getWidth();
+            int h = iv.getHeight();
+            int minThumb = Math.round(dpToPx(34f));
+            int maxThumb = Math.round(dpToPx(72f));
+            if (w >= minThumb && w <= maxThumb && h >= minThumb && h <= maxThumb) {
+                iv.getLocationOnScreen(tmpLoc3);
+                if (tmpLoc3[0] - rowScreenL <= Math.round(dpToPx(64f))) {
+                    return true;
+                }
+            }
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (hasLeftSideThumbnail(vg.getChildAt(i), rowScreenL, depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private static TrackInfo buildPendingTrackFromRowTexts(List<String> rowTexts, int adapterPos) {
+        String title = "";
+        String subtitle = "";
+        for (String raw : rowTexts) {
+            String t = raw.trim();
+            if (t.isEmpty() || isMenuContentDescription(t)) continue;
+            String lower = t.toLowerCase(Locale.US);
+            if (isSectionHeaderOrActionRow(lower) || DURATION_PATTERN.matcher(t).matches()) continue;
+            if (title.isEmpty()) {
+                title = t;
+            } else if (!t.equalsIgnoreCase(title) && subtitle.isEmpty()) {
+                subtitle = t;
+                break;
+            }
+        }
+        if (title.isEmpty()) {
+            if (adapterPos < 0) return null;
+            title = "Track " + (adapterPos + 1);
+        }
+        return new TrackInfo("", title, subtitle, normalizeText(title), normalizeText(subtitle), "", "");
     }
 
     @Nullable
@@ -2075,39 +2475,61 @@ public final class PlaylistLikeButtonFilter {
     private static void collectRowTextsRec(View view, int depth, List<String> out) {
         if (view == null || depth > 8 || view.getVisibility() != View.VISIBLE || out.size() >= 12) return;
 
-        CharSequence cd = view.getContentDescription();
-        if (cd != null && cd.length() > 0) {
-            String s = cd.toString().trim();
-            if (!isMenuContentDescription(s) && !out.contains(s)) {
-                out.add(s);
-                // Split comma/bullet separated accessibility descriptions (e.g. "Song Title, Artist, 3:20")
-                String[] parts = s.split("[,•·\\n]");
-                if (parts.length > 1) {
-                    for (String part : parts) {
-                        String p = part.trim();
-                        if (p.length() >= 2 && !out.contains(p) && out.size() < 12) {
-                            out.add(p);
-                        }
-                    }
-                }
-            }
-        }
+        addRowTextCandidate(view.getContentDescription(), out);
 
         if (view instanceof TextView tv) {
-            CharSequence txt = tv.getText();
-            if (txt != null && txt.length() > 0) {
-                String s = txt.toString().trim();
-                if (!s.isEmpty() && !out.contains(s)) out.add(s);
-            }
+            addRowTextCandidate(tv.getText(), out);
         }
 
-        if (isLithoHost(view.getClass())) {
+        // Unobfuscated Android SDK AccessibilityNodeInfo works even on R8-obfuscated Litho hosts
+        if (out.size() < 4) {
+            extractAccessibilityNodeTexts(view, out);
+        }
+
+        if (out.size() < 4 && isLithoHost(view.getClass())) {
             extractLithoHostTexts(view, out);
         }
 
         if (view instanceof ViewGroup vg) {
             for (int i = 0; i < vg.getChildCount(); i++) {
                 collectRowTextsRec(vg.getChildAt(i), depth + 1, out);
+            }
+        }
+    }
+
+    private static void addRowTextCandidate(@Nullable CharSequence cs, List<String> out) {
+        if (cs == null || cs.length() == 0 || out.size() >= 12) return;
+        String s = cs.toString().trim();
+        if (s.isEmpty() || isMenuContentDescription(s)) return;
+        if (!out.contains(s)) {
+            out.add(s);
+        }
+        // Split comma/bullet separated accessibility descriptions (e.g. "Song Title, Artist, 3:20")
+        String[] parts = s.split("[,•·\\n]");
+        if (parts.length > 1) {
+            for (String part : parts) {
+                String p = part.trim();
+                if (p.length() >= 2 && !isMenuContentDescription(p)
+                        && !out.contains(p) && out.size() < 12) {
+                    out.add(p);
+                }
+            }
+        }
+    }
+
+    private static void extractAccessibilityNodeTexts(View view, List<String> out) {
+        AccessibilityNodeInfo info = null;
+        try {
+            info = AccessibilityNodeInfo.obtain();
+            view.onInitializeAccessibilityNodeInfo(info);
+            addRowTextCandidate(info.getText(), out);
+            addRowTextCandidate(info.getContentDescription(), out);
+        } catch (Throwable ignored) {
+        } finally {
+            if (info != null) {
+                try {
+                    info.recycle();
+                } catch (Throwable ignored) {}
             }
         }
     }
@@ -2120,11 +2542,7 @@ public final class PlaylistLikeButtonFilter {
         try {
             Method getTc = getTextContentCache.get(cls);
             if (getTc == null) {
-                try {
-                    getTc = cls.getMethod("getTextContent");
-                } catch (Throwable ignored) {
-                    getTc = MISSING_METHOD;
-                }
+                getTc = findAccessibleMethod(cls, "getTextContent");
                 getTextContentCache.put(cls, getTc);
             }
             if (getTc != MISSING_METHOD) {
@@ -2133,22 +2551,15 @@ public final class PlaylistLikeButtonFilter {
                     Class<?> tcCls = tc.getClass();
                     Method getItems = getTextItemsCache.get(tcCls);
                     if (getItems == null) {
-                        try {
-                            getItems = tcCls.getMethod("getTextItems");
-                        } catch (Throwable ignored) {
-                            getItems = MISSING_METHOD;
-                        }
+                        getItems = findAccessibleMethod(tcCls, "getTextItems");
                         getTextItemsCache.put(tcCls, getItems);
                     }
                     if (getItems != MISSING_METHOD) {
                         Object items = getItems.invoke(tc);
                         if (items instanceof List<?> list) {
                             for (Object item : list) {
-                                if (item instanceof CharSequence cs && cs.length() > 0) {
-                                    String s = cs.toString().trim();
-                                    if (!s.isEmpty() && !out.contains(s) && out.size() < 12) {
-                                        out.add(s);
-                                    }
+                                if (item instanceof CharSequence cs) {
+                                    addRowTextCandidate(cs, out);
                                 }
                             }
                         }
@@ -2162,11 +2573,7 @@ public final class PlaylistLikeButtonFilter {
             try {
                 Method getDr = getDrawablesCache.get(cls);
                 if (getDr == null) {
-                    try {
-                        getDr = cls.getMethod("getDrawables");
-                    } catch (Throwable ignored) {
-                        getDr = MISSING_METHOD;
-                    }
+                    getDr = findAccessibleMethod(cls, "getDrawables");
                     getDrawablesCache.put(cls, getDr);
                 }
                 if (getDr != MISSING_METHOD) {
@@ -2177,20 +2584,13 @@ public final class PlaylistLikeButtonFilter {
                             Class<?> dCls = d.getClass();
                             Method getText = drawableGetTextCache.get(dCls);
                             if (getText == null) {
-                                try {
-                                    getText = dCls.getMethod("getText");
-                                } catch (Throwable ignored) {
-                                    getText = MISSING_METHOD;
-                                }
+                                getText = findAccessibleMethod(dCls, "getText");
                                 drawableGetTextCache.put(dCls, getText);
                             }
                             if (getText != MISSING_METHOD) {
                                 Object t = getText.invoke(d);
-                                if (t instanceof CharSequence cs && cs.length() > 0) {
-                                    String s = cs.toString().trim();
-                                    if (!s.isEmpty() && !out.contains(s) && out.size() < 12) {
-                                        out.add(s);
-                                    }
+                                if (t instanceof CharSequence cs) {
+                                    addRowTextCandidate(cs, out);
                                 }
                             }
                         }
@@ -2212,11 +2612,7 @@ public final class PlaylistLikeButtonFilter {
             Class<?> cls = rv.getClass();
             Method m = rvAdapterPosCache.get(cls);
             if (m == null) {
-                try {
-                    m = cls.getMethod("getChildAdapterPosition", View.class);
-                } catch (Throwable ignored) {
-                    m = MISSING_METHOD;
-                }
+                m = findAccessibleMethod(cls, "getChildAdapterPosition", View.class);
                 rvAdapterPosCache.put(cls, m);
             }
             if (m != MISSING_METHOD) {
@@ -2323,7 +2719,7 @@ public final class PlaylistLikeButtonFilter {
         private final Path scaledPath = new Path();
         private final Matrix scaleMatrix = new Matrix();
 
-        @Nullable String boundVideoId = null;
+        @Nullable String boundStateKey = null;
         @Nullable private TrackInfo boundTrack = null;
         private boolean liked = false;
         private int lastDrawnSize = 0;
@@ -2357,7 +2753,7 @@ public final class PlaylistLikeButtonFilter {
 
         void bind(TrackInfo track, boolean isLiked) {
             this.boundTrack = track;
-            this.boundVideoId = track.videoId;
+            this.boundStateKey = track.stateKey();
             if (this.liked != isLiked) {
                 this.liked = isLiked;
                 invalidate();
@@ -2370,7 +2766,7 @@ public final class PlaylistLikeButtonFilter {
 
         void clearBinding() {
             this.boundTrack = null;
-            this.boundVideoId = null;
+            this.boundStateKey = null;
         }
 
         void setLiked(boolean isLiked, boolean animate) {
@@ -2738,24 +3134,19 @@ public final class PlaylistLikeButtonFilter {
     }
 
     @Nullable
-    private static View findTopVisibleChild(ViewGroup vg) {
-        for (int i = vg.getChildCount() - 1; i >= 0; i--) {
-            View c = vg.getChildAt(i);
-            if (c != null && c.getVisibility() == View.VISIBLE) return c;
-        }
-        return null;
-    }
-
-    @Nullable
-    private static View findVisibleToolbarOrAppBar(View view, int depth) {
-        if (view == null || depth > 7 || view.getVisibility() != View.VISIBLE) return null;
+    private static View findVisibleToolbarOrAppBar(
+            View view, @Nullable View playerPage, @Nullable View pivotBar, int depth
+    ) {
+        if (view == null || depth > 14 || view.getVisibility() != View.VISIBLE) return null;
+        if (view == playerPage || view == pivotBar || OVERLAY_TAG.equals(view.getTag())) return null;
         Class<?> cls = view.getClass();
+        if (cls.getName().startsWith("app.morphe.extension.")) return null;
         if (isSubclassOf(cls, "Toolbar") || isSubclassOf(cls, "AppBarLayout")) {
             return view;
         }
         if (view instanceof ViewGroup vg && !isSubclassOf(cls, "RecyclerView")) {
             for (int i = 0; i < vg.getChildCount(); i++) {
-                View found = findVisibleToolbarOrAppBar(vg.getChildAt(i), depth + 1);
+                View found = findVisibleToolbarOrAppBar(vg.getChildAt(i), playerPage, pivotBar, depth + 1);
                 if (found != null) return found;
             }
         }
@@ -2909,6 +3300,11 @@ public final class PlaylistLikeButtonFilter {
             this.normSubtitle = normSubtitle;
             this.likeParams = likeParams;
             this.removeLikeParams = removeLikeParams;
+        }
+
+        String stateKey() {
+            if (isValidVideoId(videoId)) return videoId;
+            return "pending:" + normTitle + "|" + normSubtitle;
         }
     }
 
