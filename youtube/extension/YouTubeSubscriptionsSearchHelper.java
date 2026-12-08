@@ -97,6 +97,7 @@ public final class YouTubeSubscriptionsSearchHelper {
         activityRef = new WeakReference<>(activity);
         cachedToolbarId = View.NO_ID;
         cachedIconDrawableId = -1;
+        LOCAL_INDEX.ensureLoaded(activity);
         MAIN_HANDLER.post(YouTubeSubscriptionsSearchHelper::updateSubscriptionsSearchButton);
     }
 
@@ -335,7 +336,7 @@ public final class YouTubeSubscriptionsSearchHelper {
             return;
         }
         try {
-            LOCAL_INDEX.ingestProtoBytes(bytes);
+            LOCAL_INDEX.ingestElementProtoBytes(bytes);
         } catch (RuntimeException e) {
             Log.w(TAG, "Failed indexing local subscription protobuf element", e);
         }
@@ -545,7 +546,7 @@ public final class YouTubeSubscriptionsSearchHelper {
             if (cachedIconDrawableId != 0) {
                 return context.getDrawable(cachedIconDrawableId);
             }
-        } catch (Resources.NotFoundException | RuntimeException e) {
+        } catch (RuntimeException e) {
             Log.w(TAG, "Fallback to programmatic subscriptions search vector drawable", e);
         }
         return null;

@@ -240,6 +240,14 @@ final class YouTubeSubscriptionsSearchIndex {
         ioExecutor.execute(() -> loadFromPrefsNow(app));
     }
 
+    void clear() {
+        synchronized (lock) {
+            channelsById.clear();
+            videosById.clear();
+        }
+        schedulePersist();
+    }
+
     /**
      * Parses a raw Litho Element protobuf captured while the user is on the Subscriptions tab.
      */

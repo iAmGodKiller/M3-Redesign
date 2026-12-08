@@ -3,9 +3,7 @@ package app.morphe.patches.youtube.layout.fullscreen
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.InstructionLocation.MatchAfterImmediately
 import app.morphe.patcher.InstructionLocation.MatchAfterWithin
-import app.morphe.patcher.InstructionLocation.MatchBeforeAnywhere
 import app.morphe.patcher.InstructionLocation.MatchFirst
-import app.morphe.patcher.anyInstruction
 import app.morphe.patcher.checkCast
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
@@ -20,19 +18,19 @@ import app.morphe.patcher.resourceLiteral
 import app.morphe.patcher.string
 import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
 import app.morphe.patcher.util.getReference
-import app.morphe.patcher.util.registersUsed
-import app.morphe.util.findFieldFromToString
 import app.morphe.util.findInstructionIndicesReversedOrThrow
-import app.morphe.util.indexOfFirstInstructionOrThrow
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
 
 private const val SUBS_SEARCH_EXTENSION_CLASS =
     "Lapp/morphe/extension/youtube/patches/fullscreen/YouTubeSubscriptionsSearchHelper;"
@@ -121,12 +119,7 @@ private object YtSubsBrowseFragmentOnCreateViewFingerprint : Fingerprint(
         "Landroid/os/Bundle;"
     ),
     filters = listOf(
-        string("Browse Fragment was given a navigation endpoint without browse data."),
-        fieldAccess(
-            opcode = Opcode.IGET_OBJECT,
-            definingClass = "this",
-            location = MatchBeforeAnywhere()
-        )
+        string("Browse Fragment was given a navigation endpoint without browse data.")
     )
 )
 
@@ -278,47 +271,39 @@ private object YtSubsAccountIdentityToStringFingerprint : Fingerprint(
     )
 )
 
-/**
- * Matches AccountIdentity's getPageId() method.
- */
-private object YtSubsPageIdFingerprint : Fingerprint(
-    classFingerprint = YtSubsAccountIdentityToStringFingerprint,
-    returnType = "Ljava/lang/String;",
-    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
-    parameters = listOf(),
-    filters = listOf(
-        fieldAccess(
-            opcode = Opcode.IGET_OBJECT,
-            location = MatchFirst(),
-            reference = { YtSubsAccountIdentityToStringFingerprint.method.findFieldFromToString(GET_PAGE_ID_STRING) }
-        ),
-        opcode(
-            opcode = Opcode.RETURN_OBJECT,
-            location = MatchAfterImmediately()
-        )
-    )
-)
+private fun findFieldFromToStringOrNull(method: Method, fieldPrefix: String): FieldReference? {
+    val instrs = method.implementation?.instructions?.toList() ?: return null
+    val strIndex = instrs.indexOfFirst { insn ->
+        val ref = (insn as? ReferenceInstruction)?.getReference<StringReference>()
+        ref != null && ref.string.contains(fieldPrefix)
+    }
+    if (strIndex < 0) return null
+    val end = minOf(strIndex + 12, instrs.size)
+    for (i in (strIndex + 1) until end) {
+        val insn = instrs[i]
+        if (insn.opcode == Opcode.IGET_OBJECT || insn.opcode == Opcode.IGET_BOOLEAN) {
+            val fieldRef = (insn as? ReferenceInstruction)?.getReference<FieldReference>()
+            if (fieldRef != null && fieldRef.definingClass == method.definingClass) {
+                return fieldRef
+            }
+        }
+    }
+    return null
+}
 
-/**
- * Matches AccountIdentity's isIncognito() method.
- */
-private object YtSubsIncognitoStatusFingerprint : Fingerprint(
-    classFingerprint = YtSubsAccountIdentityToStringFingerprint,
-    returnType = "Z",
-    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
-    parameters = listOf(),
-    filters = listOf(
-        fieldAccess(
-            opcode = Opcode.IGET_BOOLEAN,
-            location = MatchFirst(),
-            reference = { YtSubsAccountIdentityToStringFingerprint.method.findFieldFromToString(IS_INCOGNITO_STRING) }
-        ),
-        opcode(
-            opcode = Opcode.RETURN,
-            location = MatchAfterImmediately()
-        )
-    )
-)
+private fun Instruction.argRegisterAt(position: Int): Int? = when (this) {
+    is FiveRegisterInstruction -> when (position) {
+        0 -> if (registerCount > 0) registerC else null
+        1 -> if (registerCount > 1) registerD else null
+        2 -> if (registerCount > 2) registerE else null
+        3 -> if (registerCount > 3) registerF else null
+        4 -> if (registerCount > 4) registerG else null
+        else -> null
+    }
+    is RegisterRangeInstruction ->
+        if (position in 0 until registerCount) startRegister + position else null
+    else -> null
+}
 
 /**
  * Reflection helper in ProtoStuff used by Litho's element protobuf parser (local offline fallback).
@@ -421,15 +406,25 @@ val subscriptionsTabSearchPatch = patch(
             .firstOrNull()
             ?.let { browseMatch ->
                 browseMatch.method.apply {
-                    val endpointIndex = browseMatch.instructionMatches[1].index
+                    val instrs = implementation?.instructions?.toList() ?: return@let
+                    val errorStrIndex = browseMatch.instructionMatches.first().index
+
+                    // Find the navigation endpoint IGET_OBJECT field read on `this` preceding the error string.
+                    val endpointIndex = (errorStrIndex - 1 downTo 0).firstOrNull { idx ->
+                        val insn = instrs[idx]
+                        if (insn.opcode != Opcode.IGET_OBJECT) return@firstOrNull false
+                        val ref = (insn as? ReferenceInstruction)?.getReference<FieldReference>()
+                        ref != null && ref.definingClass == definingClass
+                    } ?: return@let
+
                     val endpointInsn = getInstruction<TwoRegisterInstruction>(endpointIndex)
                     val endpointReg = endpointInsn.registerA
                     val endpointField = getInstruction<ReferenceInstruction>(endpointIndex)
                         .getReference<FieldReference>() ?: return@let
 
-                    val browseDataExtensionIndex = indexOfFirstInstructionOrThrow(
-                        endpointIndex, Opcode.SGET_OBJECT
-                    )
+                    val browseDataExtensionIndex = (endpointIndex + 1 until instrs.size).firstOrNull { idx ->
+                        instrs[idx].opcode == Opcode.SGET_OBJECT
+                    } ?: return@let
                     val browseDataExtensionField = getInstruction<ReferenceInstruction>(browseDataExtensionIndex)
                         .getReference<FieldReference>() ?: return@let
 
@@ -439,13 +434,13 @@ val subscriptionsTabSearchPatch = patch(
                             returnType = "Ljava/lang/String;",
                             parameters = listOf(endpointField.type),
                             filters = listOf(
-                                fieldAccess(opcode = Opcode.SGET_OBJECT, reference = browseDataExtensionField),
-                                fieldAccess(opcode = Opcode.IGET_OBJECT, type = "Ljava/lang/String;"),
-                                anyInstruction(
-                                    opcode(Opcode.RETURN_OBJECT),
-                                    opcode(Opcode.GOTO),
-                                    location = MatchAfterImmediately()
-                                )
+                                fieldAccess(
+                                    opcode = Opcode.SGET_OBJECT,
+                                    definingClass = browseDataExtensionField.definingClass,
+                                    name = browseDataExtensionField.name,
+                                    type = browseDataExtensionField.type
+                                ),
+                                fieldAccess(opcode = Opcode.IGET_OBJECT, type = "Ljava/lang/String;")
                             )
                         ).matchAll().first().method
                     }.getOrNull() ?: return@let
@@ -469,7 +464,12 @@ val subscriptionsTabSearchPatch = patch(
                             returnType = "V",
                             parameters = listOf(endpointField.type),
                             filters = listOf(
-                                fieldAccess(opcode = Opcode.IPUT_OBJECT, reference = endpointField)
+                                fieldAccess(
+                                    opcode = Opcode.IPUT_OBJECT,
+                                    definingClass = endpointField.definingClass,
+                                    name = endpointField.name,
+                                    type = endpointField.type
+                                )
                             )
                         ).matchAll()
                     }.getOrElse { emptyList() }.forEach { setterMatch ->
@@ -629,8 +629,8 @@ val subscriptionsTabSearchPatch = patch(
             .forEach { reqMatch ->
                 reqMatch.method.apply {
                     val builderMatch = reqMatch.instructionMatches.first()
-                    val urlReg = builderMatch.instruction.registersUsed[1]
-                    val mapReg = reqMatch.instructionMatches[2].instruction.registersUsed[0]
+                    val urlReg = builderMatch.instruction.argRegisterAt(1) ?: return@apply
+                    val mapReg = reqMatch.instructionMatches[2].instruction.argRegisterAt(0) ?: return@apply
                     if (urlReg < 16 && mapReg < 16) {
                         addInstructionsAtControlFlowLabel(
                             builderMatch.index,
@@ -642,33 +642,79 @@ val subscriptionsTabSearchPatch = patch(
             }
 
         YtSubsAccountIdentityToStringFingerprint.clearMatch()
-        YtSubsPageIdFingerprint.clearMatch()
-        runCatching { YtSubsPageIdFingerprint.matchAll() }
+        runCatching { YtSubsAccountIdentityToStringFingerprint.matchAll() }
             .getOrElse { emptyList() }
-            .forEach { pageMatch ->
-                pageMatch.method.apply {
-                    val index = pageMatch.instructionMatches.first().index
-                    val reg = getInstruction<TwoRegisterInstruction>(index).registerA
-                    addInstruction(
-                        index + 1,
-                        "invoke-static/range { v$reg .. v$reg }, " +
-                            "$SUBS_SEARCH_EXTENSION_CLASS->setPageId(Ljava/lang/String;)V"
-                    )
-                }
-            }
+            .firstOrNull()
+            ?.let { identityMatch ->
+                val identityClass = identityMatch.originalClassDef.type
+                val toStringMethod = identityMatch.method
 
-        YtSubsIncognitoStatusFingerprint.clearMatch()
-        runCatching { YtSubsIncognitoStatusFingerprint.matchAll() }
-            .getOrElse { emptyList() }
-            .forEach { incogMatch ->
-                incogMatch.method.apply {
-                    val index = incogMatch.instructionMatches.first().index
-                    val reg = getInstruction<TwoRegisterInstruction>(index).registerA
-                    addInstruction(
-                        index + 1,
-                        "invoke-static/range { v$reg .. v$reg }, " +
-                            "$SUBS_SEARCH_EXTENSION_CLASS->setIncognitoStatus(Z)V"
-                    )
+                findFieldFromToStringOrNull(toStringMethod, GET_PAGE_ID_STRING)?.let { pageIdField ->
+                    runCatching {
+                        Fingerprint(
+                            definingClass = identityClass,
+                            returnType = "Ljava/lang/String;",
+                            accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+                            parameters = listOf(),
+                            filters = listOf(
+                                fieldAccess(
+                                    opcode = Opcode.IGET_OBJECT,
+                                    definingClass = pageIdField.definingClass,
+                                    name = pageIdField.name,
+                                    type = pageIdField.type,
+                                    location = MatchFirst()
+                                ),
+                                opcode(
+                                    opcode = Opcode.RETURN_OBJECT,
+                                    location = MatchAfterImmediately()
+                                )
+                            )
+                        ).matchAll()
+                    }.getOrElse { emptyList() }.forEach { pageMatch ->
+                        pageMatch.method.apply {
+                            val index = pageMatch.instructionMatches.first().index
+                            val reg = getInstruction<TwoRegisterInstruction>(index).registerA
+                            addInstruction(
+                                index + 1,
+                                "invoke-static/range { v$reg .. v$reg }, " +
+                                    "$SUBS_SEARCH_EXTENSION_CLASS->setPageId(Ljava/lang/String;)V"
+                            )
+                        }
+                    }
+                }
+
+                findFieldFromToStringOrNull(toStringMethod, IS_INCOGNITO_STRING)?.let { incognitoField ->
+                    runCatching {
+                        Fingerprint(
+                            definingClass = identityClass,
+                            returnType = "Z",
+                            accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+                            parameters = listOf(),
+                            filters = listOf(
+                                fieldAccess(
+                                    opcode = Opcode.IGET_BOOLEAN,
+                                    definingClass = incognitoField.definingClass,
+                                    name = incognitoField.name,
+                                    type = incognitoField.type,
+                                    location = MatchFirst()
+                                ),
+                                opcode(
+                                    opcode = Opcode.RETURN,
+                                    location = MatchAfterImmediately()
+                                )
+                            )
+                        ).matchAll()
+                    }.getOrElse { emptyList() }.forEach { incogMatch ->
+                        incogMatch.method.apply {
+                            val index = incogMatch.instructionMatches.first().index
+                            val reg = getInstruction<TwoRegisterInstruction>(index).registerA
+                            addInstruction(
+                                index + 1,
+                                "invoke-static/range { v$reg .. v$reg }, " +
+                                    "$SUBS_SEARCH_EXTENSION_CLASS->setIncognitoStatus(Z)V"
+                            )
+                        }
+                    }
                 }
             }
 
