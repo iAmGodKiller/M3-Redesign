@@ -126,6 +126,7 @@ public final class YouTubeFullscreenFilter {
         boolean sysStatusBgSearched = false;
         boolean activityResumed = false;
         boolean tsbLayoutDirty = true;
+        int tsbConsecutivePreDrawSkips = 0;
         int coldStartRetries = 0;
 
         WeakReference<View> cachedSysStatusBgRef = new WeakReference<>(null);
@@ -145,6 +146,7 @@ public final class YouTubeFullscreenFilter {
         View.OnLayoutChangeListener decorResizeListener;
         ViewTreeObserver.OnWindowFocusChangeListener focusChangeListener;
         ViewTreeObserver.OnPreDrawListener tsbPreDrawListener;
+        ViewTreeObserver.OnGlobalLayoutListener tsbGlobalLayoutListener;
         View.OnLayoutChangeListener paneLayoutChangeListener;
         View.OnLayoutChangeListener statusBarBgLayoutListener;
         Runnable panePrimarySync;
