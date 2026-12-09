@@ -283,27 +283,26 @@ private fun hookExoAudioFormatDecoders(hookedMethods: MutableSet<String>): Int {
 
     // Site 2B: LibopusAudioRenderer decoder creation taking (Format, ...) -> Decoder
     LibopusRendererMarkerFingerprint.clearMatch()
-    val rendererClasses = LibopusRendererMarkerFingerprint.matchAll()
-        .map { it.originalClassDef.type }
-        .filterNot(::isOwnExtension)
-        .distinct()
+    val rendererMatches = try {
+        LibopusRendererMarkerFingerprint.matchAll()
+    } catch (_: PatchException) {
+        emptyList()
+    }
+    val visitedRendererClasses = HashSet<String>()
 
-    for (rendererType in rendererClasses) {
-        val candidateFp = Fingerprint(
-            definingClass = rendererType,
-            returnType = "L",
-            custom = { method, _ ->
-                !AccessFlags.STATIC.isSet(method.accessFlags) &&
-                    !AccessFlags.ABSTRACT.isSet(method.accessFlags) &&
-                    !AccessFlags.NATIVE.isSet(method.accessFlags) &&
-                    method.name != "<init>" &&
-                    method.parameterTypes.size in 1..2 &&
-                    method.parameterTypes.firstOrNull()?.toString() in exoFormatTypes
-            }
-        )
-        for (match in candidateFp.matchAll()) {
-            val method = match.method
-            if (method.implementation == null) continue
+    for (rendererMatch in rendererMatches) {
+        val rendererType = rendererMatch.originalClassDef.type
+        if (isOwnExtension(rendererType) || !visitedRendererClasses.add(rendererType)) continue
+        for (method in rendererMatch.classDef.methods) {
+            if (AccessFlags.STATIC.isSet(method.accessFlags) ||
+                AccessFlags.ABSTRACT.isSet(method.accessFlags) ||
+                AccessFlags.NATIVE.isSet(method.accessFlags) ||
+                method.name == "<init>" ||
+                method.implementation == null ||
+                !method.returnType.startsWith("L") ||
+                method.parameterTypes.size !in 1..2 ||
+                method.parameterTypes.firstOrNull()?.toString() !in exoFormatTypes
+            ) continue
             val key = "exo:${methodKey(method)}"
             if (!hookedMethods.add(key)) continue
             val pReg = parameterSlot(method, 0)

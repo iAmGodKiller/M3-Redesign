@@ -213,15 +213,6 @@ private object PlaylistPanelVideoItemLayoutFingerprint : Fingerprint(
 )
 
 /**
- * Now Playing "Up Next" queue trailing menu/drag-handle anchor container.
- */
-private object PlaylistPanelMenuAnchorIdFingerprint : Fingerprint(
-    filters = listOf(
-        resourceLiteral(ResourceType.ID, "menu_anchor_container")
-    )
-)
-
-/**
  * Now Playing "Up Next" queue drag handle indicator.
  */
 private object PlaylistPanelDragHandleIdFingerprint : Fingerprint(
@@ -688,11 +679,12 @@ val playlistLikeButtonPatch = patch(
         //    (PlaylistPanelVideoPresenter binding playlist_panel_video_item) so both regular
         //    playlists and Up Next display a native clickable ImageView like button with clean
         //    title ellipsizing and native scrolling/swiping/reordering.
-        val presenterFingerprints = listOf(
+        val requiredPresenterFingerprints = listOf(
             PlaylistTwoColumnItemParentIdFingerprint,
+            PlaylistPanelVideoItemLayoutFingerprint
+        )
+        val supplementaryPresenterFingerprints = listOf(
             PlaylistContributorAvatarsIdFingerprint,
-            PlaylistPanelVideoItemLayoutFingerprint,
-            PlaylistPanelMenuAnchorIdFingerprint,
             PlaylistPanelDragHandleIdFingerprint
         )
 
@@ -700,9 +692,17 @@ val playlistLikeButtonPatch = patch(
         var classicPresenterHooksInstalled = 0
 
         val presenterMatches = buildList {
-            presenterFingerprints.forEach { fp ->
+            requiredPresenterFingerprints.forEach { fp ->
                 fp.clearMatch()
                 addAll(fp.matchAll())
+            }
+            supplementaryPresenterFingerprints.forEach { fp ->
+                fp.clearMatch()
+                try {
+                    addAll(fp.matchAll())
+                } catch (_: PatchException) {
+                    // Supplementary resource ID may not be referenced in bytecode on every version.
+                }
             }
         }
 

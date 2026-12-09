@@ -4,6 +4,7 @@ import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.methodCall
+import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.classDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.getReference
@@ -98,10 +99,16 @@ private fun redirectVirtualOneArgCall(
     targetParamType: String,
     replacementReceiverType: String,
     replacementMethodName: String,
-    requireViewSubclass: Boolean = false
+    requireViewSubclass: Boolean = false,
+    optional: Boolean = false
 ) {
     fingerprint.clearMatch()
-    val matches = fingerprint.matchAll()
+    val matches = try {
+        fingerprint.matchAll()
+    } catch (ex: PatchException) {
+        if (optional) return
+        throw ex
+    }
     val visited = HashSet<String>(matches.size * 2)
     val viewSubclassCache = HashMap<String, Boolean>(64)
 
@@ -185,7 +192,8 @@ val transparentStatusBarPatch = patch(
             targetMethodName = "setDecorFitsSystemWindows",
             targetParamType = "Z",
             replacementReceiverType = "Landroid/view/Window;",
-            replacementMethodName = "setDecorFitsSystemWindows"
+            replacementMethodName = "setDecorFitsSystemWindows",
+            optional = true
         )
 
         redirectVirtualOneArgCall(
@@ -194,7 +202,8 @@ val transparentStatusBarPatch = patch(
             targetMethodName = "setStatusBarContrastEnforced",
             targetParamType = "Z",
             replacementReceiverType = "Landroid/view/Window;",
-            replacementMethodName = "setStatusBarContrastEnforced"
+            replacementMethodName = "setStatusBarContrastEnforced",
+            optional = true
         )
 
         // 4. Intercept View.setOnApplyWindowInsetsListener (covers both framework and AndroidX ViewCompat)
