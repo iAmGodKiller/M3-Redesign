@@ -162,7 +162,22 @@ val transparentStatusBarPatch = patch(
     compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC_ANY)
     extendWith("extensions/m3navigation.mpe")
 
+    execute {
+        registerMusicAddonPreference(
+            targetScreenKey = "morphe_general_screen",
+            preferenceKey = "morphe_music_transparent_status_bar_entry",
+            title = "Transparent status bar"
+        )
+    }
+
     finalize {
+        injectMusicAddonPreferenceIntoPrefs(
+            targetScreenKeys = listOf("morphe_general_screen", "morphe_navigation_screen"),
+            fallbackToken = "general",
+            preferenceKey = "morphe_music_transparent_status_bar_entry",
+            title = "Transparent status bar"
+        )
+
         // 1. Hook MusicActivity.onCreate (only registers ActivityLifecycleCallbacks & tracks the
         //    Activity without touching Window/DecorView synchronously before super.onCreate).
         MusicActivityOnCreateFingerprint.clearMatch()

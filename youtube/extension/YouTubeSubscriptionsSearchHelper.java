@@ -11,7 +11,6 @@ import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -23,6 +22,8 @@ import android.widget.LinearLayout;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+
+import app.morphe.extension.shared.Logger;
 
 import java.lang.ref.WeakReference;
 import java.util.HashMap;
@@ -45,7 +46,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 @SuppressWarnings("unused")
 public final class YouTubeSubscriptionsSearchHelper {
 
-    private static final String TAG = "MorpheSubsSearch";
     private static final String SUBS_BUTTON_TAG = "morphe_subscriptions_search_button";
     private static final String SUBS_ICON_DRAWABLE_NAME = "morphe_subscriptions_search_button";
     private static final String PIVOT_SUBSCRIPTIONS_ENUM = "PIVOT_SUBSCRIPTIONS";
@@ -81,9 +81,30 @@ public final class YouTubeSubscriptionsSearchHelper {
     // Active search sheet & remembered result mode (mirrors ChannelSearchPatch.lastResultMode).
     private static final AtomicInteger SEARCH_GENERATION = new AtomicInteger(0);
     private static volatile int lastResultMode = YouTubeSubscriptionsSearchSheet.MODE_VIDEOS;
+    private static volatile boolean userPickedMode = false;
     @Nullable private static YouTubeSubscriptionsSearchSheet.ResultsSheet activeSheet;
 
     private YouTubeSubscriptionsSearchHelper() {
+    }
+
+    /**
+     * Live-updates Subscriptions tab search button and defaults when changed in Morphe settings.
+     */
+    public static void refreshFromSettings() {
+        userPickedMode = false;
+        MAIN_HANDLER.post(() -> {
+            if (!YouTubeAddonSettings.SUBS_SEARCH_ENABLED.get() && activeSheet != null) {
+                activeSheet.dismiss();
+                activeSheet = null;
+            }
+            updateSubscriptionsSearchButton();
+        });
+    }
+
+    private static int resolveDefaultResultMode() {
+        return "CHANNELS".equals(YouTubeAddonSettings.SUBS_SEARCH_DEFAULT_MODE.get())
+                ? YouTubeSubscriptionsSearchSheet.MODE_CHANNELS
+                : YouTubeSubscriptionsSearchSheet.MODE_VIDEOS;
     }
 
     // =========================================================================
@@ -109,7 +130,7 @@ public final class YouTubeSubscriptionsSearchHelper {
         try {
             PENDING_TOOLBAR_ICON_ENUM.set(iconEnum != null ? iconEnum.name() : null);
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed capturing toolbar icon enum", e);
+            Logger.printDebug(() -> "Failed capturing toolbar icon enum: " + e.getMessage());
         }
     }
 
@@ -137,7 +158,7 @@ public final class YouTubeSubscriptionsSearchHelper {
             updateSubscriptionsSearchButton();
             parentView.post(YouTubeSubscriptionsSearchHelper::updateSubscriptionsSearchButton);
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed binding subscriptions toolbar button", e);
+            Logger.printDebug(() -> "Failed binding subscriptions toolbar button: " + e.getMessage());
         }
     }
 
@@ -157,7 +178,7 @@ public final class YouTubeSubscriptionsSearchHelper {
             }
             scheduleToolbarButtonUpdate();
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed handling browseId change", e);
+            Logger.printDebug(() -> "Failed handling browseId change: " + e.getMessage());
         }
     }
 
@@ -167,7 +188,7 @@ public final class YouTubeSubscriptionsSearchHelper {
             subscriptionsTabActive = false;
             scheduleToolbarButtonUpdate();
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed clearing browseId", e);
+            Logger.printDebug(() -> "Failed clearing browseId: " + e.getMessage());
         }
     }
 
@@ -175,7 +196,7 @@ public final class YouTubeSubscriptionsSearchHelper {
         try {
             PENDING_NAVIGATION_ENUM.set(ytNavigationEnum != null ? ytNavigationEnum.name() : null);
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed capturing navigation enum", e);
+            Logger.printDebug(() -> "Failed capturing navigation enum: " + e.getMessage());
         }
     }
 
@@ -199,7 +220,7 @@ public final class YouTubeSubscriptionsSearchHelper {
                 scheduleToolbarButtonUpdate();
             }
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed registering navigation tab view", e);
+            Logger.printDebug(() -> "Failed registering navigation tab view: " + e.getMessage());
         }
     }
 
@@ -229,7 +250,7 @@ public final class YouTubeSubscriptionsSearchHelper {
                 scheduleToolbarButtonUpdate();
             }
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed handling pivot tab selection", e);
+            Logger.printDebug(() -> "Failed handling pivot tab selection: " + e.getMessage());
         }
     }
 
@@ -242,7 +263,7 @@ public final class YouTubeSubscriptionsSearchHelper {
             subscriptionsTabActive = isSubscriptionsBrowseId(tabIdentifier);
             scheduleToolbarButtonUpdate();
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed handling browse top-tab selection", e);
+            Logger.printDebug(() -> "Failed handling browse top-tab selection: " + e.getMessage());
         }
     }
 
@@ -295,7 +316,7 @@ public final class YouTubeSubscriptionsSearchHelper {
                 LOCAL_INDEX.clear();
             }
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed capturing InnerTube auth headers", e);
+            Logger.printDebug(() -> "Failed capturing InnerTube auth headers: " + e.getMessage());
         }
     }
 
@@ -316,7 +337,7 @@ public final class YouTubeSubscriptionsSearchHelper {
                 LOCAL_INDEX.clear();
             }
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed capturing account pageId", e);
+            Logger.printDebug(() -> "Failed capturing account pageId: " + e.getMessage());
         }
     }
 
@@ -332,13 +353,16 @@ public final class YouTubeSubscriptionsSearchHelper {
     // =========================================================================
 
     public static void onElementProtoBytes(@Nullable byte[] bytes) {
-        if (bytes == null || bytes.length < 24 || !subscriptionsTabActive) {
+        if (!YouTubeAddonSettings.SUBS_SEARCH_ENABLED.get()
+                || bytes == null
+                || bytes.length < 24
+                || !subscriptionsTabActive) {
             return;
         }
         try {
             LOCAL_INDEX.ingestElementProtoBytes(bytes);
         } catch (RuntimeException e) {
-            Log.w(TAG, "Failed indexing local subscription protobuf element", e);
+            Logger.printDebug(() -> "Failed indexing local subscription protobuf element: " + e.getMessage());
         }
     }
 
@@ -370,7 +394,7 @@ public final class YouTubeSubscriptionsSearchHelper {
             return;
         }
         try {
-            boolean shouldShow = subscriptionsTabActive;
+            boolean shouldShow = subscriptionsTabActive && YouTubeAddonSettings.SUBS_SEARCH_ENABLED.get();
             FrameLayout existingButton = subsSearchButtonRef.get();
             View originalParent = searchButtonParentRef.get();
 
@@ -396,7 +420,7 @@ public final class YouTubeSubscriptionsSearchHelper {
                             break;
                         }
                     } catch (Resources.NotFoundException e) {
-                        Log.d(TAG, "Toolbar item id has no resource entry name", e);
+                        Logger.printDebug(() -> "Toolbar item id has no resource entry name: " + e.getMessage());
                     }
                 }
                 View parentView = (View) toolbarItem.getParent();
@@ -440,7 +464,7 @@ public final class YouTubeSubscriptionsSearchHelper {
             applyToolbarIconTint(context, button);
             button.setVisibility(View.VISIBLE);
         } catch (RuntimeException e) {
-            Log.e(TAG, "Failed updating subscriptions toolbar search button", e);
+            Logger.printException(() -> "Failed updating subscriptions toolbar search button", e);
         }
     }
 
@@ -547,7 +571,7 @@ public final class YouTubeSubscriptionsSearchHelper {
                 return context.getDrawable(cachedIconDrawableId);
             }
         } catch (RuntimeException e) {
-            Log.w(TAG, "Fallback to programmatic subscriptions search vector drawable", e);
+            Logger.printDebug(() -> "Fallback to programmatic subscriptions search vector drawable: " + e.getMessage());
         }
         return null;
     }
@@ -578,6 +602,9 @@ public final class YouTubeSubscriptionsSearchHelper {
     // =========================================================================
 
     private static void openSubscriptionsSearchDialog() {
+        if (!YouTubeAddonSettings.SUBS_SEARCH_ENABLED.get()) {
+            return;
+        }
         Activity activity = activityRef.get();
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             return;
@@ -596,7 +623,8 @@ public final class YouTubeSubscriptionsSearchHelper {
         }
 
         final String[] queryHolder = {initialQuery};
-        final int[] modeHolder = {lastResultMode};
+        final int initialMode = userPickedMode ? lastResultMode : resolveDefaultResultMode();
+        final int[] modeHolder = {initialMode};
         final YouTubeSubscriptionsSearchSheet.ResultsSheet[] sheetRef = new YouTubeSubscriptionsSearchSheet.ResultsSheet[1];
 
         YouTubeSubscriptionsSearchSheet.ResultsSheet sheet = new YouTubeSubscriptionsSearchSheet.ResultsSheet(
@@ -608,6 +636,7 @@ public final class YouTubeSubscriptionsSearchHelper {
                     public void onModeChanged(int mode) {
                         modeHolder[0] = mode;
                         lastResultMode = mode;
+                        userPickedMode = true;
                         YouTubeSubscriptionsSearchSheet.ResultsSheet current = sheetRef[0];
                         if (current != null && !current.isCancelled()) {
                             current.showLoading();
@@ -740,12 +769,12 @@ public final class YouTubeSubscriptionsSearchHelper {
             intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
             activity.startActivity(intent);
         } catch (RuntimeException primaryError) {
-            Log.w(TAG, "Scoped in-app intent failed, trying generic ACTION_VIEW: " + url, primaryError);
+            Logger.printDebug(() -> "Scoped in-app intent failed, trying generic ACTION_VIEW: " + url);
             try {
                 Intent fallback = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                 activity.startActivity(fallback);
             } catch (RuntimeException fallbackError) {
-                Log.e(TAG, "Failed opening YouTube URL: " + url, fallbackError);
+                Logger.printException(() -> "Failed opening YouTube URL: " + url, fallbackError);
             }
         }
     }

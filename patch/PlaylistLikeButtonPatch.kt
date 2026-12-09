@@ -474,6 +474,12 @@ val playlistLikeButtonPatch = patch(
     extendWith("extensions/m3navigation.mpe")
 
     execute {
+        registerMusicAddonPreference(
+            targetScreenKey = "morphe_general_screen",
+            preferenceKey = "morphe_music_playlist_like_entry",
+            title = "Playlist song like button"
+        )
+
         // Verify compile-time Litho stubs are not obfuscated in the target APK.
         classDefBy(COMPONENT_HOST_CLASS)
         classDefBy(TEXT_CONTENT_CLASS)
@@ -873,6 +879,15 @@ val playlistLikeButtonPatch = patch(
                 :original
                 nop
             """
+        )
+    }
+
+    finalize {
+        injectMusicAddonPreferenceIntoPrefs(
+            targetScreenKeys = listOf("morphe_general_screen", "morphe_player_screen"),
+            fallbackToken = "general",
+            preferenceKey = "morphe_music_playlist_like_entry",
+            title = "Playlist song like button"
         )
     }
 }

@@ -25,7 +25,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.text.TextUtils;
-import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -47,6 +46,8 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import app.morphe.extension.shared.Logger;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -66,7 +67,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class YouTubeSubscriptionsSearchSheet {
 
-    private static final String TAG = "MorpheSubsSearch";
     private static final int MAX_THUMBNAIL_CACHE_ENTRIES = 40;
     private static final int IMAGE_CONNECT_TIMEOUT_MS = 6_000;
     private static final int IMAGE_READ_TIMEOUT_MS = 8_000;
@@ -243,7 +243,7 @@ final class YouTubeSubscriptionsSearchSheet {
             dialog.show();
             input.requestFocus();
         } catch (RuntimeException e) {
-            Log.e(TAG, "Failed to display subscriptions search dialog", e);
+            Logger.printException(() -> "Failed to display subscriptions search dialog", e);
         }
     }
 
@@ -485,7 +485,7 @@ final class YouTubeSubscriptionsSearchSheet {
                         .setInterpolator(new DecelerateInterpolator())
                         .start();
             } catch (RuntimeException e) {
-                Log.e(TAG, "Failed to show subscriptions results sheet", e);
+                Logger.printException(() -> "Failed to show subscriptions results sheet", e);
             }
         }
 
@@ -496,7 +496,7 @@ final class YouTubeSubscriptionsSearchSheet {
                     dialog.dismiss();
                 }
             } catch (RuntimeException e) {
-                Log.w(TAG, "Error dismissing subscriptions results sheet", e);
+                Logger.printDebug(() -> "Error dismissing subscriptions results sheet: " + e.getMessage());
             }
         }
 
@@ -895,7 +895,7 @@ final class YouTubeSubscriptionsSearchSheet {
                     return BitmapFactory.decodeStream(is, null, opts);
                 }
             } catch (IOException | RuntimeException e) {
-                Log.w(TAG, "Thumbnail load failed: " + urlStr, e);
+                Logger.printDebug(() -> "Thumbnail load failed: " + urlStr + " (" + e.getMessage() + ")");
                 return null;
             } finally {
                 if (conn != null) {

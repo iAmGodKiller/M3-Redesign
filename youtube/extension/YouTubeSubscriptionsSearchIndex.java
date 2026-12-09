@@ -5,10 +5,11 @@ import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
-import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+
+import app.morphe.extension.shared.Logger;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -38,7 +39,6 @@ import java.util.concurrent.Executors;
  */
 final class YouTubeSubscriptionsSearchIndex {
 
-    private static final String TAG = "MorpheSubsSearch";
     private static final String PREFS_NAME = "morphe_yt_subs_search_index";
     private static final String KEY_CHANNELS_JSON = "channels_v1";
     private static final String KEY_VIDEOS_JSON = "videos_v1";
@@ -384,7 +384,7 @@ final class YouTubeSubscriptionsSearchIndex {
                     SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                     prefs.edit().clear().apply();
                 } catch (RuntimeException e) {
-                    Log.w(TAG, "Failed to clear Subscriptions search index", e);
+                    Logger.printException(() -> "Failed to clear Subscriptions search index", e);
                 }
             });
         }
@@ -1595,7 +1595,7 @@ final class YouTubeSubscriptionsSearchIndex {
                 }
             }
         } catch (JSONException | RuntimeException e) {
-            Log.w(TAG, "Failed to load Subscriptions search index", e);
+            Logger.printException(() -> "Failed to load Subscriptions search index", e);
         }
     }
 
@@ -1663,7 +1663,7 @@ final class YouTubeSubscriptionsSearchIndex {
                     .putString(KEY_RECENT_QUERIES_JSON, recentArr.toString())
                     .apply();
         } catch (JSONException | RuntimeException e) {
-            Log.w(TAG, "Failed to persist Subscriptions search index", e);
+            Logger.printException(() -> "Failed to persist Subscriptions search index", e);
         }
     }
 }

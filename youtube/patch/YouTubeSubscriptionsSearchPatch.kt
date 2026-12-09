@@ -342,12 +342,23 @@ val subscriptionsTabSearchPatch = patch(
     extendWith("extensions/ytfullscreen.mpe")
 
     execute {
+        registerYouTubeAddonPreference(
+            targetScreenKey = "morphe_feed_screen",
+            preferenceKey = "morphe_yt_subs_search_entry",
+            title = "Subscriptions tab search"
+        )
         val iconFile = resourceFile(SUBS_SEARCH_DRAWABLE_PATH)
         iconFile.parentFile?.mkdirs()
         iconFile.writeText(SUBS_SEARCH_ICON_VECTOR_XML)
     }
 
     finalize {
+        injectYouTubeAddonPreferenceIntoPrefs(
+            targetScreenKeys = arrayOf("morphe_feed_screen", "morphe_general_screen"),
+            preferenceKey = "morphe_yt_subs_search_entry",
+            title = "Subscriptions tab search"
+        )
+
         // 1. Register MainActivity lifecycle tracking.
         YtFullscreenMainActivityOnCreateFingerprint.clearMatch()
         YtFullscreenMainActivityOnCreateFingerprint.method.addInstruction(

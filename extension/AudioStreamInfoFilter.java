@@ -29,6 +29,10 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.settings.BooleanSetting;
+import app.morphe.extension.shared.settings.IntegerSetting;
+import app.morphe.extension.shared.settings.Setting;
+import app.morphe.extension.shared.settings.StringSetting;
 
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
@@ -61,6 +65,31 @@ public final class AudioStreamInfoFilter {
         @Nullable
         byte[] patch_audioStreamInfoGetProtoBytes();
     }
+
+    // Exportable Morphe Settings (placed in Morphe -> Player -> Audio stream info)
+    public static final BooleanSetting ENABLED =
+            new BooleanSetting("morphe_music_audio_stream_info_enabled", true, false);
+    public static final BooleanSetting SHOW_CODEC =
+            new BooleanSetting("morphe_music_audio_info_show_codec", true, false, Setting.parent(ENABLED));
+    public static final BooleanSetting SHOW_BITRATE =
+            new BooleanSetting("morphe_music_audio_info_show_bitrate", true, false, Setting.parent(ENABLED));
+    public static final BooleanSetting SHOW_SAMPLE_RATE =
+            new BooleanSetting("morphe_music_audio_info_show_sample_rate", true, false, Setting.parent(ENABLED));
+    public static final BooleanSetting SHOW_CHANNELS =
+            new BooleanSetting("morphe_music_audio_info_show_channels", true, false, Setting.parent(ENABLED));
+    public static final BooleanSetting SHOW_STEREO_LABEL =
+            new BooleanSetting("morphe_music_audio_info_show_stereo", false, false,
+                    Setting.parentsAll(ENABLED, SHOW_CHANNELS));
+    public static final BooleanSetting UPPERCASE_TEXT =
+            new BooleanSetting("morphe_music_audio_info_uppercase", false, false, Setting.parent(ENABLED));
+    public static final StringSetting SEPARATOR_STYLE =
+            new StringSetting("morphe_music_audio_info_separator", "DOT", false, Setting.parent(ENABLED));
+    public static final IntegerSetting TEXT_SIZE_SP =
+            new IntegerSetting("morphe_music_audio_info_text_size_sp", 12, false, Setting.parent(ENABLED));
+    public static final IntegerSetting TEXT_OPACITY_PCT =
+            new IntegerSetting("morphe_music_audio_info_opacity_pct", 78, false, Setting.parent(ENABLED));
+    public static final IntegerSetting TOP_MARGIN_DP =
+            new IntegerSetting("morphe_music_audio_info_top_margin_dp", 3, false, Setting.parent(ENABLED));
 
     private static final String INFO_VIEW_TAG = "morphe_audio_stream_info";
     private static final int MAX_TREE_DEPTH = 20;
@@ -129,6 +158,7 @@ public final class AudioStreamInfoFilter {
      * Called when YouTube Music builds its player/miniplayer UI.
      */
     public static void onAttach(@Nullable View anchorView) {
+        if (!ENABLED.get()) return;
         if (anchorView == null) return;
         try {
             ensureIdsResolved(anchorView.getContext());
@@ -144,10 +174,10 @@ public final class AudioStreamInfoFilter {
 
     /**
      * Called with the active playing FormatStreamModel (e.g. from QoE "afmt" / playback format
-     * switch events). Reads the embedded FormatStream protobuf wire fields directly so it stays
-     * immune to R8 field/method renaming.
+     * switch events).
      */
     public static void onActiveFormatStreamModel(@Nullable Object formatStreamModel) {
+        if (!ENABLED.get()) return;
         if (formatStreamModel == null) return;
         try {
             ParsedStream parsed = extractFromFormatStreamModel(formatStreamModel);
@@ -166,10 +196,10 @@ public final class AudioStreamInfoFilter {
 
     /**
      * Called with ExoPlayer / Media3's active audio Format object right when an audio decoder
-     * (MediaCodecAudioRenderer or LibopusAudioRenderer / DecoderAudioRenderer) initializes for
-     * the stream actually being played.
+     * initializes for the stream actually being played.
      */
     public static void onExoAudioFormat(@Nullable Object exoFormat) {
+        if (!ENABLED.get()) return;
         if (exoFormat == null) return;
         try {
             String str = exoFormat.toString();
@@ -190,10 +220,9 @@ public final class AudioStreamInfoFilter {
 
     /**
      * Called right before android.media.MediaCodec.configure(MediaFormat, ...).
-     * Captures exact codec/profile, sample rate, channel count, and bitrate (when present)
-     * for every hardware/MediaCodec audio stream.
      */
     public static void onMediaCodecConfigure(@Nullable MediaFormat mediaFormat) {
+        if (!ENABLED.get()) return;
         if (mediaFormat == null) return;
         try {
             String mime = mediaFormat.containsKey(MediaFormat.KEY_MIME)
@@ -226,10 +255,9 @@ public final class AudioStreamInfoFilter {
 
     /**
      * Called right before android.media.AudioTrack.play().
-     * Always captures the exact live PCM sample rate and channel count actually playing on
-     * hardware (including software libopus streams that bypass MediaCodec).
      */
     public static void onAudioTrackPlay(@Nullable AudioTrack audioTrack) {
+        if (!ENABLED.get()) return;
         if (audioTrack == null) return;
         try {
             int sampleRate = audioTrack.getSampleRate();
@@ -256,6 +284,28 @@ public final class AudioStreamInfoFilter {
         } catch (Exception ex) {
             Logger.printException(() -> "onAudioTrackPlay failure", ex);
         }
+    }
+
+    public static void refreshFromSettings() {
+        synchronized (STATE_LOCK) {
+            lastFormattedLine = buildDisplayLineLocked();
+        }
+        postUiRefresh();
+    }
+
+    public static void resetSettings() {
+        ENABLED.save(ENABLED.defaultValue);
+        SHOW_CODEC.save(SHOW_CODEC.defaultValue);
+        SHOW_BITRATE.save(SHOW_BITRATE.defaultValue);
+        SHOW_SAMPLE_RATE.save(SHOW_SAMPLE_RATE.defaultValue);
+        SHOW_CHANNELS.save(SHOW_CHANNELS.defaultValue);
+        SHOW_STEREO_LABEL.save(SHOW_STEREO_LABEL.defaultValue);
+        UPPERCASE_TEXT.save(UPPERCASE_TEXT.defaultValue);
+        SEPARATOR_STYLE.save(SEPARATOR_STYLE.defaultValue);
+        TEXT_SIZE_SP.save(TEXT_SIZE_SP.defaultValue);
+        TEXT_OPACITY_PCT.save(TEXT_OPACITY_PCT.defaultValue);
+        TOP_MARGIN_DP.save(TOP_MARGIN_DP.defaultValue);
+        refreshFromSettings();
     }
 
     // =========================================================================
@@ -398,33 +448,49 @@ public final class AudioStreamInfoFilter {
         return "AAC".equals(existing) && candidate.contains("AAC") && !candidate.equals("AAC");
     }
 
+    private static String resolveSeparator() {
+        String style = SEPARATOR_STYLE.get();
+        if ("PIPE".equals(style)) return " | ";
+        if ("BULLET".equals(style)) return " \u2022 ";
+        if ("SLASH".equals(style)) return " / ";
+        if ("SPACE".equals(style)) return "  ";
+        return " \u00B7 ";
+    }
+
     private static String buildDisplayLineLocked() {
-        StringBuilder sb = new StringBuilder(40);
-        if (!TextUtils.isEmpty(currentCodec)) {
+        String sep = resolveSeparator();
+        StringBuilder sb = new StringBuilder(48);
+        if (SHOW_CODEC.get() && !TextUtils.isEmpty(currentCodec)) {
             sb.append(currentCodec);
         }
-        if (currentBitrateBps >= MIN_VALID_BITRATE_BPS) {
+        if (SHOW_BITRATE.get() && currentBitrateBps >= MIN_VALID_BITRATE_BPS) {
             int kbps = Math.round(currentBitrateBps / 1000f);
             if (kbps > 0) {
-                if (sb.length() > 0) sb.append(" · ");
+                if (sb.length() > 0) sb.append(sep);
                 sb.append(kbps).append(" kbps");
             }
         }
-        if (currentSampleRateHz >= MIN_VALID_SAMPLE_RATE_HZ) {
-            if (sb.length() > 0) sb.append(" · ");
+        if (SHOW_SAMPLE_RATE.get() && currentSampleRateHz >= MIN_VALID_SAMPLE_RATE_HZ) {
+            if (sb.length() > 0) sb.append(sep);
             sb.append(formatSampleRate(currentSampleRateHz));
         }
-        if (currentChannels == 1) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append("Mono");
-        } else if (currentChannels == 6) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append("5.1");
-        } else if (currentChannels == 8) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append("7.1");
+        if (SHOW_CHANNELS.get()) {
+            if (currentChannels == 1) {
+                if (sb.length() > 0) sb.append(sep);
+                sb.append("Mono");
+            } else if (currentChannels == 2 && SHOW_STEREO_LABEL.get()) {
+                if (sb.length() > 0) sb.append(sep);
+                sb.append("Stereo");
+            } else if (currentChannels == 6) {
+                if (sb.length() > 0) sb.append(sep);
+                sb.append("5.1");
+            } else if (currentChannels == 8) {
+                if (sb.length() > 0) sb.append(sep);
+                sb.append("7.1");
+            }
         }
-        return sb.toString();
+        String result = sb.toString();
+        return UPPERCASE_TEXT.get() ? result.toUpperCase(Locale.US) : result;
     }
 
     private static String formatSampleRate(int hz) {
@@ -902,7 +968,16 @@ public final class AudioStreamInfoFilter {
     private static void syncPlayerStreamInfoUi(View decorView) {
         if (!decorView.isAttachedToWindow()) return;
         View playerPage = (playerPageId != 0) ? decorView.findViewById(playerPageId) : null;
-        if (!(playerPage instanceof ViewGroup playerRoot) || !playerRoot.isShown()) return;
+        if (!(playerPage instanceof ViewGroup playerRoot)) return;
+
+        if (!ENABLED.get()) {
+            TextView existing = getAttachedInfoView(playerRoot);
+            if (existing != null && existing.getVisibility() != View.GONE) {
+                existing.setVisibility(View.GONE);
+            }
+            return;
+        }
+        if (!playerRoot.isShown()) return;
 
         View miniPlayer = (miniPlayerId != 0) ? playerRoot.findViewById(miniPlayerId) : null;
         View pivotBar = (pivotBarId != 0) ? decorView.findViewById(pivotBarId) : null;
@@ -916,14 +991,31 @@ public final class AudioStreamInfoFilter {
         }
         if (infoTv == null) return;
 
-        // Sync color with Now Playing subtitle/title so it blends naturally with every theme & album palette
+        // Apply live text size & top margin from user settings
+        float targetSp = Math.max(9, Math.min(18, TEXT_SIZE_SP.get()));
+        float targetPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, targetSp, infoTv.getResources().getDisplayMetrics()
+        );
+        if (Math.abs(infoTv.getTextSize() - targetPx) > 0.5f) {
+            infoTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp);
+        }
+        int targetMarginPx = Math.round(dpToPx(Math.max(0, Math.min(12, TOP_MARGIN_DP.get()))));
+        if (infoTv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp
+                && mlp.topMargin != targetMarginPx
+                && !overlayAnchorByInfoView.containsKey(infoTv)) {
+            mlp.topMargin = targetMarginPx;
+            infoTv.setLayoutParams(mlp);
+        }
+
+        // Sync color and opacity with Now Playing subtitle/title
+        float opacityScale = Math.max(35, Math.min(100, TEXT_OPACITY_PCT.get())) / 100f;
         WeakReference<TextView> colorRef = colorRefByInfoView.get(infoTv);
         TextView refTv = (colorRef != null) ? colorRef.get() : null;
         if (refTv != null && refTv.isAttachedToWindow()) {
             int baseColor = refTv.getCurrentTextColor();
-            int alpha = Math.round(Color.alpha(baseColor) * SUBTITLE_ALPHA_SCALE);
+            int alpha = Math.round(Color.alpha(baseColor) * opacityScale);
             int targetColor = Color.argb(
-                    Math.max(MIN_SUBTITLE_ALPHA, Math.min(MAX_SUBTITLE_ALPHA, alpha)),
+                    Math.max(75, Math.min(255, alpha)),
                     Color.red(baseColor),
                     Color.green(baseColor),
                     Color.blue(baseColor)
@@ -947,7 +1039,6 @@ public final class AudioStreamInfoFilter {
             }
         }
 
-        // Keep overlay fallback aligned if attached to a non-LinearLayout/non-RelativeLayout container
         WeakReference<TextView> overlayAnchorRef = overlayAnchorByInfoView.get(infoTv);
         TextView overlayAnchor = (overlayAnchorRef != null) ? overlayAnchorRef.get() : null;
         if (overlayAnchor != null && overlayAnchor.isAttachedToWindow()) {

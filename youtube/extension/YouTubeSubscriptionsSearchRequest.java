@@ -1,10 +1,11 @@
 package app.morphe.extension.youtube.patches.fullscreen;
 
 import android.os.Build;
-import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+
+import app.morphe.extension.shared.Logger;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -38,12 +39,11 @@ import java.util.function.BooleanSupplier;
  */
 final class YouTubeSubscriptionsSearchRequest {
 
-    private static final String TAG = "MorpheSubsSearch";
     private static final String BROWSE_ENDPOINT =
             "https://youtubei.googleapis.com/youtubei/v1/browse?prettyPrint=false";
     private static final int CLIENT_ID = 3;
     private static final String CLIENT_NAME = "ANDROID";
-    private static final String CLIENT_VERSION = "20.26.46";
+    private static final String CLIENT_VERSION = "21.49.124";
     private static final String PACKAGE_NAME = "com.google.android.youtube";
 
     private static final String BROWSE_ID_SUBSCRIPTIONS = "FEsubscriptions";
@@ -51,9 +51,11 @@ final class YouTubeSubscriptionsSearchRequest {
 
     private static final int CONNECTION_TIMEOUT_MS = 10_000;
     private static final int READ_TIMEOUT_MS = 12_000;
-    private static final int MAX_VIDEO_PAGES = 15;
-    private static final int MAX_CHANNEL_PAGES = 10;
     private static final long CACHE_MILLISECONDS = 5 * 60 * 1000L;
+
+    private static int resolveMaxPages() {
+        return Math.max(2, Math.min(15, YouTubeAddonSettings.SUBS_SEARCH_MAX_PAGES.get()));
+    }
 
     private static final ExecutorService SEARCH_EXECUTOR = Executors.newCachedThreadPool();
 
@@ -192,7 +194,10 @@ final class YouTubeSubscriptionsSearchRequest {
                 boolean firstPageOk = false;
                 boolean complete = true;
 
-                for (int page = 0; page < MAX_VIDEO_PAGES; page++) {
+                final int maxPages = resolveMaxPages();
+                final boolean includeShorts = YouTubeAddonSettings.SUBS_SEARCH_INCLUDE_SHORTS.get();
+
+                for (int page = 0; page < maxPages; page++) {
                     if (isCancelled.getAsBoolean()) {
                         return;
                     }
@@ -218,7 +223,8 @@ final class YouTubeSubscriptionsSearchRequest {
                         VideoResult v = pageVideos.get(i);
                         if (!allById.containsKey(v.videoId)) {
                             allById.put(v.videoId, v);
-                            if (matchesAllWords(v.searchText, queryWords)) {
+                            if ((includeShorts || !v.isShorts)
+                                    && matchesAllWords(v.searchText, queryWords)) {
                                 streamedMatches.add(v);
                                 addedMatchOnPage = true;
                             }
@@ -271,7 +277,7 @@ final class YouTubeSubscriptionsSearchRequest {
 
                 callback.onVideos(streamedMatches, true);
             } catch (RuntimeException e) {
-                Log.e(TAG, "Subscriptions video search failure", e);
+                Logger.printException(() -> "Subscriptions video search failure", e);
                 callback.onVideos(null, true);
             }
         });
@@ -316,7 +322,8 @@ final class YouTubeSubscriptionsSearchRequest {
                 String continuation = null;
                 boolean firstPageOk = false;
 
-                for (int page = 0; page < MAX_CHANNEL_PAGES; page++) {
+                final int maxChannelPages = resolveMaxPages();
+                for (int page = 0; page < maxChannelPages; page++) {
                     if (isCancelled.getAsBoolean()) {
                         return;
                     }
@@ -391,7 +398,7 @@ final class YouTubeSubscriptionsSearchRequest {
 
                 callback.onChannels(streamedMatches, true);
             } catch (RuntimeException e) {
-                Log.e(TAG, "Subscriptions channel search failure", e);
+                Logger.printException(() -> "Subscriptions channel search failure", e);
                 callback.onChannels(null, true);
             }
         });
@@ -452,9 +459,13 @@ final class YouTubeSubscriptionsSearchRequest {
     }
 
     private static List<VideoResult> filterVideos(List<VideoResult> videos, List<String> words) {
+        boolean includeShorts = YouTubeAddonSettings.SUBS_SEARCH_INCLUDE_SHORTS.get();
         List<VideoResult> out = new ArrayList<>();
         for (int i = 0; i < videos.size(); i++) {
             VideoResult v = videos.get(i);
+            if (!includeShorts && v.isShorts) {
+                continue;
+            }
             if (matchesAllWords(v.searchText, words)) {
                 out.add(v);
             }
@@ -477,12 +488,13 @@ final class YouTubeSubscriptionsSearchRequest {
             @NonNull YouTubeSubscriptionsSearchIndex index,
             @NonNull List<String> words
     ) {
+        boolean includeShorts = YouTubeAddonSettings.SUBS_SEARCH_INCLUDE_SHORTS.get();
         YouTubeSubscriptionsSearchIndex.SearchSnapshot snap =
                 index.search("", YouTubeSubscriptionsSearchIndex.FILTER_VIDEOS);
         List<VideoResult> out = new ArrayList<>();
         for (int i = 0; i < snap.items.size(); i++) {
             YouTubeSubscriptionsSearchIndex.VideoEntry v = snap.items.get(i).video;
-            if (v == null) {
+            if (v == null || (!includeShorts && v.isShorts)) {
                 continue;
             }
             StringBuilder meta = new StringBuilder();
@@ -567,7 +579,7 @@ final class YouTubeSubscriptionsSearchRequest {
 
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
-                Log.w(TAG, "InnerTube browse returned HTTP " + code);
+                Logger.printDebug(() -> "InnerTube browse returned HTTP " + code);
                 return null;
             }
 
@@ -582,7 +594,7 @@ final class YouTubeSubscriptionsSearchRequest {
             }
             return new JSONObject(sb.toString());
         } catch (IOException | JSONException | RuntimeException e) {
-            Log.w(TAG, "InnerTube browse request failed", e);
+            Logger.printException(() -> "InnerTube browse request failed", e);
             return null;
         } finally {
             if (conn != null) {
@@ -598,7 +610,7 @@ final class YouTubeSubscriptionsSearchRequest {
             body.put("browseId", browseId);
             return body.toString().getBytes(StandardCharsets.UTF_8);
         } catch (JSONException e) {
-            Log.e(TAG, "Failed building browse request JSON", e);
+            Logger.printException(() -> "Failed building browse request JSON", e);
             return new byte[0];
         }
     }
@@ -610,7 +622,7 @@ final class YouTubeSubscriptionsSearchRequest {
             body.put("continuation", continuation);
             return body.toString().getBytes(StandardCharsets.UTF_8);
         } catch (JSONException e) {
-            Log.e(TAG, "Failed building continuation JSON", e);
+            Logger.printException(() -> "Failed building continuation JSON", e);
             return new byte[0];
         }
     }

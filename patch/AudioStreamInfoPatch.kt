@@ -100,7 +100,22 @@ val audioStreamInfoPatch = patch(
     compatibleWith(COMPATIBILITY_YOUTUBE_MUSIC_ANY)
     extendWith("extensions/m3navigation.mpe")
 
+    execute {
+        registerMusicAddonPreference(
+            targetScreenKey = "morphe_player_screen",
+            preferenceKey = "morphe_music_audio_stream_info_entry",
+            title = "Audio stream info"
+        )
+    }
+
     finalize {
+        injectMusicAddonPreferenceIntoPrefs(
+            targetScreenKeys = listOf("morphe_player_screen"),
+            fallbackToken = "player",
+            preferenceKey = "morphe_music_audio_stream_info_entry",
+            title = "Audio stream info"
+        )
+
         // Attach player UI controller
         hookMusicPlayerAttach(AUDIO_STREAM_INFO_CLASS, "onAttach")
 
