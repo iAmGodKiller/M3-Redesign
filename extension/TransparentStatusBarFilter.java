@@ -35,6 +35,8 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
+import app.morphe.extension.shared.Logger;
+
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -63,7 +65,7 @@ import java.util.WeakHashMap;
  *   - System roots & full-screen browse containers stay at y = 0 (paddingTop = 0, bottom/IME
  *     insets preserved) and forward real statusBars.top to children.
  *   - Exactly ONE top bar (Toolbar / Search header / AppBar child) applies 1x statusBarH and
- *     consumes statusBars.top for its descendants — making stacked 2x/3x Search gaps and IME
+ *     consumes statusBars.top for its descendants -- making stacked 2x/3x Search gaps and IME
  *     animation pop-in/pop-out mathematically impossible.
  *   - WatchWhileLayout, player_page (Now Playing / Lyrics / Up Next), and pivot_bar are never
  *     stripped and keep their exact native WindowInsets.
@@ -184,7 +186,9 @@ public final class TransparentStatusBarFilter {
             ensureIdsResolved(activity);
             trackedMusicActivityRef = new WeakReference<>(activity);
             registerActivityLifecycle(activity);
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "onMusicActivityCreated failure", ex);
+        }
     }
 
     /**
@@ -204,7 +208,9 @@ public final class TransparentStatusBarFilter {
             if (decor != null) {
                 getDecorState(decor).layoutDirty = true;
             }
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "onAttach failure", ex);
+        }
     }
 
     /**
@@ -218,7 +224,9 @@ public final class TransparentStatusBarFilter {
             } else {
                 window.setStatusBarColor(color);
             }
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "setStatusBarColor failure", ex);
+        }
     }
 
     /**
@@ -234,7 +242,9 @@ public final class TransparentStatusBarFilter {
                     Api30Helper.setDecorFitsSystemWindows(window, decorFitsSystemWindows);
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "setDecorFitsSystemWindows failure", ex);
+        }
     }
 
     /**
@@ -250,7 +260,9 @@ public final class TransparentStatusBarFilter {
                     Api29Helper.setStatusBarContrastEnforced(window, contrastEnforced);
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "setStatusBarContrastEnforced failure", ex);
+        }
     }
 
     /**
@@ -284,7 +296,8 @@ public final class TransparentStatusBarFilter {
             WrappedInsetsListener wrapped = new WrappedInsetsListener(listener);
             wrappedInsetViews.add(view);
             view.setOnApplyWindowInsetsListener(wrapped);
-        } catch (Throwable ignored) {
+        } catch (Exception ex) {
+            Logger.printException(() -> "setOnApplyWindowInsetsListener failure", ex);
             view.setOnApplyWindowInsetsListener(listener);
         }
     }
@@ -397,7 +410,9 @@ public final class TransparentStatusBarFilter {
                 browseContainerIds = trimmed;
             }
             idsResolved = true;
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "ensureIdsResolved failure", ex);
+        }
     }
 
     private static void registerActivityLifecycle(Activity activity) {
@@ -417,7 +432,9 @@ public final class TransparentStatusBarFilter {
                         if (!isMusicActivityClass(act)) return;
                         // Never touch getDecorView() inside onActivityCreated (runs during super.onCreate)
                         trackedMusicActivityRef = new WeakReference<>(act);
-                    } catch (Throwable ignored) {}
+                    } catch (Exception ex) {
+                        Logger.printException(() -> "onActivityCreated failure", ex);
+                    }
                 }
 
                 @Override
@@ -427,7 +444,9 @@ public final class TransparentStatusBarFilter {
                         if (!isMusicActivityClass(act)) return;
                         trackMusicActivity(act);
                         attachToActivity(act);
-                    } catch (Throwable ignored) {}
+                    } catch (Exception ex) {
+                        Logger.printException(() -> "onActivityStarted failure", ex);
+                    }
                 }
 
                 @Override
@@ -443,7 +462,9 @@ public final class TransparentStatusBarFilter {
                             configureEdgeToEdgeWindow(w, decor);
                             getDecorState(decor).layoutDirty = true;
                         }
-                    } catch (Throwable ignored) {}
+                    } catch (Exception ex) {
+                        Logger.printException(() -> "onActivityResumed failure", ex);
+                    }
                 }
 
                 @Override
@@ -468,7 +489,9 @@ public final class TransparentStatusBarFilter {
                     }
                 }
             });
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "registerActivityLifecycle failure", ex);
+        }
     }
 
     private static DecorState getDecorState(View decorView) {
@@ -485,7 +508,7 @@ public final class TransparentStatusBarFilter {
         if (isNonMainActivity(activity)) return;
         Window window = activity.getWindow();
         if (window == null || window.isFloating()) return;
-        final View decorView = window.getDecorView();
+        View decorView = window.getDecorView();
         if (decorView == null) return;
 
         ensureIdsResolved(activity);
@@ -500,9 +523,9 @@ public final class TransparentStatusBarFilter {
             return;
         }
 
-        final WeakReference<Activity> actRef = new WeakReference<>(activity);
-        final WeakReference<Window> winRef = new WeakReference<>(window);
-        final DecorState state = getDecorState(decorView);
+        WeakReference<Activity> actRef = new WeakReference<>(activity);
+        WeakReference<Window> winRef = new WeakReference<>(window);
+        DecorState state = getDecorState(decorView);
 
         // O(1) dirty flag whenever layout changes (fragment push/pop, Search open, rotation, IME)
         decorView.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
@@ -520,7 +543,9 @@ public final class TransparentStatusBarFilter {
                 configureEdgeToEdgeWindow(win, decorView);
                 suppressDecorStatusBarOverlays(decorView);
                 state.layoutDirty = true;
-            } catch (Throwable ignored) {}
+            } catch (Exception ex) {
+                Logger.printException(() -> "onWindowFocusChanged failure", ex);
+            }
         });
 
         // Pre-draw invariant guard: runs BEFORE any frame is drawn to screen.
@@ -549,7 +574,8 @@ public final class TransparentStatusBarFilter {
                     return false;
                 }
                 state.consecutivePreDrawSkips = 0;
-            } catch (Throwable ignored) {
+            } catch (Exception ex) {
+                Logger.printException(() -> "onPreDraw failure", ex);
                 state.consecutivePreDrawSkips = 0;
             }
             return true;
@@ -568,7 +594,9 @@ public final class TransparentStatusBarFilter {
                     decorView.requestApplyInsets();
                 }
                 state.layoutDirty = true;
-            } catch (Throwable ignored) {}
+            } catch (Exception ex) {
+                Logger.printException(() -> "attachToActivity post failure", ex);
+            }
         });
     }
 
@@ -621,7 +649,9 @@ public final class TransparentStatusBarFilter {
                     decorView.setSystemUiVisibility(want);
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "configureEdgeToEdgeWindow failure", ex);
+        }
     }
 
     // =========================================================================
@@ -643,7 +673,8 @@ public final class TransparentStatusBarFilter {
                     return delegate.onApplyWindowInsets(v, insets);
                 }
                 return handleWrappedInsets(v, insets, delegate);
-            } catch (Throwable ignored) {
+            } catch (Exception ex) {
+                Logger.printException(() -> "WrappedInsetsListener.onApplyWindowInsets failure", ex);
                 return delegate.onApplyWindowInsets(v, insets);
             }
         }
@@ -669,7 +700,8 @@ public final class TransparentStatusBarFilter {
                 WindowInsets res = v.onApplyWindowInsets(stripTopInset(insets));
                 zeroTopInsetOnView(v, topInset);
                 return restoreTopInset(res, insets);
-            } catch (Throwable ignored) {
+            } catch (Exception ex) {
+                Logger.printException(() -> "ZeroTopPassThroughListener.onApplyWindowInsets failure", ex);
                 return insets;
             } finally {
                 activePassThroughViews.remove(v);
@@ -778,8 +810,8 @@ public final class TransparentStatusBarFilter {
         //      Strip top inset from AppBarLayout itself so AppBarLayout.mLastInsets.top == 0,
         //      mStatusBarForeground is never drawn, and totalScrollRange includes the full status bar
         //      height (allowing #app:id/browse_content to grow to full screenH and scroll to y = 0).
-        //      Transfer exactly 1x statusBarH onto the first visible child (#app:id/toolbar) — only if
-        //      no ancestor already offsets AppBarLayout — and consume top for descendants.
+        //      Transfer exactly 1x statusBarH onto the first visible child (#app:id/toolbar) -- only if
+        //      no ancestor already offsets AppBarLayout -- and consume top for descendants.
         //    - CollapsingToolbarLayout AppBarLayout (Liked Songs / Podcast / Detail collapsing headers):
         //      Keep AppBarLayout itself at y = 0 with mLastInsets.top == 0 (never convert topMargin into
         //      AppBarLayout paddingTop, which would push CollapsingToolbarLayout's backdrop down and
@@ -1357,7 +1389,7 @@ public final class TransparentStatusBarFilter {
         }
 
         // 1b. Full-width header / playlist blurred backdrop ImageView or container starting at
-        //     y ≈ statusBarH (height can be < 45% of screenH, e.g. 1050px on 2340px screens!).
+        //     y ~ statusBarH (height can be < 45% of screenH, e.g. 1050px on 2340px screens!).
         //     Pull it cleanly to y = 0 so blurred artwork bleeds behind the transparent status bar.
         if (view != decorView && view.isShown()
                 && isBackdropLikeView(view, resName, screenW, statusBarH, true)) {
@@ -1617,7 +1649,7 @@ public final class TransparentStatusBarFilter {
      * Toolbar and chip header should be completely transparent over the backdrop and scrolling feed.
      * Returns false for detail sub-pages (Playlists, Albums, Podcasts, Artists) so their pinned
      * Toolbar keeps its native scroll-fade background when scrolled over track lists.
-     * Uses zero R8-obfuscated reflection — inspects only standard Android/XML view types & IDs.
+     * Uses zero R8-obfuscated reflection -- inspects only standard Android/XML view types & IDs.
      */
     private static boolean isMainBrowseAppBar(ViewGroup appBar) {
         if (hasDirectCollapsingToolbarChild(appBar)) return false;
@@ -2847,7 +2879,9 @@ public final class TransparentStatusBarFilter {
                     if (methods.setLiftOnScroll != null) methods.setLiftOnScroll.invoke(view, Boolean.FALSE);
                     if (methods.setLifted != null) methods.setLifted.invoke(view, Boolean.FALSE);
                 }
-            } catch (Throwable ignored) {}
+            } catch (Exception ex) {
+                Logger.printException(() -> "clearCanvasStatusBarScrims failure", ex);
+            }
         }
 
         if (isSubclassOf(cls, "CoordinatorLayout")) {
@@ -2886,7 +2920,9 @@ public final class TransparentStatusBarFilter {
                     break;
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "nullDeclaredDrawableFields failure", ex);
+        }
     }
 
     private static boolean isVerticalScrollableView(View view) {
@@ -2949,7 +2985,11 @@ public final class TransparentStatusBarFilter {
     private static Method findPublicMethod(Class<?> cls, String name, Class<?> paramType) {
         try {
             return cls.getMethod(name, paramType);
-        } catch (Throwable ignored) {
+        } catch (NoSuchMethodException ex) {
+            Logger.printDebug(() -> "Optional scrim method not present: " + cls.getName() + "#" + name);
+            return null;
+        } catch (Exception ex) {
+            Logger.printException(() -> "findPublicMethod failure: " + cls.getName() + "#" + name, ex);
             return null;
         }
     }
@@ -3022,7 +3062,9 @@ public final class TransparentStatusBarFilter {
             Resources res = decorView.getResources();
             int resId = res.getIdentifier("status_bar_height", "dimen", "android");
             if (resId > 0) return res.getDimensionPixelSize(resId);
-        } catch (Throwable ignored) {}
+        } catch (Exception ex) {
+            Logger.printException(() -> "resolveLiveStatusBarHeight failure", ex);
+        }
         return Math.round(dpToPx(24f));
     }
 
@@ -3035,7 +3077,11 @@ public final class TransparentStatusBarFilter {
         String resolved = "";
         try {
             resolved = view.getResources().getResourceEntryName(id).toLowerCase(Locale.US);
-        } catch (Throwable ignored) {}
+        } catch (Resources.NotFoundException ex) {
+            Logger.printDebug(() -> "No resource entry name for view id: " + id);
+        } catch (Exception ex) {
+            Logger.printException(() -> "getEntryNameLower failure", ex);
+        }
         if (entryNameByIdCache.size() < MAX_ENTRY_NAME_CACHE) {
             entryNameByIdCache.put(id, resolved);
         }

@@ -2,7 +2,6 @@ package app.morphe.patches.music.layout.miniplayer.m3navigation
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
-import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.classDefBy
@@ -33,28 +32,19 @@ private object MusicActivityOnCreateFingerprint : Fingerprint(
 private object WindowSetStatusBarColorFingerprint : Fingerprint(
     filters = listOf(
         methodCall(smali = "Landroid/view/Window;->setStatusBarColor(I)V")
-    ),
-    custom = { _, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/")
-    }
+    )
 )
 
 private object WindowSetDecorFitsSystemWindowsFingerprint : Fingerprint(
     filters = listOf(
         methodCall(smali = "Landroid/view/Window;->setDecorFitsSystemWindows(Z)V")
-    ),
-    custom = { _, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/")
-    }
+    )
 )
 
 private object WindowSetStatusBarContrastEnforcedFingerprint : Fingerprint(
     filters = listOf(
         methodCall(smali = "Landroid/view/Window;->setStatusBarContrastEnforced(Z)V")
-    ),
-    custom = { _, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/")
-    }
+    )
 )
 
 private object ViewSetOnApplyWindowInsetsListenerFingerprint : Fingerprint(
@@ -64,10 +54,7 @@ private object ViewSetOnApplyWindowInsetsListenerFingerprint : Fingerprint(
             returnType = "V",
             parameters = listOf(ON_APPLY_WINDOW_INSETS_LISTENER_TYPE)
         )
-    ),
-    custom = { _, classDef ->
-        !classDef.type.startsWith("Lapp/morphe/")
-    }
+    )
 )
 
 private fun isKnownFrameworkViewClass(type: String): Boolean =
@@ -92,7 +79,7 @@ private fun isViewSubclass(definingClass: String, cache: HashMap<String, Boolean
             result = true
             break
         }
-        if (current == "Ljava/lang/Object;") {
+        if (current == "Ljava/lang/Object;" || isFrameworkType(current)) {
             result = false
             break
         }
@@ -114,11 +101,12 @@ private fun redirectVirtualOneArgCall(
     requireViewSubclass: Boolean = false
 ) {
     fingerprint.clearMatch()
-    val matches = runCatching { fingerprint.matchAll() }.getOrNull() ?: return
+    val matches = fingerprint.matchAll()
     val visited = HashSet<String>(matches.size * 2)
     val viewSubclassCache = HashMap<String, Boolean>(64)
 
     for (match in matches) {
+        if (match.originalClassDef.type.startsWith("Lapp/morphe/")) continue
         val method = match.method
         val key = "${method.definingClass}->${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
         if (!visited.add(key)) continue
@@ -171,26 +159,14 @@ val transparentStatusBarPatch = patch(
         // 1. Hook MusicActivity.onCreate (only registers ActivityLifecycleCallbacks & tracks the
         //    Activity without touching Window/DecorView synchronously before super.onCreate).
         MusicActivityOnCreateFingerprint.clearMatch()
-        MusicActivityOnCreateFingerprint.matchOrNull()?.method?.addInstruction(
+        MusicActivityOnCreateFingerprint.method.addInstruction(
             0,
             "invoke-static/range { p0 .. p0 }, " +
                 "$TRANSPARENT_STATUS_BAR_CLASS->onMusicActivityCreated(Landroid/app/Activity;)V"
         )
 
         // 2. Keep MusicPlayerAttachFingerprint as a guaranteed fallback and view-tree-ready hook.
-        MusicPlayerAttachFingerprint.let {
-            it.clearMatch()
-            it.method.apply {
-                val findViewByIdIndex = it.instructionMatches[1].index
-                val parentViewRegister = getInstruction<FiveRegisterInstruction>(findViewByIdIndex).registerC
-
-                addInstruction(
-                    findViewByIdIndex,
-                    "invoke-static/range { v$parentViewRegister .. v$parentViewRegister }, " +
-                        "$TRANSPARENT_STATUS_BAR_CLASS->onAttach(Landroid/view/View;)V"
-                )
-            }
-        }
+        hookMusicPlayerAttach(TRANSPARENT_STATUS_BAR_CLASS, "onAttach")
 
         // 3. Intercept Window status-bar / edge-to-edge mutations directly at call sites so MusicActivity
         //    can never revert statusBarColor, statusBarContrastEnforced, or decorFitsSystemWindows.

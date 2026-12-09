@@ -23,7 +23,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.util.Base64;
-import android.util.Log;
 import android.util.TypedValue;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -38,6 +37,8 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+
+import app.morphe.extension.shared.Logger;
 
 import com.facebook.litho.ComponentHost;
 import com.facebook.litho.TextContent;
@@ -82,8 +83,6 @@ import java.util.regex.Pattern;
  */
 @SuppressWarnings("unused")
 public final class PlaylistLikeButtonFilter {
-
-    private static final String TAG = "MorphePlaylistLike";
 
     /**
      * Patch interface implemented on YouTube Music's CommandMappingFactory class.
@@ -318,7 +317,7 @@ public final class PlaylistLikeButtonFilter {
             }
             registerCommandExecutor(executor);
         } catch (Exception ex) {
-            Log.e(TAG, "onCommandExecutorCreated failure", ex);
+            Logger.printException(() -> "onCommandExecutorCreated failure", ex);
         }
     }
 
@@ -333,7 +332,7 @@ public final class PlaylistLikeButtonFilter {
             }
             registerCompositeResolver(resolver);
         } catch (Exception ex) {
-            Log.e(TAG, "onCompositeResolverCreated failure", ex);
+            Logger.printException(() -> "onCompositeResolverCreated failure", ex);
         }
     }
 
@@ -375,7 +374,7 @@ public final class PlaylistLikeButtonFilter {
             }
             inspectCommandBytes(bytes, 0);
         } catch (Exception ex) {
-            Log.e(TAG, "onCommandResolved failure", ex);
+            Logger.printException(() -> "onCommandResolved failure", ex);
         }
     }
 
@@ -420,8 +419,8 @@ public final class PlaylistLikeButtonFilter {
             return;
         }
         final int top = --bindStackDepth;
-        final TwoColumnPresenterBridge bridge = bindStackBridges[top];
-        final Object item = bindStackItems[top];
+        TwoColumnPresenterBridge bridge = bindStackBridges[top];
+        Object item = bindStackItems[top];
         bindStackBridges[top] = null;
         bindStackItems[top] = null;
         handleTwoColumnItemBound(bridge, item);
@@ -468,7 +467,7 @@ public final class PlaylistLikeButtonFilter {
                 parseTrackRowElement(bytes);
             }
         } catch (Exception ex) {
-            Log.e(TAG, "onElementParsed failure", ex);
+            Logger.printException(() -> "onElementParsed failure", ex);
         }
     }
 
@@ -482,7 +481,7 @@ public final class PlaylistLikeButtonFilter {
             }
             parseEntityMutationBytes(bytes, 0, false);
         } catch (Exception ex) {
-            Log.e(TAG, "onEntityMutationPayload failure", ex);
+            Logger.printException(() -> "onEntityMutationPayload failure", ex);
         }
     }
 
@@ -511,7 +510,7 @@ public final class PlaylistLikeButtonFilter {
             putLikeState(videoId, newState, true);
             scheduleVisibleRowRefresh();
         } catch (Exception ex) {
-            Log.e(TAG, "onLikeEndpointSent failure", ex);
+            Logger.printException(() -> "onLikeEndpointSent failure", ex);
         }
     }
 
@@ -553,7 +552,7 @@ public final class PlaylistLikeButtonFilter {
                 });
             }
         } catch (Exception ex) {
-            Log.e(TAG, "onComponentHostLayout failure", ex);
+            Logger.printException(() -> "onComponentHostLayout failure", ex);
         }
     }
 
@@ -606,7 +605,7 @@ public final class PlaylistLikeButtonFilter {
             drawStackSpecs[drawStackDepth] = spec;
             drawStackDepth++;
         } catch (Exception ex) {
-            Log.e(TAG, "onComponentHostDispatchDrawStart failure", ex);
+            Logger.printException(() -> "onComponentHostDispatchDrawStart failure", ex);
         }
     }
 
@@ -620,10 +619,10 @@ public final class PlaylistLikeButtonFilter {
         }
         while (drawStackDepth > 0 && drawStackCallDepths[drawStackDepth - 1] >= closingDepth) {
             final int top = --drawStackDepth;
-            final ComponentHost host = drawStackHosts[top];
-            final Canvas canvas = drawStackCanvases[top];
+            ComponentHost host = drawStackHosts[top];
+            Canvas canvas = drawStackCanvases[top];
             final int saveCount = drawStackSaveCounts[top];
-            final TextFadeSpec spec = drawStackSpecs[top];
+            TextFadeSpec spec = drawStackSpecs[top];
             drawStackHosts[top] = null;
             drawStackCanvases[top] = null;
             drawStackSpecs[top] = null;
@@ -652,7 +651,7 @@ public final class PlaylistLikeButtonFilter {
                 }
                 canvas.restoreToCount(saveCount);
             } catch (Exception ex) {
-                Log.e(TAG, "onComponentHostDispatchDrawEnd failure", ex);
+                Logger.printException(() -> "onComponentHostDispatchDrawEnd failure", ex);
             }
         }
     }
@@ -675,7 +674,7 @@ public final class PlaylistLikeButtonFilter {
             }
             return holder.handleTouchEvent(host, event);
         } catch (Exception ex) {
-            Log.e(TAG, "onComponentHostTouch failure", ex);
+            Logger.printException(() -> "onComponentHostTouch failure", ex);
             return false;
         }
     }
@@ -722,7 +721,7 @@ public final class PlaylistLikeButtonFilter {
             holder.boundTrack = entry;
             updateClassicRowButton(rootView, holder, false);
         } catch (Exception ex) {
-            Log.e(TAG, "handleTwoColumnItemBound failure", ex);
+            Logger.printException(() -> "handleTwoColumnItemBound failure", ex);
         }
     }
 
@@ -756,7 +755,7 @@ public final class PlaylistLikeButtonFilter {
 
         final boolean hasPlaylistSetId = scan.playlistSetVideoId != null && !scan.playlistSetVideoId.isEmpty();
         final boolean hasPlaylistId = scan.playlistId != null && !scan.playlistId.isEmpty();
-        final String playlistId = hasPlaylistId
+        String playlistId = hasPlaylistId
                 ? normalizePlaylistId(scan.playlistId)
                 : (isQueueRow ? "" : activePlaylistId);
         final boolean hasPlaylistContext = isQueueRow
@@ -833,7 +832,7 @@ public final class PlaylistLikeButtonFilter {
                             try {
                                 updateClassicRowButton(v, holder, false);
                             } catch (Exception ex) {
-                                Log.e(TAG, "ClassicRowHolder deferred attach update failure", ex);
+                                Logger.printException(() -> "ClassicRowHolder deferred attach update failure", ex);
                             }
                         }
                     });
@@ -864,7 +863,7 @@ public final class PlaylistLikeButtonFilter {
                         try {
                             updateClassicRowButton(rootView, holder, animate);
                         } catch (Exception ex) {
-                            Log.e(TAG, "ClassicRowHolder deferred layout update failure", ex);
+                            Logger.printException(() -> "ClassicRowHolder deferred layout update failure", ex);
                         }
                     }
                 });
@@ -999,8 +998,8 @@ public final class PlaylistLikeButtonFilter {
                     if ("queue_list".equals(parentView.getResources().getResourceEntryName(id))) {
                         return true;
                     }
-                } catch (Resources.NotFoundException ignored) {
-                    // Continue walking ancestors.
+                } catch (Resources.NotFoundException ex) {
+                    Logger.printDebug(() -> "No resource entry name for ancestor id: " + id);
                 }
             }
             parent = parentView.getParent();
@@ -1083,6 +1082,7 @@ public final class PlaylistLikeButtonFilter {
                     || entry.contains("menu_sheet")
                     || entry.contains("player_overlay");
         } catch (Resources.NotFoundException ex) {
+            Logger.printDebug(() -> "No resource entry name for ancestor id: " + id);
             return false;
         }
     }
@@ -1144,13 +1144,13 @@ public final class PlaylistLikeButtonFilter {
                     }
                 }
             } catch (Exception ex) {
-                Log.w(TAG, "Failed to load cached like states", ex);
+                Logger.printException(() -> "Failed to load cached like states", ex);
             }
         }
 
         if (!entityStoreSyncStarted) {
             entityStoreSyncStarted = true;
-            final Context syncContext = app;
+            Context syncContext = app;
             Thread syncThread = new Thread(() -> syncFromPersistentEntityStore(syncContext), "MorpheLikeEntitySync");
             syncThread.setDaemon(true);
             syncThread.start();
@@ -1179,7 +1179,7 @@ public final class PlaylistLikeButtonFilter {
                 scheduleVisibleRowRefresh();
             }
         } catch (Exception ex) {
-            Log.d(TAG, "PersistentEntityStore sync skipped", ex);
+            Logger.printDebug(() -> "PersistentEntityStore sync skipped: " + ex.getMessage());
         }
     }
 
@@ -1213,13 +1213,13 @@ public final class PlaylistLikeButtonFilter {
                 }
             }
         } catch (Exception ex) {
-            Log.d(TAG, "Skipping non-entity DB " + dbFile.getName(), ex);
+            Logger.printDebug(() -> "Skipping non-entity DB " + dbFile.getName() + ": " + ex.getMessage());
         } finally {
             if (db != null) {
                 try {
                     db.close();
-                } catch (Exception ignored) {
-                    // Ignore close error on read-only DB.
+                } catch (Exception ex) {
+                    Logger.printDebug(() -> "Failed to close read-only entity DB: " + ex.getMessage());
                 }
             }
         }
@@ -2037,7 +2037,7 @@ public final class PlaylistLikeButtonFilter {
             }
             return new ParsedEntityKey(videoId, entityType);
         } catch (Exception ex) {
-            Log.d(TAG, "Ignoring non-video LikeStatusEntity key", ex);
+            Logger.printDebug(() -> "Ignoring non-video LikeStatusEntity key: " + ex.getMessage());
             return null;
         }
     }
@@ -2165,7 +2165,7 @@ public final class PlaylistLikeButtonFilter {
             }
         }
 
-        Log.w(TAG, "No CommandResolver accepted LikeEndpoint for " + track.videoId
+        Logger.printDebug(() -> "No CommandResolver accepted LikeEndpoint for " + track.videoId
                 + " (executors=" + commandExecutors.size()
                 + ", composites=" + compositeResolvers.size() + ")");
         return false;
@@ -2195,7 +2195,7 @@ public final class PlaylistLikeButtonFilter {
             }
             return sentLikeEndpoint || acceptedByMappingFactory || handledDirectly;
         } catch (Exception ex) {
-            Log.e(TAG, "Composite CommandResolver dispatch failed", ex);
+            Logger.printException(() -> "Composite CommandResolver dispatch failed", ex);
             return false;
         } finally {
             dispatchingLikeCommand = false;
@@ -2219,7 +2219,7 @@ public final class PlaylistLikeButtonFilter {
             return dispatchLikeEndpointCount > 0
                     || (dispatchRejectedCount == 0 && dispatchResolvedCount > 0);
         } catch (Exception ex) {
-            Log.e(TAG, "CommandExecutor dispatch failed", ex);
+            Logger.printException(() -> "CommandExecutor dispatch failed", ex);
             return false;
         } finally {
             dispatchingLikeCommand = false;
@@ -2685,7 +2685,7 @@ public final class PlaylistLikeButtonFilter {
                     .putInt(videoId, state)
                     .apply();
         } catch (Exception ex) {
-            Log.d(TAG, "Failed to persist like state for " + videoId, ex);
+            Logger.printDebug(() -> "Failed to persist like state for " + videoId + ": " + ex.getMessage());
         }
     }
 
@@ -3583,7 +3583,7 @@ public final class PlaylistLikeButtonFilter {
                         if (chW > 0 && localBtnLeft < chW && localBtnRight > 0f) {
                             final float gapPx = LITHO_TEXT_GAP_DP * density;
                             final float fadePx = LITHO_TEXT_FADE_DP * density;
-                            final TextFadeSpec spec;
+                            TextFadeSpec spec;
                             if (!isRtl) {
                                 final float clearRight = Math.min(chW, localBtnRight);
                                 final float clearLeft = Math.max(0f, localBtnLeft - gapPx);

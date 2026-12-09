@@ -2,6 +2,8 @@ package app.morphe.patches.music.layout.miniplayer.m3navigation
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.InstructionLocation.MatchAfterWithin
+import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.ApkFileType
 import app.morphe.patcher.patch.AppTarget
@@ -11,6 +13,7 @@ import app.morphe.patcher.resourceLiteral
 import app.morphe.patcher.string
 import app.morphe.patches.music.shared.Constants.COMPATIBILITY_YOUTUBE_MUSIC
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 
 /**
  * Shared YouTube Music compatibility target across all M3-Redesign YouTube Music patches.
@@ -46,3 +49,32 @@ internal object MusicPlayerAttachFingerprint : Fingerprint(
         string("sharedToggleMenuItemMutations")
     )
 )
+
+/**
+ * Hooks the shared miniplayer constructor before the play/pause findViewById call,
+ * passing the parent View register to the given static extension callback.
+ */
+internal fun hookMusicPlayerAttach(extensionClass: String, methodName: String) {
+    MusicPlayerAttachFingerprint.let { match ->
+        match.clearMatch()
+        match.method.apply {
+            val findViewByIdIndex = match.instructionMatches[1].index
+            val parentViewRegister = getInstruction<FiveRegisterInstruction>(findViewByIdIndex).registerC
+
+            addInstruction(
+                findViewByIdIndex,
+                "invoke-static/range { v$parentViewRegister .. v$parentViewRegister }, " +
+                    "$extensionClass->$methodName(Landroid/view/View;)V"
+            )
+        }
+    }
+}
+
+internal fun isFrameworkType(type: String): Boolean =
+    type.startsWith("Ljava/") ||
+        type.startsWith("Ljavax/") ||
+        type.startsWith("Landroid/") ||
+        type.startsWith("Landroidx/") ||
+        type.startsWith("Lkotlin/") ||
+        type.startsWith("Lkotlinx/") ||
+        type.startsWith("Ldalvik/")

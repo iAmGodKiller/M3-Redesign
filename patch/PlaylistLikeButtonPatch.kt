@@ -260,15 +260,6 @@ private object PlaylistComponentHostTouchFingerprint : Fingerprint(
     parameters = listOf("Landroid/view/MotionEvent;")
 )
 
-private fun isFrameworkType(type: String): Boolean =
-    type.startsWith("Ljava/") ||
-        type.startsWith("Ljavax/") ||
-        type.startsWith("Landroid/") ||
-        type.startsWith("Landroidx/") ||
-        type.startsWith("Lkotlin/") ||
-        type.startsWith("Lkotlinx/") ||
-        type.startsWith("Ldalvik/")
-
 private fun lookupAppClassDef(type: String): ClassDef? {
     if (!type.startsWith("L") || isFrameworkType(type)) return null
     return runCatching { classDefBy(type) }.getOrNull()
@@ -711,7 +702,7 @@ val playlistLikeButtonPatch = patch(
         val presenterMatches = buildList {
             presenterFingerprints.forEach { fp ->
                 fp.clearMatch()
-                addAll(runCatching { fp.matchAll() }.getOrElse { emptyList() })
+                addAll(fp.matchAll())
             }
         }
 
