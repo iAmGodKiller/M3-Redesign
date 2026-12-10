@@ -135,6 +135,8 @@ public final class YouTubeFullscreenFilter {
         WeakReference<View> cachedPaneContainerRef = new WeakReference<>(null);
         WeakReference<View> watchedSysStatusBgRef = new WeakReference<>(null);
         WeakReference<View> lastWatchedPaneTopChildRef = new WeakReference<>(null);
+        WeakReference<ViewGroup> trackedAppBarRef = new WeakReference<>(null);
+        WeakReference<View> trackedAppBarFirstChildRef = new WeakReference<>(null);
         int lastWatchedPaneChildCount = -1;
         int lastWatchedPaneTopVis = -1;
 
@@ -149,6 +151,7 @@ public final class YouTubeFullscreenFilter {
         ViewTreeObserver.OnGlobalLayoutListener tsbGlobalLayoutListener;
         View.OnLayoutChangeListener paneLayoutChangeListener;
         View.OnLayoutChangeListener statusBarBgLayoutListener;
+        Runnable tsbDeferredSyncRunnable;
         Runnable panePrimarySync;
         Runnable paneSecondarySync;
         Runnable coldStartRetryRunnable;
