@@ -107,6 +107,14 @@ public final class YouTubeTransparentStatusBarHelper {
     private static final Map<ViewGroup, ClipRecord> clipRecords = new WeakHashMap<>();
     // Original fitsSystemWindows of containers whose top padding we zeroed so entering Shorts or toggle-OFF restores them.
     private static final Map<View, Boolean> modifiedFitsSystemWindows = new WeakHashMap<>();
+    // Original pivotY/scaleY of REAL full-bleed backdrop views inside collapsing_header_container stretched up to y = 0.
+    private static final Map<View, StretchedBackdropRecord> stretchedHeroBackdrops = new WeakHashMap<>();
+    // All known AppBarLayouts (YouTube has BOTH global activity-level and per-fragment AppBarLayouts).
+    private static final Set<ViewGroup> trackedAppBars =
+            Collections.newSetFromMap(new WeakHashMap<>());
+    // Active collapsing_header_container hero headers (e.g. Playlist) guarded in O(1) during onPreDraw.
+    private static final Set<ViewGroup> trackedCollapsingHeaders =
+            Collections.newSetFromMap(new WeakHashMap<>());
 
     private static final HashMap<Class<?>, StatusBarScrimMethods> STATUS_BAR_SCRIM_CACHE = new HashMap<>();
     private static final StatusBarScrimMethods NO_SCRIM_METHODS =
@@ -176,10 +184,22 @@ public final class YouTubeTransparentStatusBarHelper {
     private static final class ClipRecord {
         final boolean origClipChildren;
         final boolean origClipToPadding;
+        final boolean origClipToOutline;
 
-        ClipRecord(boolean origClipChildren, boolean origClipToPadding) {
+        ClipRecord(boolean origClipChildren, boolean origClipToPadding, boolean origClipToOutline) {
             this.origClipChildren = origClipChildren;
             this.origClipToPadding = origClipToPadding;
+            this.origClipToOutline = origClipToOutline;
+        }
+    }
+
+    private static final class StretchedBackdropRecord {
+        final float origPivotY;
+        final float origScaleY;
+
+        StretchedBackdropRecord(float origPivotY, float origScaleY) {
+            this.origPivotY = origPivotY;
+            this.origScaleY = origScaleY;
         }
     }
 
@@ -308,6 +328,9 @@ public final class YouTubeTransparentStatusBarHelper {
                     if (vg.getClipToPadding() != rec.origClipToPadding) {
                         vg.setClipToPadding(rec.origClipToPadding);
                     }
+                    if (vg.getClipToOutline() != rec.origClipToOutline) {
+                        vg.setClipToOutline(rec.origClipToOutline);
+                    }
                 }
             }
 
@@ -323,12 +346,35 @@ public final class YouTubeTransparentStatusBarHelper {
                 }
             }
 
+            // Restore any stretched collapsing-hero backdrops cleanly.
+            restoreStretchedHeroBackdrops();
+
             // Re-dispatch clean native WindowInsets once so Shorts lays out identically to TSB = OFF.
             if (decor != null && decor.isAttachedToWindow()) {
                 decor.requestApplyInsets();
             }
         } catch (Exception ex) {
             Logger.printDebug(() -> "restoreSharedContainersForShorts failed: " + ex.getMessage());
+        }
+    }
+
+    private static void restoreStretchedHeroBackdrops() {
+        if (stretchedHeroBackdrops.isEmpty()) {
+            return;
+        }
+        ArrayList<View> views = new ArrayList<>(stretchedHeroBackdrops.keySet());
+        for (int i = 0; i < views.size(); i++) {
+            View v = views.get(i);
+            StretchedBackdropRecord rec = stretchedHeroBackdrops.remove(v);
+            if (v == null || rec == null) {
+                continue;
+            }
+            if (Math.abs(v.getScaleY() - rec.origScaleY) > 0.0005f) {
+                v.setScaleY(rec.origScaleY);
+            }
+            if (Math.abs(v.getPivotY() - rec.origPivotY) > 0.5f) {
+                v.setPivotY(rec.origPivotY);
+            }
         }
     }
 
@@ -507,20 +553,27 @@ public final class YouTubeTransparentStatusBarHelper {
                 }
 
                 // 2. AppBarLayout:
-                //    Always keep AppBarLayout at y = 0 and strip statusBars.top for delegate so
-                //    AppBarLayout never draws a dark status-bar foreground or adds double inset.
-                //    - Tall hero headers (You tab): preserve native hero layout, clear only neutral
-                //      surfaces.
-                //    - Colored/gradient headers (Playlist): keep at y = 0 and apply idempotent
-                //      paddingTop + guarded lp.height on the colored owner.
-                //    - Standard neutral/transparent toolbars (Home/Subscriptions): offset first
-                //      visible child via lp.topMargin = desiredTop (1x, never 2x).
+                //    - Playlist / collapsing-hero headers (containing visible collapsing_header_container):
+                //      preserve native status-bar positioning for MainCollapsingToolbarLayout + Toolbar
+                //      and unclip so the real hero backdrop stretches seamlessly up to y = 0.
+                //    - Tall non-collapsing hero headers: keep at y = 0 and clear only neutral surfaces.
+                //    - Colored/gradient standard headers: keep at y = 0 and apply idempotent paddingTop.
+                //    - Standard neutral/transparent toolbars (Home, Subscriptions, You tab): keep
+                //      AppBarLayout at y = 0 and ALWAYS offset first visible child via lp.topMargin = desiredTop.
                 if (YouTubeScrollToolbarHelper.isAppBarLayoutClass(v)) {
-                    unclipContainer(v);
-                    boolean isTallHero = isTallHeroHeader(v, topInset);
-                    boolean isColored = hasColoredOrGradientHeaderInAppBar((ViewGroup) v, topInset);
+                    ViewGroup appBar = (ViewGroup) v;
+                    trackedAppBars.add(appBar);
+                    unclipContainer(appBar);
+                    boolean hasCollapsingHero = findVisibleCollapsingHeaderContainer(appBar, topInset) != null;
+                    boolean isTallHero = hasCollapsingHero || isTallHeroHeader(appBar, topInset);
+                    boolean isColored = !hasCollapsingHero && hasColoredOrGradientHeaderInAppBar(appBar, topInset);
                     if (YouTubeAddonSettings.TSB_SUPPRESS_SCRIMS.get()) {
-                        clearScrimsOnViewGroup((ViewGroup) v, false, true, false, false, false, isTallHero, topInset);
+                        clearScrimsOnViewGroup(appBar, false, true, false, false, false, isTallHero, topInset);
+                    }
+                    if (hasCollapsingHero) {
+                        // Let YouTube keep MainCollapsingToolbarLayout + Toolbar cleanly at y = statusBarH;
+                        // our hero-bleed pass unclips and stretches ONLY the full-bleed backdrop ImageViews to y = 0.
+                        return delegate.onApplyWindowInsets(v, insets);
                     }
                     WindowInsets result = delegate.onApplyWindowInsets(v, stripStatusBarTopFromInsets(insets));
                     clearTopPaddingOrMarginIfStatusBarSized(v, maxTol);
@@ -528,33 +581,49 @@ public final class YouTubeTransparentStatusBarHelper {
                         clearTopBarOpaqueBackground(v, topInset);
                         clearedTopBarViews.add(v);
                     }
-                    if (!isTallHero && !isColored && v instanceof ViewGroup) {
-                        ViewGroup appBar = (ViewGroup) v;
-                        if (!hasAncestorTopInset(v, topInset)) {
-                            applyAppBarFirstChildTopMargin(appBar, desiredTop, topInset);
-                        }
+                    if (!isTallHero && !isColored) {
+                        applyAppBarFirstChildTopMargin(appBar, desiredTop, topInset);
                     }
                     return stripStatusBarTopFromInsets(result != null ? result : insets);
                 }
 
                 // 3. CollapsingToolbarLayout (e.g. MainCollapsingToolbarLayout):
-                //    Strip statusBars.top so CollapsingToolbarLayout never draws a dark status-bar
-                //    scrim or squishes Toolbar height. Colored headers keep topMargin = 0 and use
-                //    idempotent paddingTop; neutral headers keep paddingTop = 0 and let AppBarLayout
-                //    offset them via lp.topMargin.
+                //    - Playlist collapsing-hero headers: preserve native delegate insets so Toolbar stays at y = statusBarH.
+                //    - Standard neutral headers: strip statusBars.top, zero paddingTop (preventing squished Toolbar),
+                //      and ensure topMargin = desiredTop when inside an AppBarLayout so Toolbar NEVER drops to y = 0.
+                //    - Standard colored headers: zero topMargin and IMMEDIATELY apply idempotent paddingTop = desiredTop.
                 if (isSubclassNamed(cls, "CollapsingToolbarLayout")) {
                     unclipContainer(v);
-                    boolean isTallHero = isTallHeroHeader(v, topInset);
-                    boolean isColored = hasColoredOrGradientBackground(v, topInset)
-                            || (v instanceof ViewGroup && hasColoredInnerToolbar((ViewGroup) v, topInset));
+                    boolean hasCollapsingHero = v instanceof ViewGroup
+                            && findVisibleCollapsingHeaderContainer((ViewGroup) v, topInset) != null;
+                    boolean isTallHero = hasCollapsingHero || isTallHeroHeader(v, topInset);
+                    boolean isColored = !hasCollapsingHero && (hasColoredOrGradientBackground(v, topInset)
+                            || (v instanceof ViewGroup && hasColoredInnerToolbar((ViewGroup) v, topInset)));
                     if (YouTubeAddonSettings.TSB_SUPPRESS_SCRIMS.get()) {
                         clearScrimsOnViewGroup((ViewGroup) v, false, false, true, false, false, isTallHero, topInset);
+                    }
+                    if (hasCollapsingHero) {
+                        return delegate.onApplyWindowInsets(v, insets);
                     }
                     WindowInsets result = delegate.onApplyWindowInsets(v, stripStatusBarTopFromInsets(insets));
                     if (isColored && !isTallHero) {
                         zeroTopMargin(v);
-                    } else if (!isTallHero && v.getPaddingTop() > 0 && v.getPaddingTop() <= maxTol) {
-                        zeroTopPadding(v);
+                        View innerTb = v instanceof ViewGroup ? findToolbarInsideCollapsing((ViewGroup) v, 0) : null;
+                        View colorOwner = hasColoredOrGradientBackground(v, topInset)
+                                ? v : (innerTb != null ? innerTb : v);
+                        setIdempotentTopPadding(colorOwner, desiredTop);
+                    } else if (!isTallHero) {
+                        if (v.getPaddingTop() > 0 && v.getPaddingTop() <= maxTol) {
+                            zeroTopPadding(v);
+                        }
+                        if (v.getParent() instanceof ViewGroup
+                                && YouTubeScrollToolbarHelper.isAppBarLayoutClass((ViewGroup) v.getParent())) {
+                            ViewGroup parentAppBar = (ViewGroup) v.getParent();
+                            trackedAppBars.add(parentAppBar);
+                            if (findFirstVisibleNonSpacerChild(parentAppBar, topInset) == v) {
+                                setIdempotentTopMargin(v, desiredTop);
+                            }
+                        }
                     }
                     return stripStatusBarTopFromInsets(result != null ? result : insets);
                 }
@@ -904,6 +973,9 @@ public final class YouTubeTransparentStatusBarHelper {
                 if (vg == null || rec == null) continue;
                 vg.setClipChildren(rec.origClipChildren);
                 vg.setClipToPadding(rec.origClipToPadding);
+                if (vg.getClipToOutline() != rec.origClipToOutline) {
+                    vg.setClipToOutline(rec.origClipToOutline);
+                }
             }
 
             // Restore fitsSystemWindows.
@@ -916,8 +988,13 @@ public final class YouTubeTransparentStatusBarHelper {
                 }
             }
 
+            // Restore stretched collapsing-hero backdrops.
+            restoreStretchedHeroBackdrops();
+
             clearedTopBarViews.clear();
             forceStripTopInsetViews.clear();
+            trackedAppBars.clear();
+            trackedCollapsingHeaders.clear();
             if (state != null) {
                 state.tsbConsecutivePreDrawSkips = 0;
                 state.trackedAppBarHeroMode = false;
@@ -1181,21 +1258,77 @@ public final class YouTubeTransparentStatusBarHelper {
                         }
                     }
 
-                    // O(1) detection if YouTube's shared AppBarLayout swapped child / hero / color state.
-                    ViewGroup trackedAppBar = state.trackedAppBarRef.get();
-                    if (trackedAppBar != null && trackedAppBar.isAttachedToWindow() && trackedAppBar.isShown()) {
-                        if (sbHForGuard > 0) {
-                            View curFirst = findFirstVisibleNonSpacerChild(trackedAppBar, sbHForGuard);
-                            boolean curHero = isTallHeroHeader(trackedAppBar, sbHForGuard)
-                                    || (curFirst != null && isTallHeroHeader(curFirst, sbHForGuard));
-                            boolean curColored = hasColoredOrGradientHeaderInAppBar(trackedAppBar, sbHForGuard);
-                            if (curFirst != state.trackedAppBarFirstChildRef.get()
-                                    || curHero != state.trackedAppBarHeroMode
-                                    || curColored != state.trackedAppBarColoredMode) {
-                                state.trackedAppBarFirstChildRef = new WeakReference<>(curFirst);
-                                state.trackedAppBarHeroMode = curHero;
-                                state.trackedAppBarColoredMode = curColored;
-                                state.tsbLayoutDirty = true;
+                    // O(1) guard on ALL tracked AppBarLayouts (YouTube has BOTH global activity-level
+                    // and per-fragment AppBarLayouts). Prevents any standard toolbar from EVER rendering
+                    // a single frame stuck behind the status bar at y = 0!
+                    if (sbHForGuard > 0) {
+                        int desiredTopForGuard = sbHForGuard + getExtraTopPaddingPx(dec);
+                        int minSbForGuard = getMinStatusBarPx(dec, sbHForGuard);
+                        int maxSbForGuard = getMaxStatusBarTolerance(dec, sbHForGuard);
+                        int tol2dpForGuard = YouTubeFullscreenFilter.dpToPx(dec.getResources(), 2);
+
+                        if (!trackedAppBars.isEmpty()) {
+                            for (ViewGroup bar : trackedAppBars) {
+                                if (bar == null || !bar.isAttachedToWindow() || !bar.isShown()
+                                        || isProtectedPlayerOrNavSubtree(bar)) {
+                                    continue;
+                                }
+                                View curFirst = findFirstVisibleNonSpacerChild(bar, sbHForGuard);
+                                if (curFirst == null || !curFirst.isLaidOut() || curFirst.getHeight() <= 0) {
+                                    continue;
+                                }
+                                ViewGroup collapsingHdr = findVisibleCollapsingHeaderContainer(bar, sbHForGuard);
+                                boolean curHero = collapsingHdr != null
+                                        || isTallHeroHeader(bar, sbHForGuard)
+                                        || isTallHeroHeader(curFirst, sbHForGuard);
+                                boolean curColored = collapsingHdr == null
+                                        && hasColoredOrGradientHeaderInAppBar(bar, sbHForGuard);
+
+                                if (bar == state.trackedAppBarRef.get()) {
+                                    if (curFirst != state.trackedAppBarFirstChildRef.get()
+                                            || curHero != state.trackedAppBarHeroMode
+                                            || curColored != state.trackedAppBarColoredMode) {
+                                        state.trackedAppBarFirstChildRef = new WeakReference<>(curFirst);
+                                        state.trackedAppBarHeroMode = curHero;
+                                        state.trackedAppBarColoredMode = curColored;
+                                        state.tsbLayoutDirty = true;
+                                    }
+                                } else if (collapsingHdr != null && !trackedCollapsingHeaders.contains(collapsingHdr)) {
+                                    state.tsbLayoutDirty = true;
+                                }
+
+                                // Hard O(1) anti-stuck-behind-status-bar & anti-squish invariant for standard neutral AppBarLayouts:
+                                // if AppBarLayout is at rest (not scrolled off-screen) and its first child is sitting
+                                // under the status bar (top < desiredTop - 2dp), fix topMargin immediately before draw!
+                                if (!curHero && !curColored && bar.getTop() >= -2
+                                        && Math.abs(bar.getTranslationY()) <= 1.5f
+                                        && Math.abs(curFirst.getTranslationY()) <= 1.5f) {
+                                    if (bar.getPaddingTop() == 0 && curFirst.getTop() < desiredTopForGuard - tol2dpForGuard) {
+                                        if (setIdempotentTopMargin(curFirst, desiredTopForGuard)) {
+                                            frameMutated = true;
+                                        }
+                                    }
+                                    if (stripInternalToolbarStatusBarPadding(curFirst, minSbForGuard, maxSbForGuard)) {
+                                        frameMutated = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        // O(1) guard on active Playlist collapsing_header_container hero backdrops:
+                        // if Litho remounts ImageViews or resets clipChildren/clipToPadding after async cover load,
+                        // re-apply unclip + backdrop scaleY immediately before the frame draws (zero flicker!).
+                        if (!trackedCollapsingHeaders.isEmpty()) {
+                            int screenWForGuard = dec.getWidth();
+                            for (ViewGroup hdr : trackedCollapsingHeaders) {
+                                if (hdr == null || !hdr.isAttachedToWindow() || !hdr.isShown()
+                                        || !hdr.isLaidOut() || hdr.getHeight() <= sbHForGuard) {
+                                    continue;
+                                }
+                                if (screenWForGuard > 0) {
+                                    unclipCollapsingHeroChain(hdr, dec);
+                                    stretchCollapsingHeroBackdrops(hdr, screenWForGuard, desiredTopForGuard);
+                                }
                             }
                         }
                     }
@@ -1818,6 +1951,10 @@ public final class YouTubeTransparentStatusBarHelper {
     }
 
     private static void unclipContainer(View v) {
+        unclipContainerInternal(v, false);
+    }
+
+    private static void unclipContainerInternal(View v, boolean alsoClearOutlineClip) {
         if (v == null || isProtectedPlayerOrNavSubtree(v) || isWatchWhileContainer(v)) {
             return;
         }
@@ -1830,17 +1967,22 @@ public final class YouTubeTransparentStatusBarHelper {
                 ViewGroup vg = (ViewGroup) v;
                 boolean origChildren = vg.getClipChildren();
                 boolean origPad = vg.getClipToPadding();
+                boolean origOutline = vg.getClipToOutline();
                 boolean needPad = origPad;
                 boolean needChildren = !isSubclassNamed(vg.getClass(), "ViewPager") && origChildren;
-                if (needPad || needChildren) {
+                boolean needOutline = alsoClearOutlineClip && origOutline;
+                if (needPad || needChildren || needOutline) {
                     if (!clipRecords.containsKey(vg)) {
-                        clipRecords.put(vg, new ClipRecord(origChildren, origPad));
+                        clipRecords.put(vg, new ClipRecord(origChildren, origPad, origOutline));
                     }
                     if (needPad) {
                         vg.setClipToPadding(false);
                     }
                     if (needChildren) {
                         vg.setClipChildren(false);
+                    }
+                    if (needOutline) {
+                        vg.setClipToOutline(false);
                     }
                 }
             }
@@ -1984,7 +2126,7 @@ public final class YouTubeTransparentStatusBarHelper {
         int b = Color.blue(color);
         int max = Math.max(r, Math.max(g, b));
         int min = Math.min(r, Math.min(g, b));
-        return (max - min) <= 18 && (max <= 44 || min >= 230);
+        return (max - min) <= 12 && (max <= 44 || min >= 230);
     }
 
     @Nullable
@@ -2033,10 +2175,28 @@ public final class YouTubeTransparentStatusBarHelper {
         if (bg == null) {
             return false;
         }
+        if (bg instanceof DrawableWrapper) {
+            Drawable wrapped = ((DrawableWrapper) bg).getDrawable();
+            if (wrapped != null && wrapped != bg) {
+                return isFlatNeutralSurfaceDrawable(wrapped, view, statusBarH);
+            }
+        }
         if (bg instanceof ColorDrawable) {
             return isNeutralSurfaceColor(((ColorDrawable) bg).getColor());
         }
-        if (bg instanceof GradientDrawable || bg instanceof LayerDrawable) {
+        if (bg instanceof GradientDrawable) {
+            if (Build.VERSION.SDK_INT >= 24) {
+                GradientDrawable gd = (GradientDrawable) bg;
+                if (gd.getColors() == null) {
+                    ColorStateList csl = gd.getColor();
+                    if (csl != null) {
+                        return isNeutralSurfaceColor(csl.getDefaultColor());
+                    }
+                }
+            }
+            return false;
+        }
+        if (bg instanceof LayerDrawable) {
             return false;
         }
         String clsName = bg.getClass().getName();
@@ -2091,7 +2251,7 @@ public final class YouTubeTransparentStatusBarHelper {
                     return Color.alpha(c) >= 160 && !isNeutralSurfaceColor(c);
                 }
             }
-            return true;
+            return false;
         }
         if (bg instanceof LayerDrawable) {
             LayerDrawable ld = (LayerDrawable) bg;
@@ -2110,11 +2270,9 @@ public final class YouTubeTransparentStatusBarHelper {
             }
             return false;
         }
-        if (clsName.contains("RippleDrawable") || clsName.contains("StateListDrawable")
-                || clsName.contains("VectorDrawable")) {
-            return false;
-        }
-        return !isFlatNeutralSurfaceDrawable(bg, view, statusBarH);
+        // Unknown / obfuscated custom drawables must NEVER default to "colored" — doing so falsely
+        // wipes topMargin on Home / Subscriptions / You toolbars and traps them behind the status bar!
+        return false;
     }
 
     private static boolean hasColoredInnerToolbar(ViewGroup container, int statusBarH) {
@@ -3167,6 +3325,144 @@ public final class YouTubeTransparentStatusBarHelper {
     }
 
     // =========================================================================
+    // Playlist Collapsing-Header Real Backdrop Bleed (Zero Fake Color Strips)
+    // =========================================================================
+
+    @Nullable
+    private static ViewGroup findVisibleCollapsingHeaderContainer(ViewGroup root, int statusBarH) {
+        return findVisibleCollapsingHeaderRecursive(root, statusBarH, 0);
+    }
+
+    @Nullable
+    private static ViewGroup findVisibleCollapsingHeaderRecursive(ViewGroup root, int statusBarH, int depth) {
+        if (root == null || depth > 3 || root.getVisibility() != View.VISIBLE) {
+            return null;
+        }
+        int minHeroH = Math.max(statusBarH, 0) + YouTubeFullscreenFilter.dpToPx(root.getResources(), 64);
+        int count = root.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View ch = root.getChildAt(i);
+            if (!(ch instanceof ViewGroup) || ch.getVisibility() != View.VISIBLE) {
+                continue;
+            }
+            String name = getViewEntryNameLower(ch);
+            if (name.equals("collapsing_header_container") || name.contains("collapsing_header")) {
+                if (ch.isLaidOut() && ch.getHeight() > minHeroH && ((ViewGroup) ch).getChildCount() > 0) {
+                    return (ViewGroup) ch;
+                }
+                return null;
+            }
+            if (isSubclassNamed(ch.getClass(), "CollapsingToolbarLayout")) {
+                ViewGroup nested = findVisibleCollapsingHeaderRecursive((ViewGroup) ch, statusBarH, depth + 1);
+                if (nested != null) {
+                    return nested;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void unclipCollapsingHeroChain(ViewGroup collapsingHeader, View decorView) {
+        if (collapsingHeader == null) {
+            return;
+        }
+        // Unclip Litho root(s) inside collapsing_header_container (e.g. hhf), including clipToOutline
+        // so Android's HardwareRenderer never clips the stretched y = -statusBarH..0 backdrop region.
+        unclipContainerInternal(collapsingHeader, true);
+        for (int i = 0; i < collapsingHeader.getChildCount(); i++) {
+            View ch = collapsingHeader.getChildAt(i);
+            if (ch instanceof ViewGroup && ch.getVisibility() == View.VISIBLE) {
+                unclipContainerInternal(ch, true);
+            }
+        }
+        // Unclip ancestors up through MainCollapsingToolbarLayout -> ElevatedAppBarLayout ->
+        // browse_fragment_layout_coordinator_layout -> pane_fragment_container (stop before WatchWhile).
+        ViewParent p = collapsingHeader.getParent();
+        int hops = 0;
+        while (p instanceof View && p != decorView && hops < 8) {
+            View anc = (View) p;
+            if (isWatchWhileContainer(anc) || isProtectedPlayerOrNavView(anc) || anc.getId() == android.R.id.content) {
+                break;
+            }
+            unclipContainerInternal(anc, true);
+            p = anc.getParent();
+            hops++;
+        }
+    }
+
+    private static boolean stretchCollapsingHeroBackdrops(ViewGroup collapsingHeader, int screenW, int bleedPx) {
+        if (collapsingHeader == null || screenW <= 0 || bleedPx <= 0 || !collapsingHeader.isLaidOut()) {
+            return false;
+        }
+        int headerH = collapsingHeader.getHeight();
+        if (headerH <= bleedPx) {
+            return false;
+        }
+        int minBackdropW = (int) (screenW * 0.94f);
+        int minBackdropH = (int) (headerH * 0.70f);
+        int maxTopTol = YouTubeFullscreenFilter.dpToPx(collapsingHeader.getResources(), 8);
+        return stretchFullBleedBackdropRecursive(
+                collapsingHeader, minBackdropW, minBackdropH, maxTopTol, bleedPx, 0);
+    }
+
+    private static boolean stretchFullBleedBackdropRecursive(
+            ViewGroup container,
+            int minBackdropW,
+            int minBackdropH,
+            int maxTopTol,
+            int bleedPx,
+            int depth
+    ) {
+        if (container == null || depth > 3 || container.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        boolean mutated = false;
+        int count = container.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View ch = container.getChildAt(i);
+            if (ch == null || ch.getVisibility() != View.VISIBLE || !ch.isLaidOut()) {
+                continue;
+            }
+            if (ch instanceof TextView || ch instanceof Button || ch instanceof EditText
+                    || ch instanceof ProgressBar || ch instanceof SurfaceView || ch instanceof TextureView) {
+                continue;
+            }
+            int w = ch.getWidth();
+            int h = ch.getHeight();
+            int top = ch.getTop();
+            // Match ONLY full-bleed backdrop ImageViews (or non-container colored backdrop leaves) anchored
+            // at top <= 8dp spanning >= 94% width and >= 70% hero height — NEVER cover art, titles, or buttons!
+            boolean isFullBleedBackdropLeaf = !(ch instanceof ViewGroup)
+                    && w >= minBackdropW
+                    && h >= minBackdropH
+                    && top <= maxTopTol
+                    && (ch instanceof ImageView || hasColoredOrGradientBackground(ch, bleedPx));
+            if (isFullBleedBackdropLeaf) {
+                if (!stretchedHeroBackdrops.containsKey(ch)) {
+                    stretchedHeroBackdrops.put(ch, new StretchedBackdropRecord(ch.getPivotY(), ch.getScaleY()));
+                }
+                float targetPivotY = (float) h;
+                float targetScaleY = (h + bleedPx + 2f) / (float) h;
+                if (Math.abs(ch.getPivotY() - targetPivotY) > 0.5f) {
+                    ch.setPivotY(targetPivotY);
+                    mutated = true;
+                }
+                if (Math.abs(ch.getScaleY() - targetScaleY) > 0.0005f) {
+                    ch.setScaleY(targetScaleY);
+                    mutated = true;
+                }
+            } else if (ch instanceof ViewGroup && w >= minBackdropW && h >= minBackdropH && top <= maxTopTol) {
+                unclipContainer(ch);
+                if (stretchFullBleedBackdropRecursive(
+                        (ViewGroup) ch, minBackdropW, minBackdropH, maxTopTol, bleedPx, depth + 1)) {
+                    mutated = true;
+                }
+            }
+        }
+        return mutated;
+    }
+
+    // =========================================================================
     // Geometric Single-Inset Visual Invariants
     // =========================================================================
 
@@ -3192,26 +3488,26 @@ public final class YouTubeTransparentStatusBarHelper {
 
         topBar.getLocationOnScreen(tmpLoc);
         int barTop = tmpLoc[1] - decorTop;
-        if (barTop < -2) {
-            return INVARIANT_CLEAN;
-        }
 
         boolean mutated = false;
         int minSb = getMinStatusBarPx(topBar, statusBarH);
         int maxSb = getMaxStatusBarTolerance(topBar, statusBarH);
         ViewGroup appBar = null;
         View targetBar = topBar;
+        ViewGroup collapsingHeader = null;
         boolean isTallHero = isTallHeroHeader(topBar, statusBarH);
 
         if (topBar instanceof ViewGroup && YouTubeScrollToolbarHelper.isAppBarLayoutClass(topBar)) {
             appBar = (ViewGroup) topBar;
+            trackedAppBars.add(appBar);
             if (state != null) {
                 state.trackedAppBarRef = new WeakReference<>(appBar);
             }
+            collapsingHeader = findVisibleCollapsingHeaderContainer(appBar, statusBarH);
             View resolved = findFirstVisibleNonSpacerChild(appBar, statusBarH);
             if (resolved != null) {
                 targetBar = resolved;
-                if (isTallHeroHeader(targetBar, statusBarH)) {
+                if (collapsingHeader != null || isTallHeroHeader(targetBar, statusBarH)) {
                     isTallHero = true;
                 }
                 if (state != null) {
@@ -3225,12 +3521,21 @@ public final class YouTubeTransparentStatusBarHelper {
                 }
                 appBarManagedChild.put(appBar, new WeakReference<>(targetBar));
             }
-            if (isTallHero) {
+            if (collapsingHeader != null) {
+                if (readTopMargin(appBar) > 0 && readTopMargin(appBar) <= maxSb && zeroTopMargin(appBar)) {
+                    mutated = true;
+                }
+            } else if (isTallHero) {
                 if (readTopMargin(appBar) > 0 && readTopMargin(appBar) <= maxSb && zeroTopMargin(appBar)) {
                     mutated = true;
                 }
             } else if (clearTopPaddingOrMarginIfStatusBarSized(appBar, maxSb)) {
                 mutated = true;
+            }
+        } else if (topBar instanceof ViewGroup) {
+            collapsingHeader = findVisibleCollapsingHeaderContainer((ViewGroup) topBar, statusBarH);
+            if (collapsingHeader != null) {
+                isTallHero = true;
             }
         }
 
@@ -3241,16 +3546,65 @@ public final class YouTubeTransparentStatusBarHelper {
         View innerTb = (targetBar instanceof ViewGroup && !isSubclassNamed(targetBar.getClass(), "Toolbar"))
                 ? findToolbarInsideCollapsing((ViewGroup) targetBar, 0)
                 : null;
-        boolean appBarColored = appBar != null && hasColoredOrGradientBackground(appBar, statusBarH);
-        boolean targetColored = hasColoredOrGradientBackground(targetBar, statusBarH);
-        boolean innerColored = innerTb != null && hasColoredOrGradientBackground(innerTb, statusBarH);
+        boolean appBarColored = collapsingHeader == null && appBar != null && hasColoredOrGradientBackground(appBar, statusBarH);
+        boolean targetColored = collapsingHeader == null && hasColoredOrGradientBackground(targetBar, statusBarH);
+        boolean innerColored = collapsingHeader == null && innerTb != null && hasColoredOrGradientBackground(innerTb, statusBarH);
         boolean anyColored = appBarColored || targetColored || innerColored;
 
         if (state != null && appBar != null) {
             state.trackedAppBarColoredMode = anyColored;
         }
 
-        // Path 1: Tall hero header (You tab OR tall Playlist hero header):
+        // Path 0: Playlist / Collapsing-Hero Header (MainCollapsingToolbarLayout containing visible
+        // collapsing_header_container with full-bleed blurred backdrop + gradient ImageViews and sibling Toolbar):
+        // Keep MainCollapsingToolbarLayout & Toolbar strictly at y = statusBarH (zero squishing, zero overlap
+        // with cover art), unclip the chain up to pane_fragment_container, and stretch ONLY the real full-bleed
+        // backdrop ImageViews upward from their bottom edge so they seamlessly cover y = 0..bottom behind the status bar!
+        if (collapsingHeader != null) {
+            trackedCollapsingHeaders.add(collapsingHeader);
+            unclipCollapsingHeroChain(collapsingHeader, decorView);
+            if (stretchCollapsingHeroBackdrops(collapsingHeader, screenW, desiredTop)) {
+                mutated = true;
+            }
+            if (barTop >= -2) {
+                int tol2dp = YouTubeFullscreenFilter.dpToPx(targetBar.getResources(), 2);
+                int doubleInsetTrigger = desiredTop + Math.round(statusBarH * 0.65f);
+                View toolbarAnchor = innerTb != null ? innerTb : targetBar;
+                toolbarAnchor.getLocationOnScreen(tmpLoc);
+                int tbTop = tmpLoc[1] - decorTop;
+                if (tbTop < desiredTop - tol2dp) {
+                    // Only offset targetBar if it dropped behind the status bar (never double-offset!).
+                    if (applyTopBarOffset(targetBar, desiredTop)) {
+                        mutated = true;
+                    }
+                } else if (tbTop >= doubleInsetTrigger) {
+                    // If topMargin was applied before collapsingHeader finished inflating asynchronously,
+                    // revert our extra margin now that AppBarLayout natively offsets MainCollapsingToolbarLayout.
+                    MarginRecord rec = marginRecords.get(targetBar);
+                    if (rec != null && rec.appliedPx > 0 && setIdempotentTopMargin(targetBar, 0)) {
+                        mutated = true;
+                    }
+                }
+            }
+            return mutated ? INVARIANT_MUTATED : INVARIANT_CLEAN;
+        }
+
+        // If AppBarLayout is currently scrolled partially off-screen (barTop < -2), still make sure a
+        // standard neutral AppBarLayout child has its topMargin = desiredTop recorded so scrolling back
+        // up NEVER lands the Toolbar behind the status bar!
+        if (barTop < -2) {
+            if (!isTallHero && !anyColored && appBar != null && appBar.getPaddingTop() == 0) {
+                if (applyTopBarOffset(targetBar, desiredTop)) {
+                    mutated = true;
+                }
+                if (stripInternalToolbarStatusBarPadding(targetBar, minSb, maxSb)) {
+                    mutated = true;
+                }
+            }
+            return mutated ? INVARIANT_MUTATED : INVARIANT_CLEAN;
+        }
+
+        // Path 1: Tall non-collapsing hero header:
         // Pull uncolored ancestors/spacers to y = 0 and keep targetBar topMargin = 0 so the REAL
         // ambient/hero gradient stretches from y = 0 behind the status bar. Keep toolbar & hero
         // content cleanly below the status bar via unified paddingTop on targetBar if needed.
@@ -3742,6 +4096,10 @@ public final class YouTubeTransparentStatusBarHelper {
                     || resNameLower.contains("top_bar")
                     || resNameLower.contains("topbar");
 
+            if (isAppBar) {
+                trackedAppBars.add(vg);
+            }
+
             boolean isAppBarCandidate = isAppBar && !isScrollable && vg.isShown()
                     && (!vg.isLaidOut() || (w >= (int) (screenWidth * 0.70f) && h > 0));
             boolean isGenericTopBarCandidate = !isAppBar && isTopBarNamed && !isScrollable && vg.isShown()
@@ -3749,7 +4107,7 @@ public final class YouTubeTransparentStatusBarHelper {
                     && h > 0 && h <= statusBarHeight + YouTubeFullscreenFilter.dpToPx(res, 180);
 
             if (isAppBarCandidate || isGenericTopBarCandidate) {
-                boolean nearTop = !vg.isLaidOut();
+                boolean nearTop = !vg.isLaidOut() || isAppBarCandidate;
                 if (!nearTop) {
                     vg.getLocationOnScreen(loc);
                     int vTop = loc[1] - decorTop;
