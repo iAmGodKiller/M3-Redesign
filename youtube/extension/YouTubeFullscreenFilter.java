@@ -126,6 +126,7 @@ public final class YouTubeFullscreenFilter {
         boolean tsbLayoutDirty = true;
         boolean trackedAppBarHeroMode = false;
         boolean trackedAppBarColoredMode = false;
+        boolean shortsActive = false;
         int tsbConsecutivePreDrawSkips = 0;
         int coldStartRetries = 0;
 
