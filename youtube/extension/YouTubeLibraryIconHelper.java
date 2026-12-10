@@ -133,6 +133,12 @@ final class YouTubeLibraryIconHelper {
                 shortsTabSelected = isShortsTabEnum(null, tabView);
             }
             YouTubeTransparentStatusBarHelper.onShortsTabStateChanged(shortsTabSelected);
+        } else if (shortsTabSelected) {
+            String enumName = TAB_ENUM_BY_VIEW.get(tabView);
+            if (isShortsTabEnum(enumName, tabView)) {
+                shortsTabSelected = false;
+                YouTubeTransparentStatusBarHelper.onShortsTabStateChanged(false);
+            }
         }
         if (isSwapActive() && Boolean.TRUE.equals(YOU_TAB_VIEWS.get(tabView))) {
             try {
