@@ -274,6 +274,10 @@ public final class YouTubeSleepTimerHelper {
         return patchEnabled && YouTubeAddonSettings.SLEEP_TIMER_ENABLED.get();
     }
 
+    static boolean isAutomationActive() {
+        return navState != STATE_IDLE;
+    }
+
     private static boolean shouldShowButtonForView(@Nullable View view) {
         if (!isActive()) {
             return false;

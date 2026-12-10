@@ -66,6 +66,7 @@ public class YouTubeAddonPreference extends Preference {
     public static final String KEY_TABLET_WATCH = "morphe_yt_tablet_watch_entry";
     public static final String KEY_SLEEP_TIMER = "morphe_yt_sleep_timer_entry";
     public static final String KEY_SUBS_SEARCH = "morphe_yt_subs_search_entry";
+    public static final String KEY_UNIFIED_MENUS = "morphe_yt_unified_menus_entry";
 
     private boolean expanded = false;
 
@@ -144,7 +145,9 @@ public class YouTubeAddonPreference extends Preference {
         } else if (KEY_REMOVE_TOP_BLACK_BAR.equals(entryKey)) {
             keyHints = new String[]{"morphe_fullscreen_screen", "morphe_player_fullscreen_screen", "morphe_player_screen"};
             titleHints = new String[]{"fullscreen", "player"};
-        } else if (KEY_TABLET_WATCH.equals(entryKey) || KEY_SLEEP_TIMER.equals(entryKey)) {
+        } else if (KEY_TABLET_WATCH.equals(entryKey)
+                || KEY_SLEEP_TIMER.equals(entryKey)
+                || KEY_UNIFIED_MENUS.equals(entryKey)) {
             keyHints = new String[]{"morphe_player_screen", "player_screen"};
             titleHints = new String[]{"player"};
         } else if (KEY_SUBS_SEARCH.equals(entryKey)) {
@@ -235,6 +238,9 @@ public class YouTubeAddonPreference extends Preference {
         }
         if (KEY_SUBS_SEARCH.equals(entryKey)) {
             return buildSubsSearchScreen(context, pm, screenKey);
+        }
+        if (KEY_UNIFIED_MENUS.equals(entryKey)) {
+            return buildUnifiedMenusScreen(context, pm, screenKey);
         }
         return null;
     }
@@ -776,6 +782,98 @@ public class YouTubeAddonPreference extends Preference {
                             YouTubeAddonSettings.SUBS_SEARCH_MAX_PAGES.defaultValue);
                     YouTubeSubscriptionsSearchRequest.clearSessionCache();
                     YouTubeSubscriptionsSearchHelper.refreshFromSettings();
+                    for (Runnable r : syncCallbacks) r.run();
+                    refresh.run();
+                });
+
+        refresh.run();
+        return screen;
+    }
+
+    // =========================================================================
+    // 8. Unified Menus (Morphe -> Player)
+    // =========================================================================
+
+    private static PreferenceScreen buildUnifiedMenusScreen(
+            Context context, PreferenceManager pm, String screenKey
+    ) {
+        PreferenceScreen screen = pm.createPreferenceScreen(context);
+        screen.setKey(screenKey);
+        screen.setTitle("Unified menus");
+        screen.setSummary("Combine action-bar, player settings, and More submenu into the three-dot button");
+
+        List<Preference> dependents = new ArrayList<>();
+        List<Runnable> syncCallbacks = new ArrayList<>();
+        Runnable refresh = () -> setGroupEnabled(dependents, YouTubeAddonSettings.UNIFIED_MENUS_ENABLED.get());
+
+        PreferenceCategory mainCat = createCategory(context, "Unified watch menu");
+        screen.addPreference(mainCat);
+
+        addSwitch(context, mainCat, syncCallbacks,
+                YouTubeAddonSettings.UNIFIED_MENUS_ENABLED,
+                "Enable Unified menus",
+                "Open all watch actions, player settings, and More toggles in one sheet under the three-dot button",
+                checked -> {
+                    YouTubeUnifiedMenusHelper.refreshFromSettings();
+                    refresh.run();
+                },
+                false);
+
+        dependents.add(addSwitch(context, mainCat, syncCallbacks,
+                YouTubeAddonSettings.UNIFIED_MENUS_INCLUDE_PLAYER,
+                "Include player settings",
+                "Merge Quality, Playback speed, Captions, Lock screen, and Morphe queue into the unified menu",
+                checked -> YouTubeUnifiedMenusHelper.refreshFromSettings(),
+                false));
+
+        dependents.add(addSwitch(context, mainCat, syncCallbacks,
+                YouTubeAddonSettings.UNIFIED_MENUS_FLATTEN_MORE,
+                "Flatten 'More' submenu",
+                "Pull Loop video, Ambient mode, Stable volume, and Sleep timer directly into the main sheet",
+                checked -> YouTubeUnifiedMenusHelper.refreshFromSettings(),
+                false));
+
+        dependents.add(addChoicePreference(context, mainCat, syncCallbacks,
+                YouTubeAddonSettings.UNIFIED_MENUS_SECTION_ORDER,
+                "Section order",
+                new String[]{"ACTIONS_FIRST", "PLAYER_FIRST"},
+                new String[]{"Video actions first (Save, Report, then Player settings)", "Player settings first (Quality, Speed, then Save, Report)"},
+                YouTubeUnifiedMenusHelper::refreshFromSettings));
+
+        PreferenceCategory gearCat = createCategory(context, "Player settings gear");
+        screen.addPreference(gearCat);
+
+        dependents.add(addSwitch(context, gearCat, syncCallbacks,
+                YouTubeAddonSettings.UNIFIED_MENUS_UNIFY_PLAYER_GEAR,
+                "Also unify player settings gear",
+                "Open the flattened unified menu when tapping the gear icon inside the video player",
+                checked -> YouTubeUnifiedMenusHelper.refreshFromSettings(),
+                false));
+
+        dependents.add(addSwitch(context, gearCat, syncCallbacks,
+                YouTubeAddonSettings.UNIFIED_MENUS_HIDE_PLAYER_GEAR,
+                "Hide player gear in portrait",
+                "Hide the duplicate settings gear on the portrait player overlay (kept visible in landscape fullscreen)",
+                checked -> YouTubeUnifiedMenusHelper.refreshFromSettings(),
+                false));
+
+        PreferenceCategory resetCat = createCategory(context, "Reset");
+        screen.addPreference(resetCat);
+        addResetPreference(context, resetCat, "Reset Unified menus settings",
+                "Restore Unified menus defaults", () -> {
+                    YouTubeAddonSettings.UNIFIED_MENUS_ENABLED.save(
+                            YouTubeAddonSettings.UNIFIED_MENUS_ENABLED.defaultValue);
+                    YouTubeAddonSettings.UNIFIED_MENUS_INCLUDE_PLAYER.save(
+                            YouTubeAddonSettings.UNIFIED_MENUS_INCLUDE_PLAYER.defaultValue);
+                    YouTubeAddonSettings.UNIFIED_MENUS_FLATTEN_MORE.save(
+                            YouTubeAddonSettings.UNIFIED_MENUS_FLATTEN_MORE.defaultValue);
+                    YouTubeAddonSettings.UNIFIED_MENUS_UNIFY_PLAYER_GEAR.save(
+                            YouTubeAddonSettings.UNIFIED_MENUS_UNIFY_PLAYER_GEAR.defaultValue);
+                    YouTubeAddonSettings.UNIFIED_MENUS_HIDE_PLAYER_GEAR.save(
+                            YouTubeAddonSettings.UNIFIED_MENUS_HIDE_PLAYER_GEAR.defaultValue);
+                    YouTubeAddonSettings.UNIFIED_MENUS_SECTION_ORDER.save(
+                            YouTubeAddonSettings.UNIFIED_MENUS_SECTION_ORDER.defaultValue);
+                    YouTubeUnifiedMenusHelper.refreshFromSettings();
                     for (Runnable r : syncCallbacks) r.run();
                     refresh.run();
                 });

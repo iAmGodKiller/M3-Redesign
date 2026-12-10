@@ -1,0 +1,261 @@
+package app.morphe.patches.youtube.layout.fullscreen
+
+import app.morphe.patcher.Fingerprint
+import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
+import app.morphe.patcher.methodCall
+import app.morphe.patcher.patch.patch
+import app.morphe.patcher.string
+import app.morphe.patcher.util.getReference
+import com.android.tools.smali.dexlib2.AccessFlags
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+
+private const val UNIFIED_MENUS_PREFERENCE_KEY = "morphe_yt_unified_menus_entry"
+
+private object YtUnifiedMenusBottomSheetDialogFingerprint : Fingerprint(
+    classFingerprint = Fingerprint(
+        parameters = listOf("Landroid/os/Bundle;"),
+        filters = listOf(
+            string("BaseBottomSheetDialogFragment.peekHeightEnabled"),
+            string("BaseBottomSheetDialogFragment.largeFormWidthDp")
+        )
+    ),
+    accessFlags = listOf(AccessFlags.PUBLIC),
+    returnType = "Landroid/app/Dialog;",
+    parameters = listOf("Landroid/os/Bundle;")
+)
+
+private object YtUnifiedMenusPopupWindowFlyoutFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf(),
+    filters = listOf(
+        methodCall(
+            opcode = Opcode.INVOKE_VIRTUAL,
+            smali = "Landroid/widget/PopupWindow;->setOnDismissListener(Landroid/widget/PopupWindow\$OnDismissListener;)V"
+        )
+    )
+)
+
+private object YtUnifiedMenusElementsTapHandlerFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf("Landroid/view/View;", "L", "Landroid/view/MotionEvent;"),
+    filters = listOf(
+        methodCall(smali = "Landroid/view/View;->getLocationInWindow([I)V"),
+        methodCall(
+            returnType = "Lcom/google/protos/youtube/elements/CommandOuterClass\$Command;",
+            parameters = listOf()
+        )
+    )
+)
+
+private object YtUnifiedMenusElementsTapHandlerConstructorFingerprint : Fingerprint(
+    classFingerprint = YtUnifiedMenusElementsTapHandlerFingerprint,
+    name = "<init>"
+)
+
+private object YtUnifiedMenusCommandRouterFragmentFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.STATIC),
+    strings = listOf("com.google.android.apps.youtube.app.endpoint.routers.AccountScopeCommandRouterFragment")
+)
+
+private object YtUnifiedMenusCommandRouterExecuteFingerprint : Fingerprint(
+    classFingerprint = YtUnifiedMenusCommandRouterFragmentFingerprint,
+    returnType = "V",
+    parameters = listOf("L", "Ljava/util/Map;"),
+    filters = listOf(
+        methodCall(
+            opcode = Opcode.INVOKE_VIRTUAL,
+            definingClass = "this",
+            parameters = listOf("L", "Ljava/util/Map;"),
+            returnType = "V"
+        )
+    )
+)
+
+private object YtUnifiedMenusAccountCommandRouterExecuteFingerprint : Fingerprint(
+    definingClass = { YtUnifiedMenusCommandRouterFragmentFingerprint.originalMethod.returnType },
+    returnType = { "V" },
+    parameters = {
+        listOf(
+            YtUnifiedMenusCommandRouterExecuteFingerprint.originalMethod.parameterTypes.first(),
+            "Ljava/util/Map;"
+        )
+    }
+)
+
+@Suppress("unused")
+val unifiedMenusPatch = patch(
+    name = "Unified menus",
+    description = "Unifies YouTube's watch action-bar three-dot menu (Save, Report, etc.), player overlay settings (Quality, Playback speed, Captions, Lock screen, etc.), and the nested 'More' submenu (Loop video, Ambient mode, Stable volume, Sleep timer) into one clean menu under the three-dot button.",
+    default = false
+) {
+    compatibleWith(COMPATIBILITY_YOUTUBE_ANY)
+    extendWith("extensions/ytfullscreen.mpe")
+
+    execute {
+        registerYouTubeAddonPreference(
+            targetScreenKey = "morphe_player_screen",
+            preferenceKey = UNIFIED_MENUS_PREFERENCE_KEY,
+            title = "Unified menus"
+        )
+    }
+
+    finalize {
+        injectYouTubeAddonPreferenceIntoPrefs(
+            targetScreenKeys = arrayOf("morphe_player_screen", "morphe_general_screen"),
+            preferenceKey = UNIFIED_MENUS_PREFERENCE_KEY,
+            title = "Unified menus"
+        )
+
+        // 1. Initialize MainActivity lifecycle + touch-zone observer on onCreate.
+        YtFullscreenMainActivityOnCreateFingerprint.let {
+            it.clearMatch()
+            it.method.addInstruction(
+                0,
+                "invoke-static/range { p0 .. p0 }, " +
+                    "$UNIFIED_MENUS_EXTENSION_CLASS->onUnifiedMenusPatchEnabled(Landroid/app/Activity;)V"
+            )
+        }
+
+        // 2. Observe YouTube's BaseBottomSheetDialogFragment dialogs (action-bar overflow,
+        //    player settings sheet, and nested 'More' submenu).
+        YtUnifiedMenusBottomSheetDialogFingerprint.clearMatch()
+        runCatching { YtUnifiedMenusBottomSheetDialogFingerprint.matchOrNull() }
+            .getOrNull()
+            ?.method
+            ?.apply {
+                val instrs = implementation?.instructions?.toList() ?: return@apply
+                val alreadyHooked = instrs.any { insn ->
+                    val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>()
+                    ref != null
+                        && ref.definingClass == UNIFIED_MENUS_EXTENSION_CLASS
+                        && ref.name == "onBottomSheetDialogCreated"
+                }
+                if (alreadyHooked) return@apply
+
+                for (index in instrs.indices.reversed()) {
+                    if (instrs[index].opcode == Opcode.RETURN_OBJECT) {
+                        val register = getInstruction<OneRegisterInstruction>(index).registerA
+                        addInstruction(
+                            index,
+                            "invoke-static/range { v$register .. v$register }, " +
+                                "$UNIFIED_MENUS_EXTENSION_CLASS->onBottomSheetDialogCreated(Landroid/app/Dialog;)V"
+                        )
+                    }
+                }
+            }
+
+        // 3. Observe YouTube's PopupWindow flyouts (landscape / tablet player settings menus).
+        YtUnifiedMenusPopupWindowFlyoutFingerprint.clearMatch()
+        runCatching { YtUnifiedMenusPopupWindowFlyoutFingerprint.matchAll() }
+            .getOrElse { emptyList() }
+            .forEach { match ->
+                match.method.apply {
+                    val instrs = implementation?.instructions?.toList() ?: return@apply
+                    val alreadyHooked = instrs.any { insn ->
+                        val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>()
+                        ref != null
+                            && ref.definingClass == UNIFIED_MENUS_EXTENSION_CLASS
+                            && ref.name == "onPopupWindowFlyoutCreated"
+                    }
+                    if (alreadyHooked) return@apply
+
+                    val idx = match.instructionMatches.last().index
+                    val insn = instrs.elementAtOrNull(idx)
+                    val popupRegister = when (insn) {
+                        is FiveRegisterInstruction -> insn.registerC
+                        is RegisterRangeInstruction -> insn.startRegister
+                        else -> null
+                    } ?: return@apply
+                    addInstruction(
+                        idx,
+                        "invoke-static/range { v$popupRegister .. v$popupRegister }, " +
+                            "$UNIFIED_MENUS_EXTENSION_CLASS->onPopupWindowFlyoutCreated(Landroid/widget/PopupWindow;)V"
+                    )
+                }
+            }
+
+        // 4. Capture ElementsTapHandler instances while harvesting menus so Litho rows
+        //    (Save, Report, More/Additional settings, Sleep timer, Loop, Ambient, etc.)
+        //    can be triggered directly with zero view guessing.
+        YtUnifiedMenusElementsTapHandlerFingerprint.clearMatch()
+        YtUnifiedMenusElementsTapHandlerConstructorFingerprint.clearMatch()
+        runCatching { YtUnifiedMenusElementsTapHandlerConstructorFingerprint.matchAll() }
+            .getOrElse { emptyList() }
+            .forEach { match ->
+                match.method.apply {
+                    val instrs = implementation?.instructions?.toList() ?: return@apply
+                    val alreadyHooked = instrs.any { insn ->
+                        val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>()
+                        ref != null
+                            && ref.definingClass == UNIFIED_MENUS_EXTENSION_CLASS
+                            && ref.name == "onElementsTapHandlerCreated"
+                    }
+                    if (alreadyHooked) return@apply
+
+                    for (index in instrs.indices.reversed()) {
+                        if (instrs[index].opcode == Opcode.RETURN_VOID) {
+                            addInstruction(
+                                index,
+                                "invoke-static/range { p0 .. p0 }, " +
+                                    "$UNIFIED_MENUS_EXTENSION_CLASS->onElementsTapHandlerCreated(Ljava/lang/Object;)V"
+                            )
+                        }
+                    }
+                }
+            }
+
+        // 5. Observe CommandRouter execution for reliable command-level replay fallback.
+        YtUnifiedMenusCommandRouterFragmentFingerprint.clearMatch()
+        YtUnifiedMenusCommandRouterExecuteFingerprint.clearMatch()
+        val activityRouterMatch = runCatching {
+            YtUnifiedMenusCommandRouterExecuteFingerprint.matchOrNull()
+        }.getOrNull()
+        activityRouterMatch?.method?.apply {
+            val instrs = implementation?.instructions?.toList() ?: return@apply
+            val alreadyHooked = instrs.any { insn ->
+                val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>()
+                ref != null
+                    && ref.definingClass == UNIFIED_MENUS_EXTENSION_CLASS
+                    && ref.name == "onCommandExecuted"
+            }
+            if (!alreadyHooked) {
+                addInstruction(
+                    0,
+                    "invoke-static/range { p0 .. p2 }, " +
+                        "$UNIFIED_MENUS_EXTENSION_CLASS->onCommandExecuted(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Map;)V"
+                )
+            }
+        }
+
+        if (activityRouterMatch != null) {
+            YtUnifiedMenusAccountCommandRouterExecuteFingerprint.clearMatch()
+            runCatching { YtUnifiedMenusAccountCommandRouterExecuteFingerprint.matchOrNull() }
+                .getOrNull()
+                ?.method
+                ?.apply {
+                    val instrs = implementation?.instructions?.toList() ?: return@apply
+                    val alreadyHooked = instrs.any { insn ->
+                        val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>()
+                        ref != null
+                            && ref.definingClass == UNIFIED_MENUS_EXTENSION_CLASS
+                            && ref.name == "onCommandExecuted"
+                    }
+                    if (!alreadyHooked) {
+                        addInstruction(
+                            0,
+                            "invoke-static/range { p0 .. p2 }, " +
+                                "$UNIFIED_MENUS_EXTENSION_CLASS->onCommandExecuted(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Map;)V"
+                        )
+                    }
+                }
+        }
+    }
+}

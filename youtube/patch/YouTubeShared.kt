@@ -30,6 +30,9 @@ internal const val TABLET_WATCH_EXTENSION_CLASS =
 internal const val SLEEP_TIMER_EXTENSION_CLASS =
     "Lapp/morphe/extension/youtube/patches/fullscreen/YouTubeSleepTimerHelper;"
 
+internal const val UNIFIED_MENUS_EXTENSION_CLASS =
+    "Lapp/morphe/extension/youtube/patches/fullscreen/YouTubeUnifiedMenusHelper;"
+
 internal const val YOUTUBE_MAIN_ACTIVITY_CLASS =
     "Lcom/google/android/apps/youtube/app/watchwhile/MainActivity;"
 
