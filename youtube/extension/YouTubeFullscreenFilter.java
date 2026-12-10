@@ -216,7 +216,9 @@ public final class YouTubeFullscreenFilter {
      * paint a semi-transparent gray/dark tint behind the status bar while scrolling.
      */
     public static boolean disableStatusBarScrollColor(boolean original) {
-        return (transparentStatusBarEnabled && YouTubeAddonSettings.TSB_ENABLED.get())
+        return (transparentStatusBarEnabled
+                && YouTubeAddonSettings.TSB_ENABLED.get()
+                && !YouTubeTransparentStatusBarHelper.isShortsModeActive())
                 ? false
                 : original;
     }

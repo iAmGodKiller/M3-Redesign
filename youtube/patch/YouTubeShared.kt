@@ -191,7 +191,7 @@ internal fun hookPivotBarEnumTrackingIfNeeded() {
                         "invoke-static/range { v$resultReg .. v$resultReg }, " +
                             "$EXTENSION_CLASS->onImageResourceTabLoaded(Landroid/view/View;)V"
                     )
-                } else if (isStandardTab) {
+                } else if (isStandardTab || params.isNotEmpty()) {
                     addInstruction(
                         i + 2,
                         "invoke-static/range { v$resultReg .. v$resultReg }, " +
