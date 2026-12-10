@@ -612,6 +612,15 @@ public final class YouTubeTransparentStatusBarHelper {
                 //    - Standard neutral/transparent toolbars (Home, Subscriptions): keep AppBarLayout
                 //      at y = 0 and ALWAYS offset first visible child via lp.topMargin = desiredTop.
                 if (YouTubeScrollToolbarHelper.isAppBarLayoutClass(v)) {
+                    // CRITICAL: NEVER strip insets or set topMargin on a GONE/unshown AppBarLayout
+                    // (e.g. watch_while_layout_coordinator_layout's GONE global #appbar_layout).
+                    // Mutating a child's topMargin inside a GONE AppBarLayout caches a non-zero
+                    // totalScrollRange (= statusBarH) while measuredHeight == 0, causing Material's
+                    // ScrollingViewBehavior to measure pane_fragment_container +statusBarH too tall
+                    // and overflow/letterbox the Shorts player!
+                    if (v.getVisibility() == View.GONE || !v.isShown()) {
+                        return delegate.onApplyWindowInsets(v, insets);
+                    }
                     ViewGroup appBar = (ViewGroup) v;
                     trackedAppBars.add(appBar);
                     ViewGroup collapsingHdr = findVisibleCollapsingHeaderContainer(appBar, topInset);
@@ -652,6 +661,14 @@ public final class YouTubeTransparentStatusBarHelper {
                 //      and ensure topMargin = desiredTop when inside an AppBarLayout so Toolbar NEVER drops to y = 0.
                 //    - Standard colored headers: zero topMargin and IMMEDIATELY apply idempotent paddingTop = desiredTop.
                 if (isSubclassNamed(cls, "CollapsingToolbarLayout")) {
+                    // CRITICAL: Skip GONE/unshown CollapsingToolbarLayout (or child of a GONE AppBarLayout)
+                    // so we NEVER poison a GONE AppBarLayout's cached totalScrollRange!
+                    ViewParent ctlParent = v.getParent();
+                    if (v.getVisibility() == View.GONE || !v.isShown()
+                            || (ctlParent instanceof View
+                            && (((View) ctlParent).getVisibility() == View.GONE || !((View) ctlParent).isShown()))) {
+                        return delegate.onApplyWindowInsets(v, insets);
+                    }
                     ViewGroup collapsingHdr = (v instanceof ViewGroup)
                             ? findVisibleCollapsingHeaderContainer((ViewGroup) v, topInset)
                             : null;
@@ -684,9 +701,9 @@ public final class YouTubeTransparentStatusBarHelper {
                         if (v.getPaddingTop() > 0 && v.getPaddingTop() <= maxTol) {
                             zeroTopPadding(v);
                         }
-                        if (v.getParent() instanceof ViewGroup
-                                && YouTubeScrollToolbarHelper.isAppBarLayoutClass((ViewGroup) v.getParent())) {
-                            ViewGroup parentAppBar = (ViewGroup) v.getParent();
+                        if (ctlParent instanceof ViewGroup
+                                && YouTubeScrollToolbarHelper.isAppBarLayoutClass((ViewGroup) ctlParent)) {
+                            ViewGroup parentAppBar = (ViewGroup) ctlParent;
                             trackedAppBars.add(parentAppBar);
                             if (findFirstVisibleNonSpacerChild(parentAppBar, topInset) == v) {
                                 setIdempotentTopMargin(v, desiredTop);
@@ -963,6 +980,14 @@ public final class YouTubeTransparentStatusBarHelper {
                     if (mlp.topMargin != rec.baseTopMargin) {
                         mlp.topMargin = rec.baseTopMargin;
                         v.setLayoutParams(mlp);
+                        ViewParent p = v.getParent();
+                        if (p instanceof View) {
+                            ((View) p).requestLayout();
+                            ViewParent gp = p.getParent();
+                            if (gp instanceof View) {
+                                ((View) gp).requestLayout();
+                            }
+                        }
                     }
                 }
             }
@@ -3148,6 +3173,9 @@ public final class YouTubeTransparentStatusBarHelper {
     }
 
     private static boolean applyAppBarFirstChildTopMargin(ViewGroup appBar, int desiredTopPx, int statusBarH) {
+        if (appBar == null || appBar.getVisibility() == View.GONE || !appBar.isShown()) {
+            return false;
+        }
         View target = findFirstVisibleNonSpacerChild(appBar, statusBarH);
         if (target == null || isTallHeroHeader(appBar, statusBarH) || isTallHeroHeader(target, statusBarH)
                 || hasColoredOrGradientHeaderInAppBar(appBar, statusBarH)) {
@@ -3182,6 +3210,13 @@ public final class YouTubeTransparentStatusBarHelper {
     private static boolean setIdempotentTopMargin(View target, int neededPx) {
         if (target == null || neededPx < 0) {
             return false;
+        }
+        if (neededPx > 0) {
+            ViewParent tp = target.getParent();
+            if (tp instanceof View && YouTubeScrollToolbarHelper.isAppBarLayoutClass((View) tp)
+                    && (((View) tp).getVisibility() == View.GONE || !((View) tp).isShown())) {
+                return false;
+            }
         }
         try {
             ViewGroup.LayoutParams lp = target.getLayoutParams();
@@ -4384,7 +4419,7 @@ public final class YouTubeTransparentStatusBarHelper {
                     || resNameLower.contains("top_bar")
                     || resNameLower.contains("topbar");
 
-            if (isAppBar) {
+            if (isAppBar && vg.isShown()) {
                 trackedAppBars.add(vg);
             }
 
