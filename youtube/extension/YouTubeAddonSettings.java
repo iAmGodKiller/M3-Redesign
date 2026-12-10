@@ -150,7 +150,7 @@ public final class YouTubeAddonSettings {
     // 9. Unified menus (Morphe -> Player -> Unified menus)
     // -------------------------------------------------------------------------
     public static final BooleanSetting UNIFIED_MENUS_ENABLED =
-            new BooleanSetting("morphe_yt_unified_menus_enabled", true, false);
+            new BooleanSetting("morphe_yt_unified_menus_enabled", false, false);
     public static final BooleanSetting UNIFIED_MENUS_INCLUDE_PLAYER =
             new BooleanSetting("morphe_yt_unified_menus_include_player", true, false,
                     Setting.parent(UNIFIED_MENUS_ENABLED));

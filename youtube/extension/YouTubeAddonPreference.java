@@ -800,7 +800,7 @@ public class YouTubeAddonPreference extends Preference {
         PreferenceScreen screen = pm.createPreferenceScreen(context);
         screen.setKey(screenKey);
         screen.setTitle("Unified menus");
-        screen.setSummary("Combine action-bar, player settings, and More submenu into the three-dot button");
+        screen.setSummary("Add player settings and More options directly into YouTube's existing three-dot menu");
 
         List<Preference> dependents = new ArrayList<>();
         List<Runnable> syncCallbacks = new ArrayList<>();
@@ -812,7 +812,7 @@ public class YouTubeAddonPreference extends Preference {
         addSwitch(context, mainCat, syncCallbacks,
                 YouTubeAddonSettings.UNIFIED_MENUS_ENABLED,
                 "Enable Unified menus",
-                "Open all watch actions, player settings, and More toggles in one sheet under the three-dot button",
+                "Append player settings and More options directly inside the preexisting three-dot menu",
                 checked -> {
                     YouTubeUnifiedMenusHelper.refreshFromSettings();
                     refresh.run();
@@ -822,22 +822,22 @@ public class YouTubeAddonPreference extends Preference {
         dependents.add(addSwitch(context, mainCat, syncCallbacks,
                 YouTubeAddonSettings.UNIFIED_MENUS_INCLUDE_PLAYER,
                 "Include player settings",
-                "Merge Quality, Playback speed, Captions, Lock screen, and Morphe queue into the unified menu",
+                "Append Quality, Playback speed, Captions, Lock screen, and Morphe queue to the three-dot menu",
                 checked -> YouTubeUnifiedMenusHelper.refreshFromSettings(),
                 false));
 
         dependents.add(addSwitch(context, mainCat, syncCallbacks,
                 YouTubeAddonSettings.UNIFIED_MENUS_FLATTEN_MORE,
                 "Flatten 'More' submenu",
-                "Pull Loop video, Ambient mode, Stable volume, and Sleep timer directly into the main sheet",
+                "Append Loop video, Ambient mode, Stable volume, and Sleep timer directly instead of behind More",
                 checked -> YouTubeUnifiedMenusHelper.refreshFromSettings(),
                 false));
 
         dependents.add(addChoicePreference(context, mainCat, syncCallbacks,
                 YouTubeAddonSettings.UNIFIED_MENUS_SECTION_ORDER,
-                "Section order",
+                "Placement in three-dot menu",
                 new String[]{"ACTIONS_FIRST", "PLAYER_FIRST"},
-                new String[]{"Video actions first (Save, Report, then Player settings)", "Player settings first (Quality, Speed, then Save, Report)"},
+                new String[]{"Below existing items (Save, Report, then Player settings)", "Above existing items (Player settings, then Save, Report)"},
                 YouTubeUnifiedMenusHelper::refreshFromSettings));
 
         PreferenceCategory gearCat = createCategory(context, "Player settings gear");
