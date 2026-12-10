@@ -62,8 +62,6 @@ public final class YouTubeFullscreenFilter {
             "status_bar_overlay",
             "toolbar_status_bar_background",
             "header_status_bar_background",
-            "reel_status_bar_background",
-            "reel_status_bar_scrim",
             "top_status_bar_scrim",
             "system_bar_background"
     };
