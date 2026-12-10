@@ -3,6 +3,7 @@ package app.morphe.extension.youtube.patches.fullscreen;
 import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -93,16 +94,33 @@ public final class YouTubeTransparentStatusBarHelper {
     private static final Map<View, MarginRecord> marginRecords = new WeakHashMap<>();
     // Maps each AppBarLayout to whichever child currently owns its status-bar topMargin.
     private static final Map<ViewGroup, WeakReference<View>> appBarManagedChild = new WeakHashMap<>();
-    // Idempotent safe top padding strictly for full-height scroll containers (RecyclerView/SwipeRefresh).
+    // Tracks AppBarLayouts onto which we mirrored a colored/gradient Toolbar background (e.g. Playlists).
+    private static final Set<ViewGroup> mirroredAppBarBgs =
+            Collections.newSetFromMap(new WeakHashMap<>());
+    // Idempotent safe top padding strictly for full-height scroll containers & full-bleed hero/colored headers.
     private static final Map<View, PadRecord> padRecords = new WeakHashMap<>();
     // Original heights of collapsed pure status-bar spacer views so toggle-OFF restores them.
     private static final Map<View, Integer> collapsedSpacerHeights = new WeakHashMap<>();
+    // Original margins/heights of decorative gradient backdrop views pulled up to y = 0.
+    private static final Map<View, PulledBackdropRecord> pulledBackdropRecords = new WeakHashMap<>();
 
     private static final HashMap<Class<?>, StatusBarScrimMethods> STATUS_BAR_SCRIM_CACHE = new HashMap<>();
     private static final StatusBarScrimMethods NO_SCRIM_METHODS =
             new StatusBarScrimMethods(null, null, null, null, null, null, null);
+    private static final HashMap<Class<?>, Method> SHAPE_FILL_COLOR_CACHE = new HashMap<>();
+    private static final Method NO_FILL_METHOD;
     private static final Map<Integer, String> entryNameCache = new HashMap<>(128);
     private static final int[] tmpLoc = new int[2];
+
+    static {
+        Method sentinel = null;
+        try {
+            sentinel = Object.class.getMethod("toString");
+        } catch (NoSuchMethodException ex) {
+            Logger.printDebug(() -> "NO_FILL_METHOD sentinel init failed: " + ex.getMessage());
+        }
+        NO_FILL_METHOD = sentinel;
+    }
 
     private static final class MarginRecord {
         final int baseTopMargin;
@@ -122,6 +140,18 @@ public final class YouTubeTransparentStatusBarHelper {
         PadRecord(int basePadTop, int baseLpHeight, boolean hadFixedHeight) {
             this.basePadTop = basePadTop;
             this.baseLpHeight = baseLpHeight;
+            this.hadFixedHeight = hadFixedHeight;
+        }
+    }
+
+    private static final class PulledBackdropRecord {
+        final int origTopMargin;
+        final int origLpHeight;
+        final boolean hadFixedHeight;
+
+        PulledBackdropRecord(int origTopMargin, int origLpHeight, boolean hadFixedHeight) {
+            this.origTopMargin = origTopMargin;
+            this.origLpHeight = origLpHeight;
             this.hadFixedHeight = hadFixedHeight;
         }
     }
@@ -701,11 +731,46 @@ public final class YouTubeTransparentStatusBarHelper {
                 }
             }
 
+            // Restore pulled decorative gradient backdrops.
+            ArrayList<View> backdrops = new ArrayList<>(pulledBackdropRecords.keySet());
+            for (int i = 0; i < backdrops.size(); i++) {
+                View b = backdrops.get(i);
+                PulledBackdropRecord rec = pulledBackdropRecords.remove(b);
+                if (b == null || rec == null) continue;
+                ViewGroup.LayoutParams lp = b.getLayoutParams();
+                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                    boolean changed = false;
+                    if (mlp.topMargin != rec.origTopMargin) {
+                        mlp.topMargin = rec.origTopMargin;
+                        changed = true;
+                    }
+                    if (rec.hadFixedHeight && mlp.height != rec.origLpHeight) {
+                        mlp.height = rec.origLpHeight;
+                        changed = true;
+                    }
+                    if (changed) {
+                        b.setLayoutParams(mlp);
+                    }
+                }
+            }
+
+            // Clear any mirrored AppBarLayout backgrounds.
+            ArrayList<ViewGroup> mirrored = new ArrayList<>(mirroredAppBarBgs);
+            mirroredAppBarBgs.clear();
+            for (int i = 0; i < mirrored.size(); i++) {
+                ViewGroup ab = mirrored.get(i);
+                if (ab != null) {
+                    ab.setBackgroundColor(Color.TRANSPARENT);
+                }
+            }
+
             clearedTopBarViews.clear();
             forceStripTopInsetViews.clear();
             if (state != null) {
                 state.tsbConsecutivePreDrawSkips = 0;
                 state.trackedAppBarHeroMode = false;
+                state.trackedAppBarColoredMode = false;
                 state.trackedAppBarRef = new WeakReference<>(null);
                 state.trackedAppBarFirstChildRef = new WeakReference<>(null);
             }
@@ -872,12 +937,10 @@ public final class YouTubeTransparentStatusBarHelper {
                     if (YouTubeAddonSettings.TSB_TRANSPARENT_TOP_BAR.get() && !clearedTopBarViews.isEmpty()) {
                         for (View bar : clearedTopBarViews) {
                             if (bar != null && bar.isAttachedToWindow() && bar.isShown()) {
-                                // Never wipe tall hero headers (You tab) or ambient gradient drawables!
-                                if (sbHForGuard > 0 && isTallHeroHeader(bar, sbHForGuard)) {
-                                    continue;
-                                }
+                                // Clear ONLY flat neutral black/dark-gray/white surfaces; colored playlist
+                                // tints and gradient drawables are ALWAYS preserved!
                                 Drawable bg = bar.getBackground();
-                                if (isFlatSolidSurfaceDrawable(bg, bar, sbHForGuard)) {
+                                if (isFlatNeutralSurfaceDrawable(bg, bar, sbHForGuard)) {
                                     bar.setBackgroundColor(Color.TRANSPARENT);
                                 }
                             }
@@ -888,7 +951,8 @@ public final class YouTubeTransparentStatusBarHelper {
                     // replaces LayoutParams with topMargin = 0 or re-applies internal paddingTop on
                     // Toolbar during tab switches, restore immediately BEFORE draw!
                     // If a reused MainCollapsingToolbarLayout expanded into a tall hero header
-                    // (You tab), defer to applyTransparentStatusBarInternal instead of forcing topMargin.
+                    // (You tab) or received a colored/gradient background (Playlist), defer to
+                    // applyTransparentStatusBarInternal instead of forcing topMargin.
                     if (!marginRecords.isEmpty()) {
                         for (Map.Entry<View, MarginRecord> entry : marginRecords.entrySet()) {
                             View bar = entry.getKey();
@@ -897,7 +961,10 @@ public final class YouTubeTransparentStatusBarHelper {
                                     || !bar.isAttachedToWindow() || !bar.isShown()) {
                                 continue;
                             }
-                            if (sbHForGuard > 0 && isTallHeroHeader(bar, sbHForGuard)) {
+                            if (sbHForGuard > 0
+                                    && (isTallHeroHeader(bar, sbHForGuard)
+                                    || (!isSubclassNamed(bar.getClass(), "Toolbar")
+                                    && hasColoredOrGradientBackground(bar, sbHForGuard)))) {
                                 state.tsbLayoutDirty = true;
                                 continue;
                             }
@@ -921,18 +988,30 @@ public final class YouTubeTransparentStatusBarHelper {
                         }
                     }
 
-                    // O(1) detection if YouTube's shared AppBarLayout swapped its first visible child
-                    // OR transitioned between toolbar mode (Home/Subs) and tall hero mode (You tab).
+                    // O(1) detection if YouTube's shared AppBarLayout swapped its first visible child,
+                    // transitioned between toolbar mode and tall hero mode (You tab), OR gained/lost
+                    // a colored/gradient background (Playlist page).
                     ViewGroup trackedAppBar = state.trackedAppBarRef.get();
                     if (trackedAppBar != null && trackedAppBar.isAttachedToWindow() && trackedAppBar.isShown()) {
                         if (sbHForGuard > 0) {
                             View curFirst = findFirstVisibleNonSpacerChild(trackedAppBar, sbHForGuard);
                             boolean curHero = isTallHeroHeader(trackedAppBar, sbHForGuard)
                                     || (curFirst != null && isTallHeroHeader(curFirst, sbHForGuard));
+                            boolean curColored = (!mirroredAppBarBgs.contains(trackedAppBar)
+                                    && hasColoredOrGradientBackground(trackedAppBar, sbHForGuard))
+                                    || (curFirst != null && hasColoredOrGradientBackground(curFirst, sbHForGuard));
+                            if (!curColored && curFirst instanceof ViewGroup) {
+                                View innerTb = findToolbarInsideCollapsing((ViewGroup) curFirst, 0);
+                                if (innerTb != null && hasColoredOrGradientBackground(innerTb, sbHForGuard)) {
+                                    curColored = true;
+                                }
+                            }
                             if (curFirst != state.trackedAppBarFirstChildRef.get()
-                                    || curHero != state.trackedAppBarHeroMode) {
+                                    || curHero != state.trackedAppBarHeroMode
+                                    || curColored != state.trackedAppBarColoredMode) {
                                 state.trackedAppBarFirstChildRef = new WeakReference<>(curFirst);
                                 state.trackedAppBarHeroMode = curHero;
+                                state.trackedAppBarColoredMode = curColored;
                                 state.tsbLayoutDirty = true;
                             }
                         }
@@ -1556,22 +1635,85 @@ public final class YouTubeTransparentStatusBarHelper {
     }
 
     /**
-     * Returns {@code true} only for flat solid-color surface backgrounds (e.g. YouTube's standard
-     * flat dark/light toolbar surface). Returns {@code false} for gradients, layer drawables,
-     * bitmaps, or custom ambient gradient shaders (such as YouTube's You-tab gradient).
+     * Returns {@code true} only for neutral flat black/dark-gray/white surface colors
+     * (e.g. {@code #000000}, {@code #0F0F0F}, {@code #212121}, {@code #FFFFFF}).
+     * Colored tints extracted from playlists or ambient gradients (e.g. burnt-orange, navy blue,
+     * teal, purple) have chroma {@code max - min > 18} and return {@code false}.
      */
-    private static boolean isFlatSolidSurfaceDrawable(@Nullable Drawable bg, View view, int statusBarH) {
+    private static boolean isNeutralSurfaceColor(int color) {
+        if (Color.alpha(color) == 0) {
+            return false;
+        }
+        int r = Color.red(color);
+        int g = Color.green(color);
+        int b = Color.blue(color);
+        int max = Math.max(r, Math.max(g, b));
+        int min = Math.min(r, Math.min(g, b));
+        return (max - min) <= 18 && (max <= 44 || min >= 230);
+    }
+
+    @Nullable
+    private static Integer readMaterialShapeFillColor(Drawable bg) {
+        Class<?> cls = bg.getClass();
+        Method getter;
+        synchronized (SHAPE_FILL_COLOR_CACHE) {
+            getter = SHAPE_FILL_COLOR_CACHE.get(cls);
+        }
+        if (getter == null) {
+            Method found = findPublicMethodNoArgs(cls, "getFillColor");
+            synchronized (SHAPE_FILL_COLOR_CACHE) {
+                SHAPE_FILL_COLOR_CACHE.put(cls, found != null ? found : NO_FILL_METHOD);
+            }
+            getter = found != null ? found : NO_FILL_METHOD;
+        }
+        if (getter == NO_FILL_METHOD) {
+            return null;
+        }
+        try {
+            Object res = getter.invoke(bg);
+            if (res instanceof ColorStateList) {
+                return ((ColorStateList) res).getDefaultColor();
+            }
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "readMaterialShapeFillColor failed: " + ex.getMessage());
+        }
+        return null;
+    }
+
+    @Nullable
+    private static Method findPublicMethodNoArgs(Class<?> cls, String name) {
+        try {
+            Method m = cls.getMethod(name);
+            m.setAccessible(true);
+            return m;
+        } catch (NoSuchMethodException ex) {
+            return null;
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "findPublicMethodNoArgs(" + name + ") failed: " + ex.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Returns {@code true} only for flat neutral black/dark-gray/white surface backgrounds
+     * (never for gradients, layer drawables, bitmaps, or colored playlist/ambient tints).
+     */
+    private static boolean isFlatNeutralSurfaceDrawable(@Nullable Drawable bg, View view, int statusBarH) {
         if (bg == null) {
             return false;
         }
         if (bg instanceof ColorDrawable) {
-            return ((ColorDrawable) bg).getColor() != Color.TRANSPARENT;
+            return isNeutralSurfaceColor(((ColorDrawable) bg).getColor());
         }
         if (bg instanceof GradientDrawable || bg instanceof LayerDrawable) {
             return false;
         }
         String clsName = bg.getClass().getName();
         if (clsName.contains("MaterialShapeDrawable")) {
+            Integer fillColor = readMaterialShapeFillColor(bg);
+            if (fillColor != null) {
+                return isNeutralSurfaceColor(fillColor);
+            }
             int maxToolbarH = (statusBarH > 0 ? statusBarH : 0)
                     + YouTubeFullscreenFilter.dpToPx(view != null ? view.getResources() : null, 120);
             return view == null || !view.isLaidOut() || view.getHeight() <= maxToolbarH;
@@ -1580,8 +1722,27 @@ public final class YouTubeTransparentStatusBarHelper {
     }
 
     /**
-     * Detects YouTube's tall full-bleed hero headers (such as the You tab with Accounts pill,
-     * circular profile avatar, View channel / Get Premium buttons, and ambient navy gradient).
+     * Returns {@code true} if {@code v} carries a non-transparent colored tint or gradient background
+     * (e.g. a Playlist's burnt-orange/blue/purple ambient header).
+     */
+    private static boolean hasColoredOrGradientBackground(@Nullable View v, int statusBarH) {
+        if (v == null) {
+            return false;
+        }
+        Drawable bg = v.getBackground();
+        if (bg == null) {
+            return false;
+        }
+        if (bg instanceof ColorDrawable) {
+            int c = ((ColorDrawable) bg).getColor();
+            return Color.alpha(c) > 0 && !isNeutralSurfaceColor(c);
+        }
+        return !isFlatNeutralSurfaceDrawable(bg, v, statusBarH);
+    }
+
+    /**
+     * Detects YouTube's tall multi-section hero headers (such as the You tab with Accounts pill,
+     * circular profile avatar, View channel / Get Premium buttons, or tall Playlist hero headers).
      */
     private static boolean isTallHeroHeader(@Nullable View v, int statusBarH) {
         if (v == null) {
@@ -1592,24 +1753,13 @@ public final class YouTubeTransparentStatusBarHelper {
         if (v.isLaidOut() && v.getHeight() > heroThreshold) {
             return true;
         }
-        Drawable bg = v.getBackground();
-        if (bg != null && !(bg instanceof ColorDrawable)
-                && !bg.getClass().getName().contains("MaterialShapeDrawable")) {
-            return true;
-        }
         if (v instanceof ViewGroup && YouTubeScrollToolbarHelper.isAppBarLayoutClass(v)) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
                 View ch = vg.getChildAt(i);
-                if (ch != null && ch.getVisibility() == View.VISIBLE) {
-                    if (ch.isLaidOut() && ch.getHeight() > heroThreshold) {
-                        return true;
-                    }
-                    Drawable cbg = ch.getBackground();
-                    if (cbg != null && !(cbg instanceof ColorDrawable)
-                            && !cbg.getClass().getName().contains("MaterialShapeDrawable")) {
-                        return true;
-                    }
+                if (ch != null && ch.getVisibility() == View.VISIBLE
+                        && ch.isLaidOut() && ch.getHeight() > heroThreshold) {
+                    return true;
                 }
             }
         }
@@ -1621,15 +1771,12 @@ public final class YouTubeTransparentStatusBarHelper {
             return;
         }
         try {
-            // Never wipe ambient gradients or tall hero headers (e.g. You tab gradient header)!
-            if (isTallHeroHeader(view, statusBarH)) {
-                return;
-            }
             Drawable bg = view.getBackground();
-            if (isFlatSolidSurfaceDrawable(bg, view, statusBarH)) {
+            if (isFlatNeutralSurfaceDrawable(bg, view, statusBarH)) {
                 view.setBackgroundColor(Color.TRANSPARENT);
             }
-            if (view.getForeground() != null && isFlatSolidSurfaceDrawable(view.getForeground(), view, statusBarH)) {
+            if (view.getForeground() != null
+                    && isFlatNeutralSurfaceDrawable(view.getForeground(), view, statusBarH)) {
                 view.setForeground(null);
             }
             if (view.getElevation() > 0f) {
@@ -1640,6 +1787,97 @@ public final class YouTubeTransparentStatusBarHelper {
             }
         } catch (Exception ex) {
             Logger.printDebug(() -> "clearTopBarOpaqueBackground failed: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * Clears flat neutral black/dark-gray/white surface backgrounds on full-width container
+     * wrappers inside an AppBarLayout / CollapsingToolbarLayout (depth 0..2), allowing full-screen
+     * ambient gradients (such as the You tab's diagonal navy gradient) to shine seamlessly behind
+     * the header while NEVER touching pill buttons, chips, avatars, or colored/gradient drawables.
+     */
+    private static void clearNeutralSurfaceBackgroundsInSubtree(
+            View node,
+            int screenWidth,
+            int statusBarH,
+            int depth
+    ) {
+        if (node == null || depth > 4 || node.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        if (node instanceof TextView || node instanceof ImageView
+                || node instanceof Button || node instanceof EditText) {
+            return;
+        }
+        String name = getViewEntryNameLower(node);
+        if (name.contains("chip") || name.contains("search_box") || name.contains("pill")
+                || name.contains("button")) {
+            return;
+        }
+        if (depth == 0 || node.getWidth() >= (int) (screenWidth * 0.80f)) {
+            Drawable bg = node.getBackground();
+            if (isFlatNeutralSurfaceDrawable(bg, node, statusBarH)) {
+                node.setBackgroundColor(Color.TRANSPARENT);
+                clearedTopBarViews.add(node);
+            }
+            if (node.getForeground() != null
+                    && isFlatNeutralSurfaceDrawable(node.getForeground(), node, statusBarH)) {
+                node.setForeground(null);
+            }
+        }
+        if (node instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) node;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                clearNeutralSurfaceBackgroundsInSubtree(vg.getChildAt(i), screenWidth, statusBarH, depth + 1);
+            }
+        }
+    }
+
+    private static boolean mirrorColoredBackgroundToAppBar(ViewGroup appBar, View source) {
+        if (appBar == null || source == null) {
+            return false;
+        }
+        try {
+            Drawable srcBg = source.getBackground();
+            if (srcBg == null) {
+                return false;
+            }
+            if (srcBg instanceof ColorDrawable) {
+                int c = ((ColorDrawable) srcBg).getColor();
+                Drawable cur = appBar.getBackground();
+                if (!(cur instanceof ColorDrawable) || ((ColorDrawable) cur).getColor() != c) {
+                    appBar.setBackgroundColor(c);
+                    mirroredAppBarBgs.add(appBar);
+                    return true;
+                }
+                mirroredAppBarBgs.add(appBar);
+                return false;
+            }
+            Drawable.ConstantState cs = srcBg.getConstantState();
+            if (cs != null) {
+                Drawable clone = cs.newDrawable(appBar.getResources());
+                if (clone != null) {
+                    appBar.setBackground(clone.mutate());
+                    mirroredAppBarBgs.add(appBar);
+                    return true;
+                }
+            }
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "mirrorColoredBackgroundToAppBar failed: " + ex.getMessage());
+        }
+        return false;
+    }
+
+    private static boolean clearMirroredAppBarBackgroundIfAny(ViewGroup appBar) {
+        if (appBar == null || !mirroredAppBarBgs.remove(appBar)) {
+            return false;
+        }
+        try {
+            appBar.setBackgroundColor(Color.TRANSPARENT);
+            return true;
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "clearMirroredAppBarBackgroundIfAny failed: " + ex.getMessage());
+            return false;
         }
     }
 
@@ -1931,7 +2169,9 @@ public final class YouTubeTransparentStatusBarHelper {
 
     private static boolean applyAppBarFirstChildTopMargin(ViewGroup appBar, int desiredTopPx, int statusBarH) {
         View target = resolveAppBarOffsetTarget(appBar, statusBarH);
-        if (target == null || isTallHeroHeader(appBar, statusBarH) || isTallHeroHeader(target, statusBarH)) {
+        if (target == null || isTallHeroHeader(appBar, statusBarH) || isTallHeroHeader(target, statusBarH)
+                || (!isSubclassNamed(target.getClass(), "Toolbar")
+                && hasColoredOrGradientBackground(target, statusBarH))) {
             return false;
         }
         boolean mutated = false;
@@ -2335,12 +2575,14 @@ public final class YouTubeTransparentStatusBarHelper {
         }
 
         boolean mutated = false;
+        int minSb = getMinStatusBarPx(topBar, statusBarH);
         int maxSb = getMaxStatusBarTolerance(topBar, statusBarH);
+        ViewGroup appBar = null;
         View targetBar = topBar;
         boolean isTallHero = isTallHeroHeader(topBar, statusBarH);
 
         if (topBar instanceof ViewGroup && YouTubeScrollToolbarHelper.isAppBarLayoutClass(topBar)) {
-            ViewGroup appBar = (ViewGroup) topBar;
+            appBar = (ViewGroup) topBar;
             if (state != null) {
                 state.trackedAppBarRef = new WeakReference<>(appBar);
             }
@@ -2362,9 +2604,6 @@ public final class YouTubeTransparentStatusBarHelper {
                 }
                 appBarManagedChild.put(appBar, new WeakReference<>(targetBar));
             }
-            // Keep AppBarLayout itself at y = 0 (paddingTop = 0, topMargin = 0) for standard toolbars;
-            // for tall hero AppBarLayouts (You tab), only clear topMargin so its ambient gradient
-            // reaches y = 0 while preserving any native paddingTop inside the hero header.
             if (isTallHero) {
                 if (readTopMargin(appBar) > 0 && readTopMargin(appBar) <= maxSb && zeroTopMargin(appBar)) {
                     mutated = true;
@@ -2378,39 +2617,67 @@ public final class YouTubeTransparentStatusBarHelper {
             return mutated ? INVARIANT_MUTATED : INVARIANT_DEFER;
         }
 
-        // Tall hero header path (e.g. You tab with ambient navy gradient + Accounts pill + Profile Avatar):
-        // - Keep targetBar at topMargin = 0 so its ambient gradient fills seamlessly all the way to y = 0.
-        // - NEVER offset innerToolbar independently via topMargin (that causes Accounts pill to collide
-        //   with the profile avatar!).
-        // - If targetBar's top content leaf (Accounts pill) is behind the status bar (e.g. right after
-        //   switching from Home tab where topMargin was removed), apply unified idempotent paddingTop
-        //   on targetBar so Toolbar AND Profile Avatar move down TOGETHER by statusBarH!
+        View innerTb = (targetBar instanceof ViewGroup && !isSubclassNamed(targetBar.getClass(), "Toolbar"))
+                ? findToolbarInsideCollapsing((ViewGroup) targetBar, 0)
+                : null;
+        boolean appBarColored = appBar != null
+                && !mirroredAppBarBgs.contains(appBar)
+                && hasColoredOrGradientBackground(appBar, statusBarH);
+        boolean targetColored = hasColoredOrGradientBackground(targetBar, statusBarH);
+        boolean innerColored = innerTb != null && hasColoredOrGradientBackground(innerTb, statusBarH);
+        boolean anyColored = appBarColored || targetColored || innerColored;
+
+        if (state != null && appBar != null) {
+            state.trackedAppBarColoredMode = anyColored;
+        }
+
+        // Tall hero header path (You tab OR tall Playlist hero header):
+        // - Keep targetBar at topMargin = 0 and pull uncolored ancestors to y = 0 so the hero
+        //   gradient (whether on a full-screen backdrop or on targetBar itself) stretches seamlessly
+        //   from y = 0 behind the status bar!
+        // - NEVER offset innerToolbar independently via topMargin (prevents Accounts pill / avatar collision).
+        // - If the top content leaf would sit behind the status bar, apply unified idempotent paddingTop
+        //   on targetBar so Toolbar AND hero content move down TOGETHER below the status bar!
         if (isTallHero) {
-            int removedTopMargin = 0;
+            if (appBar != null && !innerColored && clearMirroredAppBarBackgroundIfAny(appBar)) {
+                mutated = true;
+            }
+            int pulledUpPx = 0;
             MarginRecord existingRec = marginRecords.get(targetBar);
             if (existingRec != null && existingRec.appliedPx > 0) {
-                removedTopMargin = existingRec.appliedPx;
+                pulledUpPx += existingRec.appliedPx;
                 if (setIdempotentTopMargin(targetBar, 0)) {
                     mutated = true;
                 }
+            } else {
+                int nativeMargin = readTopMargin(targetBar);
+                if (nativeMargin >= minSb && nativeMargin <= maxSb && zeroTopMargin(targetBar)) {
+                    pulledUpPx += nativeMargin;
+                    mutated = true;
+                }
             }
-            if (targetBar instanceof ViewGroup) {
-                View innerTb = findToolbarInsideCollapsing((ViewGroup) targetBar, 0);
-                if (innerTb != null) {
-                    MarginRecord innerRec = marginRecords.get(innerTb);
-                    if (innerRec != null && innerRec.appliedPx > 0 && setIdempotentTopMargin(innerTb, 0)) {
-                        mutated = true;
-                    }
+            if (innerTb != null) {
+                MarginRecord innerRec = marginRecords.get(innerTb);
+                if (innerRec != null && innerRec.appliedPx > 0 && setIdempotentTopMargin(innerTb, 0)) {
+                    mutated = true;
                 }
             }
             targetBar.getLocationOnScreen(tmpLoc);
-            int targetBarTop = tmpLoc[1] - decorTop - removedTopMargin;
+            int curTargetTop = tmpLoc[1] - decorTop - pulledUpPx;
+            if (curTargetTop >= minSb) {
+                int ancPulled = pullUncoloredAncestorsToZero(targetBar, decorView, statusBarH, minSb, maxSb);
+                if (ancPulled > 0) {
+                    pulledUpPx += ancPulled;
+                    mutated = true;
+                }
+            }
+            int targetBarTop = tmpLoc[1] - decorTop - pulledUpPx;
             int barContentTop = targetBarTop + targetBar.getPaddingTop();
             View contentAnchor = findToolbarContentLeaf(targetBar, screenW, statusBarH, 0);
             int leafTop = barContentTop;
             if (contentAnchor != null) {
                 contentAnchor.getLocationOnScreen(tmpLoc);
-                leafTop = tmpLoc[1] - decorTop - removedTopMargin;
+                leafTop = tmpLoc[1] - decorTop - pulledUpPx;
             }
             int tol2dp = YouTubeFullscreenFilter.dpToPx(targetBar.getResources(), 2);
             int minCollide = desiredTop - tol2dp;
@@ -2422,9 +2689,67 @@ public final class YouTubeTransparentStatusBarHelper {
             return mutated ? INVARIANT_MUTATED : INVARIANT_CLEAN;
         }
 
-        // Standard toolbar path (Home, Subscriptions, Playlists, etc.):
-        // If this shared MainCollapsingToolbarLayout previously carried hero PadRecord from the You
-        // tab, revert that paddingTop cleanly before applying topMargin.
+        // Colored / gradient standard-height header path (e.g. Playlist toolbar header):
+        // Stretch the playlist color/gradient seamlessly to y = 0 behind the status bar while keeping
+        // the Toolbar icons (<-, search, :) strictly at y = statusBarH (never behind the status bar!).
+        if (targetColored && !isSubclassNamed(targetBar.getClass(), "Toolbar")) {
+            if (appBar != null && clearMirroredAppBarBackgroundIfAny(appBar)) {
+                mutated = true;
+            }
+            int pulledUpPx = 0;
+            MarginRecord existingRec = marginRecords.get(targetBar);
+            if (existingRec != null && existingRec.appliedPx > 0) {
+                pulledUpPx += existingRec.appliedPx;
+                if (setIdempotentTopMargin(targetBar, 0)) {
+                    mutated = true;
+                }
+            } else {
+                int nativeMargin = readTopMargin(targetBar);
+                if (nativeMargin >= minSb && nativeMargin <= maxSb && zeroTopMargin(targetBar)) {
+                    pulledUpPx += nativeMargin;
+                    mutated = true;
+                }
+            }
+            targetBar.getLocationOnScreen(tmpLoc);
+            int curTargetTop = tmpLoc[1] - decorTop - pulledUpPx;
+            if (curTargetTop >= minSb) {
+                int ancPulled = pullUncoloredAncestorsToZero(targetBar, decorView, statusBarH, minSb, maxSb);
+                if (ancPulled > 0) {
+                    pulledUpPx += ancPulled;
+                    mutated = true;
+                }
+            }
+            if (innerTb != null && stripInternalToolbarStatusBarPadding(innerTb, minSb, maxSb)) {
+                mutated = true;
+            }
+            if (setIdempotentTopPadding(targetBar, desiredTop)) {
+                mutated = true;
+            }
+            return mutated ? INVARIANT_MUTATED : INVARIANT_CLEAN;
+        }
+
+        // If AppBarLayout or its inner Toolbar holds a colored/gradient Playlist background, pull
+        // uncolored ancestors to y = 0 and mirror inner Toolbar's color onto AppBarLayout so y = 0..statusBarH
+        // seamlessly matches while MainCollapsingToolbarLayout stays offset via topMargin = desiredTop!
+        if (appBar != null && (innerColored || (targetColored && isSubclassNamed(targetBar.getClass(), "Toolbar")))) {
+            View colorSource = innerColored ? innerTb : targetBar;
+            if (pullUncoloredAncestorsToZero(appBar, decorView, statusBarH, minSb, maxSb) > 0) {
+                mutated = true;
+            }
+            if (mirrorColoredBackgroundToAppBar(appBar, colorSource)) {
+                mutated = true;
+            }
+        } else if (appBar != null && appBarColored) {
+            if (pullUncoloredAncestorsToZero(appBar, decorView, statusBarH, minSb, maxSb) > 0) {
+                mutated = true;
+            }
+        } else if (appBar != null && clearMirroredAppBarBackgroundIfAny(appBar)) {
+            mutated = true;
+        }
+
+        // Standard neutral toolbar path (Home, Subscriptions, Search, etc.):
+        // If this shared MainCollapsingToolbarLayout previously carried hero/colored PadRecord,
+        // revert that paddingTop cleanly before applying topMargin.
         PadRecord prevPad = padRecords.get(targetBar);
         if (prevPad != null && prevPad.appliedPx > 0 && setIdempotentTopPadding(targetBar, 0)) {
             mutated = true;
@@ -2433,7 +2758,6 @@ public final class YouTubeTransparentStatusBarHelper {
         // If YouTube's own code applied status-bar paddingTop directly inside a fixed-height Toolbar
         // or MainCollapsingToolbarLayout (or its inner Toolbar), strip that internal paddingTop so
         // it cannot squish icons/text!
-        int minSb = getMinStatusBarPx(targetBar, statusBarH);
         if (stripInternalToolbarStatusBarPadding(targetBar, minSb, maxSb)) {
             mutated = true;
         }
@@ -2647,6 +2971,36 @@ public final class YouTubeTransparentStatusBarHelper {
         return INVARIANT_CLEAN;
     }
 
+    private static int pullUncoloredAncestorsToZero(
+            View startNode,
+            View decorView,
+            int statusBarH,
+            int minSb,
+            int maxSb
+    ) {
+        int pulled = 0;
+        List<View> chain = buildAncestorChain(startNode, startNode, decorView);
+        for (int i = chain.size() - 1; i > 0; i--) {
+            View anc = chain.get(i);
+            if (hasColoredOrGradientBackground(anc, statusBarH)) {
+                continue;
+            }
+            int pTop = anc.getPaddingTop();
+            if (pTop >= minSb && pTop <= maxSb && zeroTopPadding(anc)) {
+                ensureZeroTopInsetsGuard(anc);
+                unclipContainer(anc);
+                pulled += pTop;
+            }
+            int mTop = readTopMargin(anc);
+            if (mTop >= minSb && mTop <= maxSb && zeroTopMargin(anc)) {
+                ensureZeroTopInsetsGuard(anc);
+                unclipContainer(anc);
+                pulled += mTop;
+            }
+        }
+        return pulled;
+    }
+
     private static List<View> buildAncestorChain(View startNode, View targetBar, View decorView) {
         List<View> chain = new ArrayList<>(16);
         View cur = startNode;
@@ -2781,26 +3135,16 @@ public final class YouTubeTransparentStatusBarHelper {
                             && !hasTrackedTopBarAncestor(vg, topBarCandidates, decorRoot)) {
                         topBarCandidates.add(vg);
                     }
-                    if (transparentTopBar && vg.isLaidOut() && h > 0 && !isTallHero) {
-                        clearTopBarOpaqueBackground(vg, statusBarHeight);
-                        clearedTopBarViews.add(vg);
+                    if (transparentTopBar && vg.isLaidOut() && h > 0) {
+                        // Clear ONLY flat neutral black/dark-gray/white surface backgrounds across
+                        // AppBarLayout & its full-width wrappers (fixing the You-tab black rectangle
+                        // over the diagonal navy gradient) while ALWAYS preserving colored/gradient
+                        // playlist headers and pill buttons!
+                        clearNeutralSurfaceBackgroundsInSubtree(vg, screenWidth, statusBarHeight, 0);
                         unclipContainer(vg);
-                        if (isAppBar) {
-                            int abCount = vg.getChildCount();
-                            for (int i = 0; i < abCount; i++) {
-                                View abChild = vg.getChildAt(i);
-                                if (abChild != null && abChild.getVisibility() == View.VISIBLE
-                                        && !(abChild instanceof TextView) && !(abChild instanceof ImageView)
-                                        && abChild.getWidth() >= (int) (screenWidth * 0.80f)
-                                        && abChild.getHeight() > 0
-                                        && abChild.getHeight() <= statusBarHeight + YouTubeFullscreenFilter.dpToPx(res, 112)) {
-                                    String chName = getViewEntryNameLower(abChild);
-                                    if (!chName.contains("chip") && !chName.contains("search_box")) {
-                                        clearTopBarOpaqueBackground(abChild, statusBarHeight);
-                                        clearedTopBarViews.add(abChild);
-                                    }
-                                }
-                            }
+                        if (!isTallHero && !hasColoredOrGradientBackground(vg, statusBarHeight)) {
+                            clearTopBarOpaqueBackground(vg, statusBarHeight);
+                            clearedTopBarViews.add(vg);
                         }
                     }
                 }
@@ -2919,8 +3263,76 @@ public final class YouTubeTransparentStatusBarHelper {
             return mutated;
         }
 
+        // Stretch full-width decorative colored/gradient backdrop views (e.g. Playlist gradient
+        // backdrop starting at y = statusBarH due to topMargin) up to y = 0 behind the status bar.
+        if (maybeStretchDecorativeGradientBackdrop(view, decorRoot, screenWidth, decorTop, statusBarHeight, loc)) {
+            return true;
+        }
+
         if (suppressScrims) {
             maybeSilenceTopStatusBarLeafScrim(view, screenWidth, decorTop, statusBarHeight, loc);
+        }
+        return false;
+    }
+
+    private static boolean maybeStretchDecorativeGradientBackdrop(
+            View view,
+            View decorRoot,
+            int screenWidth,
+            int decorTop,
+            int statusBarHeight,
+            int[] loc
+    ) {
+        if (view == null || view instanceof TextView || view instanceof Button
+                || view instanceof EditText || view instanceof ProgressBar
+                || view instanceof SurfaceView || view instanceof TextureView) {
+            return false;
+        }
+        if (hasAppBarAncestor(view, decorRoot)) {
+            return false;
+        }
+        int w = view.getWidth();
+        int h = view.getHeight();
+        if (w < (int) (screenWidth * 0.85f)
+                || h < YouTubeFullscreenFilter.dpToPx(view.getResources(), 120)) {
+            return false;
+        }
+        boolean hasVisualBackdrop = hasColoredOrGradientBackground(view, statusBarHeight)
+                || (view instanceof ImageView && ((ImageView) view).getDrawable() != null);
+        if (!hasVisualBackdrop) {
+            return false;
+        }
+        int minSb = getMinStatusBarPx(view, statusBarHeight);
+        int maxSb = getMaxStatusBarTolerance(view, statusBarHeight);
+        int mTop = readTopMargin(view);
+        if (mTop < minSb || mTop > maxSb) {
+            return false;
+        }
+        view.getLocationOnScreen(loc);
+        int vTop = loc[1] - decorTop;
+        if (vTop < minSb || vTop > maxSb) {
+            return false;
+        }
+        try {
+            ViewGroup.LayoutParams lp = view.getLayoutParams();
+            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                if (!pulledBackdropRecords.containsKey(view)) {
+                    pulledBackdropRecords.put(
+                            view,
+                            new PulledBackdropRecord(mlp.topMargin, mlp.height, mlp.height > 0)
+                    );
+                }
+                int shifted = mlp.topMargin;
+                mlp.topMargin = 0;
+                if (mlp.height > 0) {
+                    mlp.height += shifted;
+                }
+                view.setLayoutParams(mlp);
+                return true;
+            }
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "maybeStretchDecorativeGradientBackdrop failed: " + ex.getMessage());
         }
         return false;
     }
