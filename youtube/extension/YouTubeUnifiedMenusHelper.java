@@ -1315,7 +1315,8 @@ public final class YouTubeUnifiedMenusHelper {
      * (identical to official Morphe CaptionMenu.applySwitchStyle).
      */
     private static void applyYouTubeSwitchStyle(@NonNull Switch toggle, @NonNull Context context) {
-        final boolean isDark = ThemeUtils.isDarkThemeEnabled();
+        final int fg = ThemeUtils.getAppForegroundColor();
+        final boolean isDark = (Color.red(fg) + Color.green(fg) + Color.blue(fg)) > 382;
         final int activeTrack = isDark
                 ? switchColor(context, "yt_ref_color_constants_baseline_opaque_white1_overlay10", 0xFFE6E6E6)
                 : 0xFF0F0F0F;
