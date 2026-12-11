@@ -75,7 +75,8 @@ import app.morphe.extension.shared.ui.Dim;
 @SuppressWarnings("unused")
 public final class YouTubeUnifiedMenusHelper {
 
-    private static final String INJECTED_TAG = "morphe_yt_unified_menus_injected";
+    private static final Set<View> injectedFlyoutRoots =
+            Collections.newSetFromMap(new WeakHashMap<>());
 
     private static final int MENU_NONE = 0;
     private static final int MENU_WATCH_OVERFLOW = 1;
@@ -174,14 +175,18 @@ public final class YouTubeUnifiedMenusHelper {
     // =========================================================================
 
     public static void onUnifiedMenusPatchEnabled(@Nullable Activity activity) {
-        patchEnabled = true;
-        if (activity == null) {
-            return;
+        try {
+            patchEnabled = true;
+            if (activity == null) {
+                return;
+            }
+            currentActivityRef = new WeakReference<>(activity);
+            registerLifecycleOnce(activity);
+            installWatchTouchObserver(activity);
+            MAIN_HANDLER.post(YouTubeUnifiedMenusHelper::syncPortraitGearButtonVisibility);
+        } catch (Exception ex) {
+            Logger.printException(() -> "onUnifiedMenusPatchEnabled failure", ex);
         }
-        currentActivityRef = new WeakReference<>(activity);
-        registerLifecycleOnce(activity);
-        installWatchTouchObserver(activity);
-        MAIN_HANDLER.post(YouTubeUnifiedMenusHelper::syncPortraitGearButtonVisibility);
     }
 
     public static void refreshFromSettings() {
@@ -197,40 +202,44 @@ public final class YouTubeUnifiedMenusHelper {
 
     /**
      * Hooked right before every return-object in BaseBottomSheetDialogFragment.onCreateDialog(Bundle).
-     * Never cloaks, delays, or hijacks dialogs on normal open — simply attaches an attach listener
+     * Never cloaks, delays, or hijacks dialogs on normal open - simply attaches an attach listener
      * to inject native rows in place at 0ms when the watch three-dot sheet is shown.
      */
     public static void onBottomSheetDialogCreated(@Nullable Dialog dialog) {
         if (!isActive() || dialog == null) {
             return;
         }
-        if (YouTubeSleepTimerHelper.isAutomationActive()) {
-            return;
-        }
-
-        // If we are running a single-item cold trigger (only after the user tapped a cold row),
-        // track this temporary dialog so we can dismiss it once the target handler fires.
-        if (pendingColdAction != null) {
-            coldTempDialogRef = new WeakReference<>(dialog);
-            return;
-        }
-
-        Window window = dialog.getWindow();
-        if (window == null) {
-            return;
-        }
-        View decorView = window.getDecorView();
-        decorView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override
-            public void onViewAttachedToWindow(@NonNull View view) {
-                view.post(() -> tryInjectIntoFlyout(dialog, null, view, 0));
+        try {
+            if (YouTubeSleepTimerHelper.isAutomationActive()) {
+                return;
             }
 
-            @Override
-            public void onViewDetachedFromWindow(@NonNull View view) {
-                view.removeOnAttachStateChangeListener(this);
+            // If we are running a single-item cold trigger (only after the user tapped a cold row),
+            // track this temporary dialog so we can dismiss it once the target handler fires.
+            if (pendingColdAction != null) {
+                coldTempDialogRef = new WeakReference<>(dialog);
+                return;
             }
-        });
+
+            Window window = dialog.getWindow();
+            if (window == null) {
+                return;
+            }
+            View decorView = window.getDecorView();
+            decorView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override
+                public void onViewAttachedToWindow(@NonNull View view) {
+                    view.post(() -> tryInjectIntoFlyout(dialog, null, view, 0));
+                }
+
+                @Override
+                public void onViewDetachedFromWindow(@NonNull View view) {
+                    view.removeOnAttachStateChangeListener(this);
+                }
+            });
+        } catch (Exception ex) {
+            Logger.printException(() -> "onBottomSheetDialogCreated failure", ex);
+        }
     }
 
     /**
@@ -240,38 +249,42 @@ public final class YouTubeUnifiedMenusHelper {
         if (!isActive() || popupWindow == null) {
             return;
         }
-        if (YouTubeSleepTimerHelper.isAutomationActive()) {
-            return;
-        }
-        if (pendingColdAction != null) {
-            coldTempPopupRef = new WeakReference<>(popupWindow);
-            return;
-        }
-        if (!YouTubeAddonSettings.UNIFIED_MENUS_UNIFY_PLAYER_GEAR.get()
-                || !YouTubeAddonSettings.UNIFIED_MENUS_FLATTEN_MORE.get()) {
-            return;
-        }
-
-        MAIN_HANDLER.post(() -> {
-            View contentView = popupWindow.getContentView();
-            if (contentView == null) {
+        try {
+            if (YouTubeSleepTimerHelper.isAutomationActive()) {
                 return;
             }
-            contentView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override
-                public void onViewAttachedToWindow(@NonNull View view) {
-                    view.post(() -> tryInjectIntoFlyout(null, popupWindow, view, 0));
-                }
+            if (pendingColdAction != null) {
+                coldTempPopupRef = new WeakReference<>(popupWindow);
+                return;
+            }
+            if (!YouTubeAddonSettings.UNIFIED_MENUS_UNIFY_PLAYER_GEAR.get()
+                    || !YouTubeAddonSettings.UNIFIED_MENUS_FLATTEN_MORE.get()) {
+                return;
+            }
 
-                @Override
-                public void onViewDetachedFromWindow(@NonNull View view) {
-                    view.removeOnAttachStateChangeListener(this);
+            MAIN_HANDLER.post(() -> {
+                View contentView = popupWindow.getContentView();
+                if (contentView == null) {
+                    return;
+                }
+                contentView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                    @Override
+                    public void onViewAttachedToWindow(@NonNull View view) {
+                        view.post(() -> tryInjectIntoFlyout(null, popupWindow, view, 0));
+                    }
+
+                    @Override
+                    public void onViewDetachedFromWindow(@NonNull View view) {
+                        view.removeOnAttachStateChangeListener(this);
+                    }
+                });
+                if (contentView.isAttachedToWindow()) {
+                    contentView.post(() -> tryInjectIntoFlyout(null, popupWindow, contentView, 0));
                 }
             });
-            if (contentView.isAttachedToWindow()) {
-                contentView.post(() -> tryInjectIntoFlyout(null, popupWindow, contentView, 0));
-            }
-        });
+        } catch (Exception ex) {
+            Logger.printException(() -> "onPopupWindowFlyoutCreated failure", ex);
+        }
     }
 
     /**
@@ -356,50 +369,54 @@ public final class YouTubeUnifiedMenusHelper {
             @NonNull View rootView,
             int attempt
     ) {
-        if (!isActive() || !rootView.isAttachedToWindow()) {
-            return;
-        }
-        if (dialog != null && !dialog.isShowing()) {
-            return;
-        }
-        if (popupWindow != null && !popupWindow.isShowing()) {
-            return;
-        }
-        if (INJECTED_TAG.equals(rootView.getTag(android.R.id.content))) {
-            return;
-        }
-        if (isShortsPlayerOpen() || !isWatchPageMaximized()) {
-            return;
-        }
-
-        // Feed-card / related-video three-dot menus carry a non-empty flyout video ID in Morphe.
-        if (!getMorpheFlyoutVideoId().isEmpty()) {
-            return;
-        }
-
-        View appList = findMenuListView(rootView);
-        if (appList == null) {
-            if (attempt < 2) {
-                rootView.postDelayed(() -> tryInjectIntoFlyout(dialog, popupWindow, rootView, attempt + 1), 65L);
+        try {
+            if (!isActive() || !rootView.isAttachedToWindow()) {
+                return;
             }
-            return;
-        }
-
-        List<String> rowLabels = collectRowLabels(appList);
-        if (rowLabels.isEmpty()) {
-            if (attempt < 3) {
-                rootView.postDelayed(() -> tryInjectIntoFlyout(dialog, popupWindow, rootView, attempt + 1), 65L);
+            if (dialog != null && !dialog.isShowing()) {
+                return;
             }
-            return;
-        }
+            if (popupWindow != null && !popupWindow.isShowing()) {
+                return;
+            }
+            if (injectedFlyoutRoots.contains(rootView)) {
+                return;
+            }
+            if (isShortsPlayerOpen() || !isWatchPageMaximized()) {
+                return;
+            }
 
-        int menuType = classifyMenu(rowLabels);
-        if (menuType == MENU_NONE) {
-            return;
-        }
+            // Feed-card / related-video three-dot menus carry a non-empty flyout video ID in Morphe.
+            if (!getMorpheFlyoutVideoId().isEmpty()) {
+                return;
+            }
 
-        rootView.setTag(android.R.id.content, INJECTED_TAG);
-        injectUnifiedRowsIntoSheet(dialog, popupWindow, rootView, appList, menuType);
+            View appList = findMenuListView(rootView);
+            if (appList == null) {
+                if (attempt < 2) {
+                    rootView.postDelayed(() -> tryInjectIntoFlyout(dialog, popupWindow, rootView, attempt + 1), 65L);
+                }
+                return;
+            }
+
+            List<String> rowLabels = collectRowLabels(appList);
+            if (rowLabels.isEmpty()) {
+                if (attempt < 3) {
+                    rootView.postDelayed(() -> tryInjectIntoFlyout(dialog, popupWindow, rootView, attempt + 1), 65L);
+                }
+                return;
+            }
+
+            int menuType = classifyMenu(rowLabels);
+            if (menuType == MENU_NONE) {
+                return;
+            }
+
+            injectedFlyoutRoots.add(rootView);
+            injectUnifiedRowsIntoSheet(dialog, popupWindow, rootView, appList, menuType);
+        } catch (Exception ex) {
+            Logger.printException(() -> "tryInjectIntoFlyout failure", ex);
+        }
     }
 
     /**
