@@ -398,6 +398,10 @@ public final class YouTubeTransparentStatusBarHelper {
             return;
         }
         try {
+            if (YouTubeFullscreenFilter.isFullscreenBlackBarActiveForWindow(window)) {
+                window.setStatusBarColor(Color.TRANSPARENT);
+                return;
+            }
             boolean tracked = isTrackedYouTubeWindow(window);
             if (tracked) {
                 hasLastAppStatusBarColor = true;
@@ -419,6 +423,10 @@ public final class YouTubeTransparentStatusBarHelper {
         }
         try {
             if (Build.VERSION.SDK_INT >= 30) {
+                if (YouTubeFullscreenFilter.isFullscreenBlackBarActiveForWindow(window)) {
+                    window.setDecorFitsSystemWindows(false);
+                    return;
+                }
                 boolean tracked = isTrackedYouTubeWindow(window);
                 if (tracked) {
                     hasLastAppDecorFits = true;
@@ -441,6 +449,10 @@ public final class YouTubeTransparentStatusBarHelper {
         }
         try {
             if (Build.VERSION.SDK_INT >= 29) {
+                if (YouTubeFullscreenFilter.isFullscreenBlackBarActiveForWindow(window)) {
+                    window.setStatusBarContrastEnforced(false);
+                    return;
+                }
                 boolean tracked = isTrackedYouTubeWindow(window);
                 if (tracked) {
                     hasLastAppStatusBarContrast = true;
@@ -465,6 +477,14 @@ public final class YouTubeTransparentStatusBarHelper {
             return;
         }
         try {
+            if (YouTubeFullscreenFilter.isFullscreenBlackBarActiveForView(view)
+                    && !(listener instanceof WrappedInsetsListener)
+                    && !(listener instanceof ZeroTopPassThroughListener)) {
+                View.OnApplyWindowInsetsListener wrapped =
+                        YouTubeFullscreenFilter.wrapFullscreenInsetsListener(view, listener);
+                view.setOnApplyWindowInsetsListener(wrapped);
+                return;
+            }
             if (!isActive() || !isViewInTrackedWindow(view)
                     || listener instanceof WrappedInsetsListener
                     || listener instanceof ZeroTopPassThroughListener) {
