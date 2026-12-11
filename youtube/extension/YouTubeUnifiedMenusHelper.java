@@ -147,7 +147,11 @@ public final class YouTubeUnifiedMenusHelper {
     private static final long COLD_POLL_INTERVAL_MS = 35L;
     private static final long WATCH_ACTION_TAP_WINDOW_MS = 1800L;
 
-    // Best-effort mirrored toggle states for YouTube 'More' toggles synced from live YouTube rows.
+    private static final String STATE_PREFS_NAME = "morphe_yt_unified_menus_state";
+    private static final String PREF_KEY_AMBIENT_MODE = "ambient_mode";
+    private static final String PREF_KEY_STABLE_VOLUME = "stable_volume";
+
+    // Mirrored toggle states for YouTube 'More' toggles, persisted across app restarts where YouTube persists them.
     private static volatile Boolean cachedLoopVideoState = null;
     private static volatile Boolean cachedAmbientModeState = null;
     private static volatile Boolean cachedStableVolumeState = null;
@@ -192,6 +196,8 @@ public final class YouTubeUnifiedMenusHelper {
     private static volatile boolean pendingColdNeedsMore = false;
     private static volatile boolean pendingColdMoreTriggered = false;
     private static volatile boolean pendingColdKeepUnifiedOpen = false;
+    @Nullable
+    private static volatile Boolean pendingColdDesiredState = null;
     private static volatile WeakReference<Dialog> coldTempDialogRef = new WeakReference<>(null);
     private static final List<WeakReference<Dialog>> coldTempDialogs =
             Collections.synchronizedList(new ArrayList<>());
@@ -218,6 +224,7 @@ public final class YouTubeUnifiedMenusHelper {
                 return;
             }
             currentActivityRef = new WeakReference<>(activity);
+            hydratePersistedToggleStates(activity);
             registerLifecycleOnce(activity);
             installWatchTouchObserver(activity);
             MAIN_HANDLER.post(YouTubeUnifiedMenusHelper::syncPortraitGearButtonVisibility);
@@ -379,7 +386,6 @@ public final class YouTubeUnifiedMenusHelper {
             cachedTapHandlers.clear();
             cachedCommands.clear();
             cachedLoopVideoState = null;
-            cachedSleepTimerLabel = null;
         }
     }
 
@@ -501,7 +507,7 @@ public final class YouTubeUnifiedMenusHelper {
                     + " appListH=" + appList.getHeight()
                     + " children=" + (appList instanceof ViewGroup vg ? vg.getChildCount() : -1));
             if (menuType == MENU_NONE) {
-                observeLiveMoreStatesFromLabels(rowLabels);
+                observeLiveMoreStatesFromLabels(rootView.getContext(), rowLabels, null);
                 if (dialog != null) {
                     Logger.printDebug(() -> describeSheetGeometry("NonOverflowSheet", dialog, rootView, appList));
                 }
@@ -806,12 +812,12 @@ public final class YouTubeUnifiedMenusHelper {
             loopSwitch.setTag(suppressLoopCallback);
             activeToggleSwitches.put(ACTION_LOOP_VIDEO, new WeakReference<>(loopSwitch));
             Runnable toggleLoopAction = () -> {
-                boolean newState = !loopSwitch.isChecked();
+                final boolean newState = !loopSwitch.isChecked();
                 cachedLoopVideoState = newState;
                 armKeepUnifiedMenuOpen(1200L);
                 setSwitchCheckedSilently(loopSwitch, newState);
                 if (!setLoopVideoEnabled(newState)) {
-                    triggerToggleActionKeepingMenuOpen(ACTION_LOOP_VIDEO);
+                    triggerToggleActionKeepingMenuOpen(ACTION_LOOP_VIDEO, newState);
                 }
             };
             loopSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
@@ -821,7 +827,7 @@ public final class YouTubeUnifiedMenusHelper {
                 cachedLoopVideoState = isChecked;
                 armKeepUnifiedMenuOpen(1200L);
                 if (!setLoopVideoEnabled(isChecked)) {
-                    triggerToggleActionKeepingMenuOpen(ACTION_LOOP_VIDEO);
+                    triggerToggleActionKeepingMenuOpen(ACTION_LOOP_VIDEO, isChecked);
                 }
             });
             injectedSection.addView(buildConsistentNativeRow(
@@ -848,19 +854,19 @@ public final class YouTubeUnifiedMenusHelper {
             ambientSwitch.setTag(suppressAmbientCallback);
             activeToggleSwitches.put(ACTION_AMBIENT_MODE, new WeakReference<>(ambientSwitch));
             Runnable applyAmbientToggle = () -> {
-                boolean newState = !ambientSwitch.isChecked();
-                cachedAmbientModeState = newState;
+                final boolean newState = !ambientSwitch.isChecked();
+                setAmbientModeState(context, newState);
                 armKeepUnifiedMenuOpen(2400L);
                 setSwitchCheckedSilently(ambientSwitch, newState);
-                triggerToggleActionKeepingMenuOpen(ACTION_AMBIENT_MODE);
+                triggerToggleActionKeepingMenuOpen(ACTION_AMBIENT_MODE, newState);
             };
             ambientSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
                 if (suppressAmbientCallback[0]) {
                     return;
                 }
-                cachedAmbientModeState = isChecked;
+                setAmbientModeState(context, isChecked);
                 armKeepUnifiedMenuOpen(2400L);
-                triggerToggleActionKeepingMenuOpen(ACTION_AMBIENT_MODE);
+                triggerToggleActionKeepingMenuOpen(ACTION_AMBIENT_MODE, isChecked);
             });
             injectedSection.addView(buildConsistentNativeRow(
                     context,
@@ -883,19 +889,19 @@ public final class YouTubeUnifiedMenusHelper {
             stableSwitch.setTag(suppressStableCallback);
             activeToggleSwitches.put(ACTION_STABLE_VOLUME, new WeakReference<>(stableSwitch));
             Runnable applyStableToggle = () -> {
-                boolean newState = !stableSwitch.isChecked();
-                cachedStableVolumeState = newState;
+                final boolean newState = !stableSwitch.isChecked();
+                setStableVolumeState(context, newState);
                 armKeepUnifiedMenuOpen(2400L);
                 setSwitchCheckedSilently(stableSwitch, newState);
-                triggerToggleActionKeepingMenuOpen(ACTION_STABLE_VOLUME);
+                triggerToggleActionKeepingMenuOpen(ACTION_STABLE_VOLUME, newState);
             };
             stableSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
                 if (suppressStableCallback[0]) {
                     return;
                 }
-                cachedStableVolumeState = isChecked;
+                setStableVolumeState(context, isChecked);
                 armKeepUnifiedMenuOpen(2400L);
-                triggerToggleActionKeepingMenuOpen(ACTION_STABLE_VOLUME);
+                triggerToggleActionKeepingMenuOpen(ACTION_STABLE_VOLUME, isChecked);
             });
             injectedSection.addView(buildConsistentNativeRow(
                     context,
@@ -985,9 +991,27 @@ public final class YouTubeUnifiedMenusHelper {
 
     /**
      * Parses YouTube's live More-submenu row labels (e.g. "Ambient mode Switch button is off")
-     * so our inline toggle switches always mirror YouTube's real state instead of guessing.
+     * so our inline toggle switches always mirror YouTube's real state and persist it across restarts.
      */
-    private static void observeLiveMoreStatesFromLabels(@NonNull List<String> rowLabels) {
+    private static void observeLiveMoreStatesFromLabels(
+            @Nullable Context context,
+            @NonNull List<String> rowLabels,
+            @Nullable String skipAction
+    ) {
+        Context appCtx = resolveAppContext(context);
+        String locLoop = appCtx != null
+                ? resolveString(appCtx, "single_loop_title", "loop_video", "").toLowerCase(Locale.ROOT)
+                : "";
+        String locAmbient = appCtx != null
+                ? resolveString(appCtx, "cinematic_lighting_title", "ambient_mode", "").toLowerCase(Locale.ROOT)
+                : "";
+        String locStable = appCtx != null
+                ? resolveString(appCtx, "drc_audio_title", "stable_volume", "").toLowerCase(Locale.ROOT)
+                : "";
+        String locSleep = appCtx != null
+                ? resolveString(appCtx, "sleep_timer_content_title", "sleep_timer", "").toLowerCase(Locale.ROOT)
+                : "";
+
         for (String raw : rowLabels) {
             String lower = raw.toLowerCase(Locale.ROOT).trim();
             if (lower.isEmpty()) {
@@ -995,23 +1019,43 @@ public final class YouTubeUnifiedMenusHelper {
             }
             Boolean switchState = parseSwitchStateFromLabel(lower);
             if (switchState != null) {
-                if (lower.startsWith("loop video")) {
-                    cachedLoopVideoState = switchState;
-                    syncActiveToggleSwitch(ACTION_LOOP_VIDEO, switchState);
-                } else if (lower.startsWith("ambient mode")) {
-                    cachedAmbientModeState = switchState;
-                    syncActiveToggleSwitch(ACTION_AMBIENT_MODE, switchState);
-                } else if (lower.startsWith("stable volume")) {
-                    cachedStableVolumeState = switchState;
-                    syncActiveToggleSwitch(ACTION_STABLE_VOLUME, switchState);
+                if (matchesLabelPrefix(lower, "loop video", locLoop)) {
+                    if (!ACTION_LOOP_VIDEO.equals(skipAction)) {
+                        cachedLoopVideoState = switchState;
+                        syncActiveToggleSwitch(ACTION_LOOP_VIDEO, switchState);
+                    }
+                } else if (matchesLabelPrefix(lower, "ambient mode", locAmbient)) {
+                    if (!ACTION_AMBIENT_MODE.equals(skipAction)) {
+                        setAmbientModeState(appCtx, switchState);
+                        syncActiveToggleSwitch(ACTION_AMBIENT_MODE, switchState);
+                    }
+                } else if (matchesLabelPrefix(lower, "stable volume", locStable)) {
+                    if (!ACTION_STABLE_VOLUME.equals(skipAction)) {
+                        setStableVolumeState(appCtx, switchState);
+                        syncActiveToggleSwitch(ACTION_STABLE_VOLUME, switchState);
+                    }
                 }
             } else if (lower.startsWith("sleep timer ")) {
                 String val = raw.substring("sleep timer ".length()).trim();
                 if (!val.isEmpty()) {
                     cachedSleepTimerLabel = val;
                 }
+            } else if (!locSleep.isEmpty() && lower.startsWith(locSleep + " ")) {
+                String val = raw.substring(locSleep.length()).trim();
+                if (!val.isEmpty()) {
+                    cachedSleepTimerLabel = val;
+                }
             }
         }
+    }
+
+    private static boolean matchesLabelPrefix(
+            @NonNull String lowerLabel,
+            @NonNull String englishPrefix,
+            @NonNull String localizedPrefix
+    ) {
+        return lowerLabel.startsWith(englishPrefix)
+                || (!localizedPrefix.isEmpty() && lowerLabel.startsWith(localizedPrefix));
     }
 
     @Nullable
@@ -1732,17 +1776,97 @@ public final class YouTubeUnifiedMenusHelper {
         return false;
     }
 
-    private static boolean isAmbientModeEnabled(@NonNull Context context) {
+    @Nullable
+    private static Context resolveAppContext(@Nullable Context context) {
+        Context ctx = context != null ? context : currentActivityRef.get();
+        if (ctx == null) {
+            return null;
+        }
+        Context app = ctx.getApplicationContext();
+        return app != null ? app : ctx;
+    }
+
+    private static void hydratePersistedToggleStates(@NonNull Context context) {
+        Boolean ambient = readPersistedToggleState(context, PREF_KEY_AMBIENT_MODE);
+        if (ambient != null) {
+            cachedAmbientModeState = ambient;
+        }
+        Boolean stable = readPersistedToggleState(context, PREF_KEY_STABLE_VOLUME);
+        if (stable != null) {
+            cachedStableVolumeState = stable;
+        }
+        Logger.printDebug(() -> "UnifiedMenus hydrated persisted states ambient=" + cachedAmbientModeState
+                + " stable=" + cachedStableVolumeState);
+    }
+
+    private static void setAmbientModeState(@Nullable Context context, boolean enabled) {
+        cachedAmbientModeState = enabled;
+        persistToggleState(context, PREF_KEY_AMBIENT_MODE, enabled);
+    }
+
+    private static void setStableVolumeState(@Nullable Context context, boolean enabled) {
+        cachedStableVolumeState = enabled;
+        persistToggleState(context, PREF_KEY_STABLE_VOLUME, enabled);
+    }
+
+    private static void persistToggleState(@Nullable Context context, @NonNull String key, boolean value) {
+        Context appCtx = resolveAppContext(context);
+        if (appCtx == null) {
+            return;
+        }
+        try {
+            SharedPreferences prefs = appCtx.getSharedPreferences(STATE_PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().putBoolean(key, value).apply();
+            Logger.printDebug(() -> "UnifiedMenus persisted " + key + "=" + value);
+        } catch (RuntimeException ex) {
+            Logger.printDebug(() -> "UnifiedMenus persistToggleState err key=" + key + " ex=" + ex);
+        }
+    }
+
+    @Nullable
+    private static Boolean readPersistedToggleState(@NonNull Context context, @NonNull String key) {
+        Context appCtx = resolveAppContext(context);
+        if (appCtx == null) {
+            return null;
+        }
+        try {
+            SharedPreferences prefs = appCtx.getSharedPreferences(STATE_PREFS_NAME, Context.MODE_PRIVATE);
+            if (prefs.contains(key)) {
+                return prefs.getBoolean(key, false);
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return null;
+    }
+
+    private static boolean isMorpheBooleanSettingTrue(@NonNull String... fieldNames) {
         try {
             Class<?> settingsCls = Class.forName("app.morphe.extension.youtube.settings.Settings");
-            Object setting = settingsCls.getField("DISABLE_AMBIENT_MODE").get(null);
-            if (setting != null && Boolean.TRUE.equals(setting.getClass().getMethod("get").invoke(setting))) {
-                return false;
+            for (String fieldName : fieldNames) {
+                try {
+                    Object setting = settingsCls.getField(fieldName).get(null);
+                    if (setting != null && Boolean.TRUE.equals(setting.getClass().getMethod("get").invoke(setting))) {
+                        return true;
+                    }
+                } catch (ReflectiveOperationException | RuntimeException ignored) {
+                }
             }
         } catch (ReflectiveOperationException | RuntimeException ignored) {
         }
+        return false;
+    }
+
+    private static boolean isAmbientModeEnabled(@NonNull Context context) {
+        if (isMorpheBooleanSettingTrue("DISABLE_AMBIENT_MODE")) {
+            return false;
+        }
         if (cachedAmbientModeState != null) {
             return cachedAmbientModeState;
+        }
+        Boolean persisted = readPersistedToggleState(context, PREF_KEY_AMBIENT_MODE);
+        if (persisted != null) {
+            cachedAmbientModeState = persisted;
+            return persisted;
         }
         Boolean prefVal = readYouTubeBooleanPref(
                 context,
@@ -1750,12 +1874,25 @@ public final class YouTubeUnifiedMenusHelper {
                 "ambient_mode_enabled",
                 "ambient_mode"
         );
-        return prefVal != null ? prefVal : false;
+        if (prefVal != null) {
+            cachedAmbientModeState = prefVal;
+            return prefVal;
+        }
+        // YouTube enables Ambient mode by default when no explicit off state has been observed yet.
+        return true;
     }
 
     private static boolean isStableVolumeEnabled(@NonNull Context context) {
+        if (isMorpheBooleanSettingTrue("DISABLE_DRC_AUDIO", "DISABLE_STABLE_VOLUME")) {
+            return false;
+        }
         if (cachedStableVolumeState != null) {
             return cachedStableVolumeState;
+        }
+        Boolean persisted = readPersistedToggleState(context, PREF_KEY_STABLE_VOLUME);
+        if (persisted != null) {
+            cachedStableVolumeState = persisted;
+            return persisted;
         }
         Boolean prefVal = readYouTubeBooleanPref(
                 context,
@@ -1763,19 +1900,31 @@ public final class YouTubeUnifiedMenusHelper {
                 "stable_volume_enabled",
                 "stable_volume"
         );
-        return prefVal != null ? prefVal : false;
+        if (prefVal != null) {
+            cachedStableVolumeState = prefVal;
+            return prefVal;
+        }
+        // YouTube enables Stable volume by default when no explicit off state has been observed yet.
+        return true;
     }
 
     @Nullable
     private static Boolean readYouTubeBooleanPref(@NonNull Context context, String... keys) {
-        try {
-            SharedPreferences prefs = context.getSharedPreferences("youtube", Context.MODE_PRIVATE);
-            for (String key : keys) {
-                if (prefs.contains(key)) {
-                    return prefs.getBoolean(key, false);
+        Context appCtx = resolveAppContext(context);
+        if (appCtx == null) {
+            return null;
+        }
+        String[] prefNames = {"youtube", appCtx.getPackageName() + "_preferences"};
+        for (String prefName : prefNames) {
+            try {
+                SharedPreferences prefs = appCtx.getSharedPreferences(prefName, Context.MODE_PRIVATE);
+                for (String key : keys) {
+                    if (prefs.contains(key)) {
+                        return prefs.getBoolean(key, false);
+                    }
                 }
+            } catch (RuntimeException ignored) {
             }
-        } catch (RuntimeException ignored) {
         }
         return null;
     }
@@ -1869,9 +2018,9 @@ public final class YouTubeUnifiedMenusHelper {
         }
     }
 
-    private static void triggerToggleActionKeepingMenuOpen(@NonNull String actionId) {
+    private static void triggerToggleActionKeepingMenuOpen(@NonNull String actionId, boolean desiredState) {
         armKeepUnifiedMenuOpen(2600L);
-        startColdTrigger(actionId, true, true);
+        startColdTrigger(actionId, true, true, desiredState);
     }
 
     // =========================================================================
@@ -1885,13 +2034,14 @@ public final class YouTubeUnifiedMenusHelper {
         }
 
         // 2. Cold fallback: wait 1 frame so the unified three-dot sheet is completely dismissed.
-        MAIN_HANDLER.postDelayed(() -> startColdTrigger(actionId, livesInMoreSubmenu, false), 60L);
+        MAIN_HANDLER.postDelayed(() -> startColdTrigger(actionId, livesInMoreSubmenu, false, null), 60L);
     }
 
     private static void startColdTrigger(
             @NonNull String actionId,
             boolean livesInMoreSubmenu,
-            boolean keepUnifiedOpen
+            boolean keepUnifiedOpen,
+            @Nullable Boolean desiredState
     ) {
         cancelPendingColdFinish();
         dismissTrackedColdTempDialogs();
@@ -1901,6 +2051,7 @@ public final class YouTubeUnifiedMenusHelper {
         pendingColdNeedsMore = livesInMoreSubmenu;
         pendingColdMoreTriggered = false;
         pendingColdKeepUnifiedOpen = keepUnifiedOpen;
+        pendingColdDesiredState = desiredState;
         coldActionDispatched = false;
 
         coldTimeoutRunnable = () -> {
@@ -2081,7 +2232,7 @@ public final class YouTubeUnifiedMenusHelper {
                 if (targetRow != null && targetRow.getWidth() > 0 && targetRow.getHeight() > 0) {
                     Set<String> allTexts = new LinkedHashSet<>();
                     collectTextRecursive(decor, allTexts, 0);
-                    observeLiveMoreStatesFromLabels(new ArrayList<>(allTexts));
+                    observeLiveMoreStatesFromLabels(ctx, new ArrayList<>(allTexts), wanted);
 
                     Set<String> rowTexts = new LinkedHashSet<>();
                     collectTextRecursive(targetRow, rowTexts, 0);
@@ -2162,12 +2313,14 @@ public final class YouTubeUnifiedMenusHelper {
         if (action == null || coldActionDispatched) {
             return;
         }
+        final Boolean desiredState = pendingColdDesiredState;
+        final boolean keepUnifiedOpen = pendingColdKeepUnifiedOpen;
         Logger.printDebug(() -> "UnifiedMenus completeColdTriggerWithRowClick action=" + action
-                + " keepOpen=" + pendingColdKeepUnifiedOpen
+                + " keepOpen=" + keepUnifiedOpen
                 + " preState=" + preToggleState
+                + " desired=" + desiredState
                 + " row=" + targetRow.getClass().getName());
         coldActionDispatched = true;
-        boolean keepUnifiedOpen = pendingColdKeepUnifiedOpen;
         List<Dialog> tempDialogsSnapshot = snapshotColdTempDialogs();
         clearColdTriggerState();
 
@@ -2175,21 +2328,46 @@ public final class YouTubeUnifiedMenusHelper {
             armKeepUnifiedMenuOpen(1200L);
         }
 
-        // Sync our open unified switch with YouTube's actual post-toggle state.
-        if (preToggleState != null && isStatefulToggleAction(action)) {
-            boolean expectedPostState = !preToggleState;
-            if (ACTION_LOOP_VIDEO.equals(action)) {
-                cachedLoopVideoState = expectedPostState;
-            } else if (ACTION_AMBIENT_MODE.equals(action)) {
-                cachedAmbientModeState = expectedPostState;
-            } else if (ACTION_STABLE_VOLUME.equals(action)) {
-                cachedStableVolumeState = expectedPostState;
+        Context rowCtx = targetRow.getContext();
+
+        // If YouTube is already in the exact desired toggle state, do not click backwards.
+        if (preToggleState != null
+                && desiredState != null
+                && isStatefulToggleAction(action)
+                && preToggleState.booleanValue() == desiredState.booleanValue()) {
+            Logger.printDebug(() -> "UnifiedMenus toggle already in desired state action=" + action
+                    + " state=" + desiredState + "; skipping redundant click");
+            recordConfirmedToggleState(rowCtx, action, desiredState);
+            syncActiveToggleSwitch(action, desiredState);
+            finishColdTempDialogs(sourceDialog, tempDialogsSnapshot, keepUnifiedOpen, action, 0);
+            return;
+        }
+
+        // Sync and persist our open unified switch with YouTube's actual post-toggle state.
+        if (isStatefulToggleAction(action)) {
+            Boolean expectedPostState = preToggleState != null ? !preToggleState : desiredState;
+            if (expectedPostState != null) {
+                recordConfirmedToggleState(rowCtx, action, expectedPostState);
+                syncActiveToggleSwitch(action, expectedPostState);
             }
-            syncActiveToggleSwitch(action, expectedPostState);
         }
 
         clickMenuRowView(targetRow, false);
         finishColdTempDialogs(sourceDialog, tempDialogsSnapshot, keepUnifiedOpen, action, 0);
+    }
+
+    private static void recordConfirmedToggleState(
+            @Nullable Context context,
+            @NonNull String action,
+            boolean state
+    ) {
+        if (ACTION_LOOP_VIDEO.equals(action)) {
+            cachedLoopVideoState = state;
+        } else if (ACTION_AMBIENT_MODE.equals(action)) {
+            setAmbientModeState(context, state);
+        } else if (ACTION_STABLE_VOLUME.equals(action)) {
+            setStableVolumeState(context, state);
+        }
     }
 
     private static void finishColdTempDialogs(
@@ -2604,6 +2782,7 @@ public final class YouTubeUnifiedMenusHelper {
         pendingColdNeedsMore = false;
         pendingColdMoreTriggered = false;
         pendingColdKeepUnifiedOpen = false;
+        pendingColdDesiredState = null;
         coldActionDispatched = false;
         coldTempDialogRef = new WeakReference<>(null);
         coldTempDialogs.clear();
