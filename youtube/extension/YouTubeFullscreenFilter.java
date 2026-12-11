@@ -151,6 +151,11 @@ public final class YouTubeFullscreenFilter {
         boolean fullscreenStatusBarHidden = false;
         boolean insetStrippersInstalled = false;
         boolean postLaunchSettleScheduled = false;
+        boolean floatingOrSplitCached = false;
+        boolean floatingOrSplitInitialized = false;
+        boolean tsbDecorFitsDisabled = false;
+        boolean tsbSuspendedForFullscreen = false;
+        boolean pendingPaneTabSwitch = false;
         int tsbConsecutivePreDrawSkips = 0;
         int coldStartRetries = 0;
 
@@ -166,7 +171,9 @@ public final class YouTubeFullscreenFilter {
         int lastWatchedPaneChildCount = -1;
         int lastWatchedPaneTopVis = -1;
         int lastScrollPaneChildCount = -1;
-        int lastScrollPaneTopVis = -1;
+        int lastScrollPaneVisMask = 0;
+        int lastTsbDecorWidth = -1;
+        int lastTsbDecorHeight = -1;
 
         final WeakHashMap<ViewGroup, YouTubeScrollToolbarHelper.AppBarHook> hookedAppBars = new WeakHashMap<>();
         final WeakHashMap<View, Integer> originalScrollFlags = new WeakHashMap<>();
@@ -263,7 +270,7 @@ public final class YouTubeFullscreenFilter {
         YouTubeTransparentStatusBarHelper.makeStatusBarBackgroundTransparent(view);
     }
 
-    private static boolean isFullscreenBlackBarActive(Activity activity) {
+    static boolean isFullscreenBlackBarActive(Activity activity) {
         if (!removeTopBlackBarEnabled || !YouTubeAddonSettings.FULLSCREEN_BLACK_BAR_ENABLED.get()) {
             return false;
         }
@@ -353,6 +360,7 @@ public final class YouTubeFullscreenFilter {
                 return;
             }
             ActivityState state = getState(act);
+            refreshFloatingOrSplitMode(act, state);
             if (isFullscreenBlackBarActive(act)) {
                 state.fullscreenDecorFitsDisabled = false;
                 state.fullscreenBehaviorSet = false;
@@ -713,6 +721,9 @@ public final class YouTubeFullscreenFilter {
         if (view == null) {
             return null;
         }
+        if (!removeTopBlackBarEnabled || !YouTubeAddonSettings.FULLSCREEN_BLACK_BAR_ENABLED.get()) {
+            return view.getRootWindowInsets();
+        }
         try {
             WindowInsets insets = view.getRootWindowInsets();
             if (insets != null && isFullscreenBlackBarActiveForView(view)) {
@@ -733,6 +744,9 @@ public final class YouTubeFullscreenFilter {
         if (metrics == null || Build.VERSION.SDK_INT < 30) {
             return null;
         }
+        if (!removeTopBlackBarEnabled || !YouTubeAddonSettings.FULLSCREEN_BLACK_BAR_ENABLED.get()) {
+            return metrics.getWindowInsets();
+        }
         try {
             WindowInsets insets = metrics.getWindowInsets();
             if (insets != null && isMainActivityFullscreenBlackBarActive()) {
@@ -743,6 +757,38 @@ public final class YouTubeFullscreenFilter {
             Logger.printException(() -> "getWindowMetricsInsets failure", ex);
             return metrics.getWindowInsets();
         }
+    }
+
+    private static boolean isTopRootOrWatchContainer(View v) {
+        if (v == null) {
+            return false;
+        }
+        int id = v.getId();
+        if (id == android.R.id.content) {
+            return true;
+        }
+        Activity act = currentActivityRef.get();
+        if (act != null) {
+            Window w = act.getWindow();
+            View decor = w != null ? w.peekDecorView() : null;
+            if (decor != null) {
+                if (v == decor || v.getParent() == decor) {
+                    return true;
+                }
+            }
+        }
+        if (v.getParent() instanceof View && ((View) v.getParent()).getId() == android.R.id.content) {
+            return true;
+        }
+        if (id != View.NO_ID && id != 0) {
+            int[] ids = watchContainerIds;
+            for (int i = 0; i < ids.length; i++) {
+                if (ids[i] == id) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     static View.OnApplyWindowInsetsListener wrapFullscreenInsetsListener(
@@ -771,15 +817,21 @@ public final class YouTubeFullscreenFilter {
                 return delegate != null ? delegate.onApplyWindowInsets(v, insets) : v.onApplyWindowInsets(insets);
             }
             WindowInsets stripped = stripTopWindowInsets(insets);
-            int padTop = v.getPaddingTop();
-            if (padTop > 0 && padTop <= getTopBandPx(v.getResources())) {
-                v.setPadding(v.getPaddingLeft(), 0, v.getPaddingRight(), v.getPaddingBottom());
+            boolean rootContainer = isTopRootOrWatchContainer(v);
+            if (rootContainer) {
+                int padTop = v.getPaddingTop();
+                if (padTop > 0 && padTop <= getTopBandPx(v.getResources())) {
+                    v.setPadding(v.getPaddingLeft(), 0, v.getPaddingRight(), v.getPaddingBottom());
+                }
             }
             WindowInsets result = delegate != null
                     ? delegate.onApplyWindowInsets(v, stripped)
                     : v.onApplyWindowInsets(stripped);
-            if (v.getPaddingTop() > 0 && v.getPaddingTop() <= getTopBandPx(v.getResources())) {
-                v.setPadding(v.getPaddingLeft(), 0, v.getPaddingRight(), v.getPaddingBottom());
+            if (rootContainer) {
+                int afterPadTop = v.getPaddingTop();
+                if (afterPadTop > 0 && afterPadTop <= getTopBandPx(v.getResources())) {
+                    v.setPadding(v.getPaddingLeft(), 0, v.getPaddingRight(), v.getPaddingBottom());
+                }
             }
             return result;
         }
@@ -818,6 +870,7 @@ public final class YouTubeFullscreenFilter {
                     currentActivityRef = new WeakReference<>(act);
                     ActivityState st = getState(act);
                     st.activityResumed = true;
+                    refreshFloatingOrSplitMode(act, st);
                     attachAndApply(act);
                 }
 
@@ -829,6 +882,7 @@ public final class YouTubeFullscreenFilter {
                     currentActivityRef = new WeakReference<>(act);
                     ActivityState st = getState(act);
                     st.activityResumed = true;
+                    refreshFloatingOrSplitMode(act, st);
                     attachAndApply(act);
                 }
 
@@ -857,6 +911,7 @@ public final class YouTubeFullscreenFilter {
                             st.fullscreenDecorFitsDisabled = false;
                             st.fullscreenBehaviorSet = false;
                             st.fullscreenStatusBarHidden = false;
+                            st.tsbDecorFitsDisabled = false;
                         }
                     }
                 }
@@ -883,9 +938,37 @@ public final class YouTubeFullscreenFilter {
                 || name.contains("watchwhile");
     }
 
+    static void refreshFloatingOrSplitMode(Activity activity, ActivityState state) {
+        if (activity == null || state == null) {
+            return;
+        }
+        boolean floating = false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInMultiWindowMode()) {
+                floating = true;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity.isInPictureInPictureMode()) {
+                floating = true;
+            }
+        } catch (RuntimeException e) {
+            Logger.printDebug(() -> "Failed checking multi-window/PiP mode: " + e.getMessage());
+        }
+        state.floatingOrSplitCached = floating;
+        state.floatingOrSplitInitialized = true;
+    }
+
     static boolean isFloatingOrSplitMode(Activity activity) {
         if (activity == null) {
             return false;
+        }
+        ActivityState state;
+        synchronized (STATES) {
+            state = STATES.get(activity);
+        }
+        if (state != null) {
+            if (!state.floatingOrSplitInitialized) {
+                refreshFloatingOrSplitMode(activity, state);
+            }
+            return state.floatingOrSplitCached;
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInMultiWindowMode()) {
@@ -1053,6 +1136,7 @@ public final class YouTubeFullscreenFilter {
                 if (act == null || act.isFinishing() || act.isDestroyed()) {
                     return;
                 }
+                refreshFloatingOrSplitMode(act, state);
                 if (isFullscreenBlackBarActive(act)) {
                     state.fullscreenStatusBarHidden = false;
                     configureWindow(act, state);
@@ -1087,6 +1171,7 @@ public final class YouTubeFullscreenFilter {
                     if (act == null || act.isFinishing() || act.isDestroyed()) {
                         return;
                     }
+                    refreshFloatingOrSplitMode(act, state);
                     state.tsbLayoutDirty = true;
                     applyEventDrivenFixes(act, state);
                 }

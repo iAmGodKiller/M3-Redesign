@@ -350,6 +350,9 @@ public final class YouTubeTransparentStatusBarHelper {
             if (hasLastAppDecorFits && Build.VERSION.SDK_INT >= 30) {
                 window.setDecorFitsSystemWindows(lastAppDecorFits);
             }
+            if (act != null) {
+                YouTubeFullscreenFilter.getState(act).tsbDecorFitsDisabled = false;
+            }
         } catch (Exception ex) {
             Logger.printDebug(() -> "restoreWindowStateForNative failed: " + ex.getMessage());
         }
@@ -526,7 +529,9 @@ public final class YouTubeTransparentStatusBarHelper {
 
         @Override
         public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-            if (insets == null || !isActive() || isProtectedPlayerOrNavSubtree(v)) {
+            if (insets == null || !isActive()
+                    || YouTubeFullscreenFilter.isFullscreenBlackBarActiveForView(v)
+                    || isProtectedPlayerOrNavSubtree(v)) {
                 return v.onApplyWindowInsets(insets);
             }
             if (YouTubeLibraryIconHelper.isShortsTabSelected()) {
@@ -567,7 +572,9 @@ public final class YouTubeTransparentStatusBarHelper {
 
         @Override
         public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-            if (insets == null || !isActive() || isProtectedPlayerOrNavSubtree(v)) {
+            if (insets == null || !isActive()
+                    || YouTubeFullscreenFilter.isFullscreenBlackBarActiveForView(v)
+                    || isProtectedPlayerOrNavSubtree(v)) {
                 return delegate.onApplyWindowInsets(v, insets);
             }
             if (YouTubeLibraryIconHelper.isShortsTabSelected()) {
@@ -1155,11 +1162,14 @@ public final class YouTubeTransparentStatusBarHelper {
             return;
         }
         try {
+            Activity act = YouTubeFullscreenFilter.currentActivityRef.get();
+            if (act != null && YouTubeFullscreenFilter.isFullscreenBlackBarActive(act)) {
+                return;
+            }
             if (view != null && !isProtectedPlayerOrNavSubtree(view)) {
                 silenceStatusBarScrimView(view);
                 suppressedTopScrims.add(view);
             }
-            Activity act = YouTubeFullscreenFilter.currentActivityRef.get();
             if (act != null && !act.isFinishing() && !act.isDestroyed()) {
                 configureTransparentStatusBarWindow(act);
             }
@@ -1170,6 +1180,7 @@ public final class YouTubeTransparentStatusBarHelper {
 
     static void configureTransparentStatusBarWindow(Activity activity) {
         if (!isActive() || shortsModeActive || activity == null
+                || YouTubeFullscreenFilter.isFullscreenBlackBarActive(activity)
                 || YouTubeFullscreenFilter.isFloatingOrSplitMode(activity)) {
             return;
         }
@@ -1217,7 +1228,11 @@ public final class YouTubeTransparentStatusBarHelper {
             }
 
             if (Build.VERSION.SDK_INT >= 30) {
-                window.setDecorFitsSystemWindows(false);
+                YouTubeFullscreenFilter.ActivityState st = YouTubeFullscreenFilter.getState(activity);
+                if (!st.tsbDecorFitsDisabled) {
+                    window.setDecorFitsSystemWindows(false);
+                    st.tsbDecorFitsDisabled = true;
+                }
             } else {
                 View decor = window.getDecorView();
                 if (decor != null) {
@@ -1249,9 +1264,43 @@ public final class YouTubeTransparentStatusBarHelper {
         WeakReference<Activity> actRef = new WeakReference<>(activity);
         WeakReference<View> decorRef = new WeakReference<>(decor);
 
+        // Only mark TSB dirty on real decor resizes, pane transitions, or cold start (never on
+        // routine RecyclerView card layout passes while scrolling, which previously caused frame drops).
         state.tsbGlobalLayoutListener = () -> {
-            if (isActive() && state.activityResumed) {
+            if (!isActive() || !state.activityResumed) {
+                return;
+            }
+            Activity act = actRef.get();
+            View dec = decorRef.get();
+            if (act == null || dec == null || YouTubeFullscreenFilter.isFullscreenBlackBarActive(act)) {
+                return;
+            }
+            int w = dec.getWidth();
+            int h = dec.getHeight();
+            if (w != state.lastTsbDecorWidth || h != state.lastTsbDecorHeight) {
+                state.lastTsbDecorWidth = w;
+                state.lastTsbDecorHeight = h;
                 state.tsbLayoutDirty = true;
+                return;
+            }
+            if (trackedAppBars.isEmpty()) {
+                state.tsbLayoutDirty = true;
+                return;
+            }
+            View pane = state.cachedPaneContainerRef.get();
+            if (pane instanceof ViewGroup) {
+                ViewGroup paneVg = (ViewGroup) pane;
+                int cnt = paneVg.getChildCount();
+                View topChild = findTopVisibleChild(paneVg);
+                int topVis = topChild != null ? topChild.getVisibility() : -1;
+                if (cnt != state.lastWatchedPaneChildCount
+                        || topChild != state.lastWatchedPaneTopChildRef.get()
+                        || topVis != state.lastWatchedPaneTopVis) {
+                    state.lastWatchedPaneChildCount = cnt;
+                    state.lastWatchedPaneTopChildRef = new WeakReference<>(topChild);
+                    state.lastWatchedPaneTopVis = topVis;
+                    state.tsbLayoutDirty = true;
+                }
             }
         };
 
@@ -1271,6 +1320,20 @@ public final class YouTubeTransparentStatusBarHelper {
                 if (YouTubeFullscreenFilter.isFloatingOrSplitMode(act)) {
                     state.tsbConsecutivePreDrawSkips = 0;
                     return true;
+                }
+                // When Remove top black bar is actively hiding the status bar, stand down cleanly
+                // so TSB never fights hidden-status-bar layout or injects phantom top margins.
+                if (YouTubeFullscreenFilter.isFullscreenBlackBarActive(act)) {
+                    state.tsbConsecutivePreDrawSkips = 0;
+                    if (!state.tsbSuspendedForFullscreen) {
+                        state.tsbSuspendedForFullscreen = true;
+                        restoreAllViewMutations(dec, state, false);
+                    }
+                    return true;
+                }
+                if (state.tsbSuspendedForFullscreen) {
+                    state.tsbSuspendedForFullscreen = false;
+                    state.tsbLayoutDirty = true;
                 }
 
                 try {
@@ -1368,6 +1431,13 @@ public final class YouTubeTransparentStatusBarHelper {
                                     state.tsbLayoutDirty = true;
                                     continue;
                                 }
+                            }
+                            ViewParent parentView = bar.getParent();
+                            if (parentView instanceof ViewGroup
+                                    && YouTubeScrollToolbarHelper.isAppBarLayoutClass((View) parentView)
+                                    && ((View) parentView).getTop() < -2) {
+                                // Never call setLayoutParams() on an AppBarLayout child mid-scroll.
+                                continue;
                             }
                             ViewGroup.LayoutParams lp = bar.getLayoutParams();
                             if (lp instanceof ViewGroup.MarginLayoutParams) {
@@ -1589,6 +1659,8 @@ public final class YouTubeTransparentStatusBarHelper {
             state.tsbGlobalLayoutListener = null;
             state.tsbDeferredSyncRunnable = null;
             state.tsbConsecutivePreDrawSkips = 0;
+            state.tsbDecorFitsDisabled = false;
+            state.tsbSuspendedForFullscreen = false;
         } catch (Exception ex) {
             Logger.printDebug(() -> "detachPreDrawGuard failed: " + ex.getMessage());
         }
@@ -1599,7 +1671,8 @@ public final class YouTubeTransparentStatusBarHelper {
             View decor,
             YouTubeFullscreenFilter.ActivityState state
     ) {
-        if (decor == null || state == null || !isActive() || shortsModeActive) {
+        if (decor == null || state == null || !isActive() || shortsModeActive
+                || YouTubeFullscreenFilter.isFullscreenBlackBarActive(activity)) {
             return;
         }
         try {
@@ -1613,7 +1686,8 @@ public final class YouTubeTransparentStatusBarHelper {
                 Activity act = actRef.get();
                 View dec = decRef.get();
                 if (act == null || dec == null || act.isFinishing() || act.isDestroyed()
-                        || !isActive() || shortsModeActive) {
+                        || !isActive() || shortsModeActive
+                        || YouTubeFullscreenFilter.isFullscreenBlackBarActive(act)) {
                     return;
                 }
                 state.tsbLayoutDirty = true;
@@ -1641,6 +1715,16 @@ public final class YouTubeTransparentStatusBarHelper {
         if (!isActive() || activity == null || decor == null
                 || YouTubeFullscreenFilter.isFloatingOrSplitMode(activity)) {
             return false;
+        }
+        if (YouTubeFullscreenFilter.isFullscreenBlackBarActive(activity)) {
+            if (state != null && !state.tsbSuspendedForFullscreen) {
+                state.tsbSuspendedForFullscreen = true;
+                restoreAllViewMutations(decor, state, false);
+            }
+            return false;
+        }
+        if (state != null) {
+            state.tsbSuspendedForFullscreen = false;
         }
         trackedDecorViewRef = new WeakReference<>(decor);
         ensurePreDrawGuardInstalled(activity, decor, state);

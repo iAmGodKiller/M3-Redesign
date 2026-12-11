@@ -205,10 +205,34 @@ final class YouTubeScrollToolbarHelper {
             state.cachedPaneContainerRef = new WeakReference<>(null);
             state.lastScrollPaneTopChildRef = new WeakReference<>(null);
             state.lastScrollPaneChildCount = -1;
-            state.lastScrollPaneTopVis = -1;
+            state.lastScrollPaneVisMask = 0;
+            state.pendingPaneTabSwitch = false;
         } catch (Exception ex) {
             Logger.printDebug(() -> "detachPaneListener failed: " + ex.getMessage());
         }
+    }
+
+    @Nullable
+    private static View findTopVisibleChild(ViewGroup vg) {
+        for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+            View c = vg.getChildAt(i);
+            if (c != null && c.getVisibility() == View.VISIBLE) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private static int computeChildVisibilityMask(ViewGroup vg) {
+        int mask = 0;
+        int limit = Math.min(vg.getChildCount(), 31);
+        for (int i = 0; i < limit; i++) {
+            View c = vg.getChildAt(i);
+            if (c != null && c.getVisibility() == View.VISIBLE) {
+                mask |= (1 << i);
+            }
+        }
+        return mask;
     }
 
     static void ensurePaneContainerHooked(
@@ -233,6 +257,8 @@ final class YouTubeScrollToolbarHelper {
         WeakReference<Activity> actRef = new WeakReference<>(activity);
         state.panePrimarySync = () -> {
             Activity act = actRef.get();
+            boolean tabSwitch = state.pendingPaneTabSwitch;
+            state.pendingPaneTabSwitch = false;
             if (act != null && !act.isFinishing() && !act.isDestroyed()) {
                 if (YouTubeFullscreenFilter.transparentStatusBarEnabled
                         && YouTubeAddonSettings.TSB_ENABLED.get()) {
@@ -244,7 +270,11 @@ final class YouTubeScrollToolbarHelper {
                     }
                 }
                 if (isActive()) {
-                    attachAndSyncAllAppBars(act, state);
+                    if (tabSwitch) {
+                        onTabSwitched(act, state);
+                    } else {
+                        attachAndSyncAllAppBars(act, state);
+                    }
                 }
             }
         };
@@ -265,26 +295,30 @@ final class YouTubeScrollToolbarHelper {
             }
         };
         state.paneLayoutChangeListener = (v, l, t, r, b, ol, ot, or, ob) -> {
-            // Only sync when pane bounds or top fragment child actually change, never on routine
+            // Detect pane resizes and real tab/fragment switches (including tablet NavigationRail
+            // where all tab fragments stay attached and toggle visibility), while ignoring routine
             // RecyclerView card layout passes while scrolling.
             boolean boundsChanged = (l != ol || t != ot || r != or || b != ob);
             boolean childrenChanged = false;
             if (v instanceof ViewGroup) {
                 ViewGroup vg = (ViewGroup) v;
                 int cnt = vg.getChildCount();
-                View topChild = cnt > 0 ? vg.getChildAt(cnt - 1) : null;
-                int topVis = topChild != null ? topChild.getVisibility() : -1;
+                View topVisible = findTopVisibleChild(vg);
+                int visMask = computeChildVisibilityMask(vg);
                 if (cnt != state.lastScrollPaneChildCount
-                        || topChild != state.lastScrollPaneTopChildRef.get()
-                        || topVis != state.lastScrollPaneTopVis) {
+                        || topVisible != state.lastScrollPaneTopChildRef.get()
+                        || visMask != state.lastScrollPaneVisMask) {
                     state.lastScrollPaneChildCount = cnt;
-                    state.lastScrollPaneTopChildRef = new WeakReference<>(topChild);
-                    state.lastScrollPaneTopVis = topVis;
+                    state.lastScrollPaneTopChildRef = new WeakReference<>(topVisible);
+                    state.lastScrollPaneVisMask = visMask;
                     childrenChanged = true;
                 }
             }
             if (!boundsChanged && !childrenChanged) {
                 return;
+            }
+            if (childrenChanged) {
+                state.pendingPaneTabSwitch = true;
             }
             if (state.panePrimarySync != null) {
                 v.removeCallbacks(state.panePrimarySync);
@@ -292,16 +326,14 @@ final class YouTubeScrollToolbarHelper {
             }
             if (state.paneSecondarySync != null) {
                 v.removeCallbacks(state.paneSecondarySync);
-                v.postDelayed(state.paneSecondarySync, 280L);
+                v.postDelayed(state.paneSecondarySync, 320L);
             }
         };
         if (pane instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) pane;
-            int cnt = vg.getChildCount();
-            View topChild = cnt > 0 ? vg.getChildAt(cnt - 1) : null;
-            state.lastScrollPaneChildCount = cnt;
-            state.lastScrollPaneTopChildRef = new WeakReference<>(topChild);
-            state.lastScrollPaneTopVis = topChild != null ? topChild.getVisibility() : -1;
+            state.lastScrollPaneChildCount = vg.getChildCount();
+            state.lastScrollPaneTopChildRef = new WeakReference<>(findTopVisibleChild(vg));
+            state.lastScrollPaneVisMask = computeChildVisibilityMask(vg);
         }
         pane.addOnLayoutChangeListener(state.paneLayoutChangeListener);
         state.cachedPaneContainerRef = new WeakReference<>(pane);
@@ -393,6 +425,9 @@ final class YouTubeScrollToolbarHelper {
                 };
                 AppBarHook newHook = new AppBarHook(listener, syncTask);
                 newHook.lastChildCount = appBar.getChildCount();
+                if (!appBar.isShown()) {
+                    newHook.pendingLayoutRefresh = true;
+                }
                 appBar.addOnLayoutChangeListener(listener);
                 state.hookedAppBars.put(appBar, newHook);
             }
@@ -530,9 +565,11 @@ final class YouTubeScrollToolbarHelper {
 
         // Material AppBarLayout caches totalScrollRange (0 on tablets when YouTube initializes
         // scrollFlags = 0) and only invalidates it inside onMeasure/onLayout. Request a single
-        // layout pass while at rest (top >= 0) so the toolbar scrolls immediately on cold start.
+        // layout pass while strictly at rest (top >= 0, translationY == 0) so the toolbar scrolls
+        // immediately without ever interrupting an active scroll gesture.
         boolean atRestAndLaidOut = allowRequestLayout
                 && appBar.getTop() >= 0
+                && Math.abs(appBar.getTranslationY()) <= 0.5f
                 && appBar.isLaidOut()
                 && appBar.getHeight() > 0;
         if (modified) {
@@ -569,11 +606,9 @@ final class YouTubeScrollToolbarHelper {
         if (!isActive() || appBar == null) {
             return false;
         }
-        boolean pauseInSearch = YouTubeAddonSettings.SCROLL_PAUSE_IN_SEARCH.get()
-                && containsSearchEditText(appBar, 0);
         boolean subpageAllowed = YouTubeAddonSettings.SCROLL_SUBPAGES.get()
                 || YouTubeLibraryIconHelper.isHomeTabSelected();
-        if (!subpageAllowed || pauseInSearch) {
+        if (!subpageAllowed) {
             return false;
         }
         boolean scrollChipBar = YouTubeAddonSettings.SCROLL_CHIP_BAR.get();
@@ -593,8 +628,18 @@ final class YouTubeScrollToolbarHelper {
                 continue;
             }
             try {
-                int target = (isChipBarChild(child) && !scrollChipBar) ? 0 : desiredFlags;
-                if (accessor.get(lp) != target) {
+                int current = accessor.get(lp);
+                // Fast O(1) check without resource name lookups inside onLayoutChange:
+                // if scrollChipBar is enabled every child must match desiredFlags; otherwise
+                // flag any child whose scrollFlags differs from both 0 and desiredFlags or
+                // when child 0 (the primary toolbar) has scrollFlags == 0.
+                if (scrollChipBar) {
+                    if (current != desiredFlags) {
+                        return true;
+                    }
+                } else if (i == 0 && current != desiredFlags) {
+                    return true;
+                } else if (current != 0 && current != desiredFlags) {
                     return true;
                 }
             } catch (Exception ex) {
@@ -749,7 +794,7 @@ final class YouTubeScrollToolbarHelper {
     }
 
     private static void collectAppBarLayoutsRecursive(View node, int depth, ArrayList<ViewGroup> out) {
-        if (node == null || depth > 12) {
+        if (node == null || depth > 18) {
             return;
         }
         if (node instanceof ViewGroup) {
