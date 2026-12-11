@@ -17,7 +17,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.view.DisplayCutout;
 import android.view.View;
 import android.view.ViewGroup;
@@ -147,6 +146,11 @@ public final class YouTubeFullscreenFilter {
         boolean trackedAppBarHeroMode = false;
         boolean trackedAppBarColoredMode = false;
         boolean shortsActive = false;
+        boolean fullscreenDecorFitsDisabled = false;
+        boolean fullscreenBehaviorSet = false;
+        boolean fullscreenStatusBarHidden = false;
+        boolean insetStrippersInstalled = false;
+        boolean postLaunchSettleScheduled = false;
         int tsbConsecutivePreDrawSkips = 0;
         int coldStartRetries = 0;
 
@@ -156,10 +160,13 @@ public final class YouTubeFullscreenFilter {
         WeakReference<View> cachedPaneContainerRef = new WeakReference<>(null);
         WeakReference<View> watchedSysStatusBgRef = new WeakReference<>(null);
         WeakReference<View> lastWatchedPaneTopChildRef = new WeakReference<>(null);
+        WeakReference<View> lastScrollPaneTopChildRef = new WeakReference<>(null);
         WeakReference<ViewGroup> trackedAppBarRef = new WeakReference<>(null);
         WeakReference<View> trackedAppBarFirstChildRef = new WeakReference<>(null);
         int lastWatchedPaneChildCount = -1;
         int lastWatchedPaneTopVis = -1;
+        int lastScrollPaneChildCount = -1;
+        int lastScrollPaneTopVis = -1;
 
         final WeakHashMap<ViewGroup, YouTubeScrollToolbarHelper.AppBarHook> hookedAppBars = new WeakHashMap<>();
         final WeakHashMap<View, Integer> originalScrollFlags = new WeakHashMap<>();
@@ -168,16 +175,15 @@ public final class YouTubeFullscreenFilter {
 
         View.OnLayoutChangeListener decorResizeListener;
         ViewTreeObserver.OnWindowFocusChangeListener focusChangeListener;
-        ViewTreeObserver.OnGlobalLayoutListener fullscreenGlobalLayoutListener;
         ViewTreeObserver.OnPreDrawListener tsbPreDrawListener;
         ViewTreeObserver.OnGlobalLayoutListener tsbGlobalLayoutListener;
         View.OnLayoutChangeListener paneLayoutChangeListener;
         View.OnLayoutChangeListener statusBarBgLayoutListener;
-        long lastFullscreenLayoutCleanMs = 0L;
         Runnable tsbDeferredSyncRunnable;
         Runnable panePrimarySync;
         Runnable paneSecondarySync;
         Runnable coldStartRetryRunnable;
+        Runnable[] postLaunchSettleRunnables;
         Runnable[] tabSyncRunnables;
     }
 
@@ -348,9 +354,12 @@ public final class YouTubeFullscreenFilter {
             }
             ActivityState state = getState(act);
             if (isFullscreenBlackBarActive(act)) {
-                configureWindow(act);
+                state.fullscreenDecorFitsDisabled = false;
+                state.fullscreenBehaviorSet = false;
+                state.fullscreenStatusBarHidden = false;
+                state.insetStrippersInstalled = false;
+                configureWindow(act, state);
                 installInsetStrippers(act, state);
-                installFullscreenGlobalLayoutListener(act, state);
                 cleanRootTopInsets(act, state);
             } else {
                 restoreFullscreenWindowState(act, state);
@@ -365,8 +374,11 @@ public final class YouTubeFullscreenFilter {
             return;
         }
         try {
+            state.fullscreenDecorFitsDisabled = false;
+            state.fullscreenBehaviorSet = false;
+            state.fullscreenStatusBarHidden = false;
+            state.insetStrippersInstalled = false;
             View decor = window.getDecorView();
-            detachFullscreenGlobalLayoutListener(decor, state);
             if (Build.VERSION.SDK_INT >= 30) {
                 WindowInsetsController controller = window.getInsetsController();
                 if (controller != null) {
@@ -842,6 +854,9 @@ public final class YouTubeFullscreenFilter {
                         }
                         if (st != null) {
                             st.activityResumed = false;
+                            st.fullscreenDecorFitsDisabled = false;
+                            st.fullscreenBehaviorSet = false;
+                            st.fullscreenStatusBarHidden = false;
                         }
                     }
                 }
@@ -948,6 +963,7 @@ public final class YouTubeFullscreenFilter {
         YouTubeTransparentStatusBarHelper.detachWatchedPaneChildren(state);
         YouTubeTransparentStatusBarHelper.detachSysStatusBgListener(state);
         cancelPendingTabSyncs(state);
+        cancelPostLaunchSettle(state);
         YouTubeScrollToolbarHelper.detachAllAppBarListeners(state);
         YouTubeScrollToolbarHelper.detachPaneListener(state);
         try {
@@ -957,7 +973,6 @@ public final class YouTubeFullscreenFilter {
             }
             View decor = window.peekDecorView();
             YouTubeTransparentStatusBarHelper.detachPreDrawGuard(decor, state);
-            detachFullscreenGlobalLayoutListener(decor, state);
             if (decor == null) {
                 return;
             }
@@ -987,7 +1002,7 @@ public final class YouTubeFullscreenFilter {
 
         final ActivityState state = getState(activity);
         if (isFullscreenBlackBarActive(activity)) {
-            configureWindow(activity);
+            configureWindow(activity, state);
         }
 
         Window window = activity.getWindow();
@@ -1039,9 +1054,9 @@ public final class YouTubeFullscreenFilter {
                     return;
                 }
                 if (isFullscreenBlackBarActive(act)) {
-                    configureWindow(act);
+                    state.fullscreenStatusBarHidden = false;
+                    configureWindow(act, state);
                     installInsetStrippers(act, state);
-                    installFullscreenGlobalLayoutListener(act, state);
                     cleanRootTopInsets(act, state);
                 } else if (removeTopBlackBarEnabled && YouTubeAddonSettings.FULLSCREEN_BLACK_BAR_ENABLED.get()) {
                     restoreFullscreenWindowState(act, state);
@@ -1082,64 +1097,58 @@ public final class YouTubeFullscreenFilter {
         state.decorListenersInstalled = true;
     }
 
-    private static void installFullscreenGlobalLayoutListener(Activity activity, final ActivityState state) {
-        if (state.fullscreenGlobalLayoutListener != null || activity == null) {
+    private static void schedulePostLaunchSettle(Activity activity, final ActivityState state) {
+        if (state.postLaunchSettleScheduled || activity == null) {
             return;
         }
-        Window window = activity.getWindow();
-        View decor = window != null ? window.getDecorView() : null;
-        if (decor == null) {
-            return;
-        }
-        ViewTreeObserver vto = decor.getViewTreeObserver();
-        if (vto == null || !vto.isAlive()) {
-            return;
-        }
+        state.postLaunchSettleScheduled = true;
         final WeakReference<Activity> actRef = new WeakReference<>(activity);
-        state.fullscreenGlobalLayoutListener = new ViewTreeObserver.OnGlobalLayoutListener() {
-            @Override
-            public void onGlobalLayout() {
-                Activity act = actRef.get();
-                if (act == null || act.isFinishing() || act.isDestroyed() || !isFullscreenBlackBarActive(act)) {
-                    return;
+        final long[] delaysMs = {220L, 650L, 1300L};
+        Runnable[] tasks = new Runnable[delaysMs.length];
+        for (int i = 0; i < delaysMs.length; i++) {
+            Runnable r = new Runnable() {
+                @Override
+                public void run() {
+                    Activity act = actRef.get();
+                    if (act == null || act.isFinishing() || act.isDestroyed()) {
+                        return;
+                    }
+                    if (isFullscreenBlackBarActive(act)) {
+                        configureWindow(act, state);
+                        cleanRootTopInsets(act, state);
+                    }
+                    if (homeScrollToolbarEnabled && YouTubeAddonSettings.SCROLL_TOOLBAR_ENABLED.get()) {
+                        YouTubeScrollToolbarHelper.attachAndSyncAllAppBars(act, state);
+                    }
                 }
-                long now = SystemClock.uptimeMillis();
-                if (now - state.lastFullscreenLayoutCleanMs < 150L) {
-                    return;
-                }
-                state.lastFullscreenLayoutCleanMs = now;
-                configureWindow(act);
-                cleanRootTopInsets(act, state);
-            }
-        };
-        vto.addOnGlobalLayoutListener(state.fullscreenGlobalLayoutListener);
+            };
+            tasks[i] = r;
+            MAIN_HANDLER.postDelayed(r, delaysMs[i]);
+        }
+        state.postLaunchSettleRunnables = tasks;
     }
 
-    private static void detachFullscreenGlobalLayoutListener(View decor, ActivityState state) {
-        if (state == null || state.fullscreenGlobalLayoutListener == null) {
+    private static void cancelPostLaunchSettle(ActivityState state) {
+        if (state == null || state.postLaunchSettleRunnables == null) {
             return;
         }
-        if (decor != null) {
-            try {
-                ViewTreeObserver vto = decor.getViewTreeObserver();
-                if (vto != null && vto.isAlive()) {
-                    vto.removeOnGlobalLayoutListener(state.fullscreenGlobalLayoutListener);
-                }
-            } catch (RuntimeException e) {
-                Logger.printDebug(() -> "Failed detaching fullscreen global layout listener: " + e.getMessage());
+        Runnable[] tasks = state.postLaunchSettleRunnables;
+        state.postLaunchSettleRunnables = null;
+        for (int i = 0; i < tasks.length; i++) {
+            if (tasks[i] != null) {
+                MAIN_HANDLER.removeCallbacks(tasks[i]);
             }
         }
-        state.fullscreenGlobalLayoutListener = null;
     }
 
     private static void applyEventDrivenFixes(Activity activity, final ActivityState state) {
         Window window = activity.getWindow();
         final View decor = window != null ? window.getDecorView() : null;
 
-        if (isFullscreenBlackBarActive(activity)) {
-            configureWindow(activity);
+        boolean fullscreenActive = isFullscreenBlackBarActive(activity);
+        if (fullscreenActive) {
+            configureWindow(activity, state);
             installInsetStrippers(activity, state);
-            installFullscreenGlobalLayoutListener(activity, state);
             cleanRootTopInsets(activity, state);
         }
 
@@ -1167,6 +1176,12 @@ public final class YouTubeFullscreenFilter {
         }
         if (tsbActive && state.cachedPaneContainerRef.get() == null) {
             needsColdStartRetry = true;
+        }
+
+        // Bounded post-launch settle passes catch lazily-bound tablet Home AppBar children
+        // and deferred status-bar spacers without attaching a scroll-firing global layout listener.
+        if (scrollActive || fullscreenActive) {
+            schedulePostLaunchSettle(activity, state);
         }
 
         if (needsColdStartRetry && decor != null && state.coldStartRetries < MAX_COLD_START_RETRIES) {
@@ -1205,8 +1220,22 @@ public final class YouTubeFullscreenFilter {
         }
     }
 
+    private static boolean isStatusBarCurrentlyVisible(Window window) {
+        if (Build.VERSION.SDK_INT < 30 || window == null) {
+            return false;
+        }
+        try {
+            View decor = window.peekDecorView();
+            WindowInsets rootInsets = decor != null ? decor.getRootWindowInsets() : null;
+            return rootInsets != null && rootInsets.isVisible(WindowInsets.Type.statusBars());
+        } catch (RuntimeException e) {
+            Logger.printDebug(() -> "Failed checking status bar visibility: " + e.getMessage());
+            return false;
+        }
+    }
+
     @SuppressWarnings("deprecation")
-    private static void configureWindow(Activity activity) {
+    private static void configureWindow(Activity activity, ActivityState state) {
         if (!isFullscreenBlackBarActive(activity)) {
             return;
         }
@@ -1256,18 +1285,27 @@ public final class YouTubeFullscreenFilter {
         }
 
         if (Build.VERSION.SDK_INT >= 30) {
-            try {
-                window.setDecorFitsSystemWindows(false);
-            } catch (RuntimeException e) {
-                Logger.printDebug(() -> "Failed setting decorFitsSystemWindows: " + e.getMessage());
+            if (!state.fullscreenDecorFitsDisabled) {
+                try {
+                    window.setDecorFitsSystemWindows(false);
+                    state.fullscreenDecorFitsDisabled = true;
+                } catch (RuntimeException e) {
+                    Logger.printDebug(() -> "Failed setting decorFitsSystemWindows: " + e.getMessage());
+                }
             }
             try {
                 WindowInsetsController controller = window.getInsetsController();
                 if (controller != null) {
-                    controller.setSystemBarsBehavior(
-                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    );
-                    controller.hide(WindowInsets.Type.statusBars());
+                    if (!state.fullscreenBehaviorSet) {
+                        controller.setSystemBarsBehavior(
+                                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        );
+                        state.fullscreenBehaviorSet = true;
+                    }
+                    if (!state.fullscreenStatusBarHidden || isStatusBarCurrentlyVisible(window)) {
+                        controller.hide(WindowInsets.Type.statusBars());
+                        state.fullscreenStatusBarHidden = true;
+                    }
                 }
             } catch (RuntimeException e) {
                 Logger.printDebug(() -> "Failed hiding status bar via WindowInsetsController: " + e.getMessage());
@@ -1293,7 +1331,7 @@ public final class YouTubeFullscreenFilter {
     }
 
     private static void installInsetStrippers(Activity activity, final ActivityState state) {
-        if (!isFullscreenBlackBarActive(activity)) {
+        if (!isFullscreenBlackBarActive(activity) || state.insetStrippersInstalled) {
             return;
         }
         Window window = activity.getWindow();
@@ -1348,6 +1386,7 @@ public final class YouTubeFullscreenFilter {
         }
 
         if (decor != null) {
+            state.insetStrippersInstalled = true;
             try {
                 decor.requestApplyInsets();
             } catch (RuntimeException e) {
@@ -1363,6 +1402,28 @@ public final class YouTubeFullscreenFilter {
         }
         if (Build.VERSION.SDK_INT >= 30) {
             try {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                boolean hasTopOnlyCutout = cutout != null
+                        && cutout.getSafeInsetTop() > 0
+                        && cutout.getSafeInsetLeft() == 0
+                        && cutout.getSafeInsetRight() == 0
+                        && cutout.getSafeInsetBottom() == 0;
+                boolean needsStrip = hasTopOnlyCutout
+                        || insets.isVisible(WindowInsets.Type.statusBars())
+                        || insets.getInsets(WindowInsets.Type.statusBars()).top != 0
+                        || insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top != 0
+                        || insets.getInsets(WindowInsets.Type.displayCutout()).top != 0
+                        || insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout()).top != 0
+                        || insets.getInsets(WindowInsets.Type.tappableElement()).top != 0
+                        || insets.getInsetsIgnoringVisibility(WindowInsets.Type.tappableElement()).top != 0
+                        || insets.getInsets(WindowInsets.Type.captionBar()).top != 0
+                        || insets.getInsetsIgnoringVisibility(WindowInsets.Type.captionBar()).top != 0
+                        || insets.getInsets(WindowInsets.Type.systemGestures()).top != 0
+                        || insets.getInsets(WindowInsets.Type.mandatorySystemGestures()).top != 0;
+                if (!needsStrip) {
+                    return insets;
+                }
+
                 WindowInsets.Builder builder = new WindowInsets.Builder(insets);
 
                 zeroTypeTop(builder, insets, WindowInsets.Type.statusBars(), true);
@@ -1377,12 +1438,7 @@ public final class YouTubeFullscreenFilter {
                     Logger.printDebug(() -> "Failed marking statusBars invisible: " + e.getMessage());
                 }
 
-                DisplayCutout cutout = insets.getDisplayCutout();
-                if (cutout != null
-                        && cutout.getSafeInsetTop() > 0
-                        && cutout.getSafeInsetLeft() == 0
-                        && cutout.getSafeInsetRight() == 0
-                        && cutout.getSafeInsetBottom() == 0) {
+                if (hasTopOnlyCutout) {
                     try {
                         builder.setDisplayCutout(null);
                     } catch (RuntimeException e) {
@@ -1396,29 +1452,34 @@ public final class YouTubeFullscreenFilter {
             }
         } else if (Build.VERSION.SDK_INT == 29) {
             try {
-                WindowInsets.Builder builder = new WindowInsets.Builder(insets);
                 Insets sys = insets.getSystemWindowInsets();
-                if (sys.top != 0) {
-                    builder.setSystemWindowInsets(Insets.of(sys.left, 0, sys.right, sys.bottom));
-                }
                 Insets stable = insets.getStableInsets();
-                if (stable.top != 0) {
-                    builder.setStableInsets(Insets.of(stable.left, 0, stable.right, stable.bottom));
-                }
                 Insets tappable = insets.getTappableElementInsets();
-                if (tappable.top != 0) {
-                    builder.setTappableElementInsets(Insets.of(tappable.left, 0, tappable.right, tappable.bottom));
-                }
                 Insets mandatory = insets.getMandatorySystemGestureInsets();
-                if (mandatory.top != 0) {
-                    builder.setMandatorySystemGestureInsets(Insets.of(mandatory.left, 0, mandatory.right, mandatory.bottom));
-                }
                 DisplayCutout cutout = insets.getDisplayCutout();
-                if (cutout != null
+                boolean hasTopOnlyCutout = cutout != null
                         && cutout.getSafeInsetTop() > 0
                         && cutout.getSafeInsetLeft() == 0
                         && cutout.getSafeInsetRight() == 0
-                        && cutout.getSafeInsetBottom() == 0) {
+                        && cutout.getSafeInsetBottom() == 0;
+                if (sys.top == 0 && stable.top == 0 && tappable.top == 0
+                        && mandatory.top == 0 && !hasTopOnlyCutout) {
+                    return insets;
+                }
+                WindowInsets.Builder builder = new WindowInsets.Builder(insets);
+                if (sys.top != 0) {
+                    builder.setSystemWindowInsets(Insets.of(sys.left, 0, sys.right, sys.bottom));
+                }
+                if (stable.top != 0) {
+                    builder.setStableInsets(Insets.of(stable.left, 0, stable.right, stable.bottom));
+                }
+                if (tappable.top != 0) {
+                    builder.setTappableElementInsets(Insets.of(tappable.left, 0, tappable.right, tappable.bottom));
+                }
+                if (mandatory.top != 0) {
+                    builder.setMandatorySystemGestureInsets(Insets.of(mandatory.left, 0, mandatory.right, mandatory.bottom));
+                }
+                if (hasTopOnlyCutout) {
                     builder.setDisplayCutout(null);
                 }
                 return builder.build();
