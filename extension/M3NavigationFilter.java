@@ -996,7 +996,8 @@ public final class M3NavigationFilter {
 
             bindStockMiniplayerViews(miniPlayer);
             installOverlayAndListeners(activity);
-            Logger.printDebug(() -> "M3Navigation attached miniPlayer=" + miniPlayer.getClass().getSimpleName()
+            ViewGroup attachedMiniPlayer = miniPlayer;
+            Logger.printDebug(() -> "M3Navigation attached miniPlayer=" + attachedMiniPlayer.getClass().getSimpleName()
                     + " ambient=" + prefAmbientMode + " intensity=" + prefAmbientIntensityPct);
         } catch (Exception ex) {
             Logger.printException(() -> "onMiniPlayerCreated failure", ex);
