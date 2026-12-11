@@ -171,12 +171,19 @@ public final class YouTubeUnifiedMenusHelper {
     private static volatile boolean cachedCommandFieldIsDirect = false;
     private static volatile Method cachedProtoToByteArrayMethod = null;
 
+    // Active unified menu dialog & short toggle-guard window to prevent YouTube auto-collapse.
+    private static volatile WeakReference<Dialog> activeUnifiedDialogRef = new WeakReference<>(null);
+    private static volatile long keepUnifiedMenuOpenUntilMs = 0L;
+
     // Lightweight single-item cold-trigger state (ONLY active when user clicks a cold item).
     @Nullable
     private static volatile String pendingColdAction = null;
     private static volatile boolean pendingColdNeedsMore = false;
     private static volatile boolean pendingColdMoreTriggered = false;
+    private static volatile boolean pendingColdKeepUnifiedOpen = false;
     private static volatile WeakReference<Dialog> coldTempDialogRef = new WeakReference<>(null);
+    private static final List<WeakReference<Dialog>> coldTempDialogs =
+            Collections.synchronizedList(new ArrayList<>());
     private static volatile WeakReference<PopupWindow> coldTempPopupRef = new WeakReference<>(null);
     @Nullable
     private static Runnable coldTimeoutRunnable = null;
@@ -232,6 +239,10 @@ public final class YouTubeUnifiedMenusHelper {
             // track this temporary dialog so we can dismiss it once the target handler fires.
             if (pendingColdAction != null) {
                 coldTempDialogRef = new WeakReference<>(dialog);
+                coldTempDialogs.add(new WeakReference<>(dialog));
+                if (pendingColdKeepUnifiedOpen) {
+                    hideTemporaryToggleDialog(dialog);
+                }
                 return;
             }
 
@@ -253,6 +264,30 @@ public final class YouTubeUnifiedMenusHelper {
             });
         } catch (Exception ex) {
             Logger.printException(() -> "onBottomSheetDialogCreated failure", ex);
+        }
+    }
+
+    /**
+     * Hooked at index 0 of YouTube's BaseBottomSheetDialogFragment close method.
+     * Prevents YouTube from auto-collapsing our unified menu right after an inline toggle
+     * (Loop video, Ambient mode, Stable volume) is tapped.
+     */
+    public static boolean shouldAllowBottomSheetClose(@Nullable Object fragment) {
+        if (!isActive() || fragment == null) {
+            return true;
+        }
+        try {
+            if (SystemClock.uptimeMillis() >= keepUnifiedMenuOpenUntilMs) {
+                return true;
+            }
+            Dialog unifiedDialog = activeUnifiedDialogRef.get();
+            if (unifiedDialog == null || !unifiedDialog.isShowing()) {
+                return true;
+            }
+            return !fragmentOwnsDialog(fragment, unifiedDialog);
+        } catch (Exception ex) {
+            Logger.printException(() -> "shouldAllowBottomSheetClose failure", ex);
+            return true;
         }
     }
 
@@ -746,22 +781,21 @@ public final class YouTubeUnifiedMenusHelper {
             final boolean[] suppressLoopCallback = {false};
             Runnable toggleLoopAction = () -> {
                 boolean newState = !isLoopVideoEnabled();
-                if (setLoopVideoEnabled(newState)) {
-                    suppressLoopCallback[0] = true;
-                    loopSwitch.setChecked(newState);
-                    suppressLoopCallback[0] = false;
-                } else {
-                    dismissCurrent.run();
-                    triggerNativeAction(ACTION_LOOP_VIDEO, true);
+                armKeepUnifiedMenuOpen(900L);
+                suppressLoopCallback[0] = true;
+                loopSwitch.setChecked(newState);
+                suppressLoopCallback[0] = false;
+                if (!setLoopVideoEnabled(newState)) {
+                    triggerToggleActionKeepingMenuOpen(ACTION_LOOP_VIDEO);
                 }
             };
             loopSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
                 if (suppressLoopCallback[0]) {
                     return;
                 }
+                armKeepUnifiedMenuOpen(900L);
                 if (!setLoopVideoEnabled(isChecked)) {
-                    dismissCurrent.run();
-                    triggerNativeAction(ACTION_LOOP_VIDEO, true);
+                    triggerToggleActionKeepingMenuOpen(ACTION_LOOP_VIDEO);
                 }
             });
             View loopRow = buildNativeRow(
@@ -785,30 +819,26 @@ public final class YouTubeUnifiedMenusHelper {
                 addedCount++;
             }
 
-            // 9. Ambient mode (native pill toggle switch)
+            // 9. Ambient mode (native pill toggle switch - stays open in place)
             boolean ambientOn = isAmbientModeEnabled(context);
             Switch ambientSwitch = createNativeSwitch(context, ambientOn);
             final boolean[] suppressAmbientCallback = {false};
             Runnable applyAmbientToggle = () -> {
                 boolean newState = !isAmbientModeEnabled(context);
                 cachedAmbientModeState = newState;
+                armKeepUnifiedMenuOpen(900L);
                 suppressAmbientCallback[0] = true;
                 ambientSwitch.setChecked(newState);
                 suppressAmbientCallback[0] = false;
-                if (!tryTriggerCachedActionInPlace(ACTION_AMBIENT_MODE)) {
-                    dismissCurrent.run();
-                    triggerNativeAction(ACTION_AMBIENT_MODE, true);
-                }
+                triggerToggleActionKeepingMenuOpen(ACTION_AMBIENT_MODE);
             };
             ambientSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
                 if (suppressAmbientCallback[0]) {
                     return;
                 }
                 cachedAmbientModeState = isChecked;
-                if (!tryTriggerCachedActionInPlace(ACTION_AMBIENT_MODE)) {
-                    dismissCurrent.run();
-                    triggerNativeAction(ACTION_AMBIENT_MODE, true);
-                }
+                armKeepUnifiedMenuOpen(900L);
+                triggerToggleActionKeepingMenuOpen(ACTION_AMBIENT_MODE);
             });
             View ambientRow = buildNativeRow(
                     context,
@@ -828,30 +858,26 @@ public final class YouTubeUnifiedMenusHelper {
                 addedCount++;
             }
 
-            // 10. Stable volume (native pill toggle switch)
+            // 10. Stable volume (native pill toggle switch - stays open in place)
             boolean stableOn = isStableVolumeEnabled(context);
             Switch stableSwitch = createNativeSwitch(context, stableOn);
             final boolean[] suppressStableCallback = {false};
             Runnable applyStableToggle = () -> {
                 boolean newState = !isStableVolumeEnabled(context);
                 cachedStableVolumeState = newState;
+                armKeepUnifiedMenuOpen(900L);
                 suppressStableCallback[0] = true;
                 stableSwitch.setChecked(newState);
                 suppressStableCallback[0] = false;
-                if (!tryTriggerCachedActionInPlace(ACTION_STABLE_VOLUME)) {
-                    dismissCurrent.run();
-                    triggerNativeAction(ACTION_STABLE_VOLUME, true);
-                }
+                triggerToggleActionKeepingMenuOpen(ACTION_STABLE_VOLUME);
             };
             stableSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
                 if (suppressStableCallback[0]) {
                     return;
                 }
                 cachedStableVolumeState = isChecked;
-                if (!tryTriggerCachedActionInPlace(ACTION_STABLE_VOLUME)) {
-                    dismissCurrent.run();
-                    triggerNativeAction(ACTION_STABLE_VOLUME, true);
-                }
+                armKeepUnifiedMenuOpen(900L);
+                triggerToggleActionKeepingMenuOpen(ACTION_STABLE_VOLUME);
             });
             View stableVolRow = buildNativeRow(
                     context,
@@ -910,6 +936,7 @@ public final class YouTubeUnifiedMenusHelper {
         mountInjectedSection(context, rootView, appList, injectedSection, putAboveExisting, belowVideoHeight);
 
         if (dialog != null) {
+            activeUnifiedDialogRef = new WeakReference<>(dialog);
             scheduleSheetPresentation(dialog, rootView, appList, belowVideoHeight);
         }
         if (popupWindow != null && popupWindow.isShowing()) {
@@ -1705,6 +1732,71 @@ public final class YouTubeUnifiedMenusHelper {
         return false;
     }
 
+    private static void armKeepUnifiedMenuOpen(long durationMs) {
+        long until = SystemClock.uptimeMillis() + durationMs;
+        if (until > keepUnifiedMenuOpenUntilMs) {
+            keepUnifiedMenuOpenUntilMs = until;
+        }
+    }
+
+    private static boolean fragmentOwnsDialog(@NonNull Object fragment, @NonNull Dialog targetDialog) {
+        try {
+            Method getDialog = fragment.getClass().getMethod("getDialog");
+            Object d = getDialog.invoke(fragment);
+            if (d == targetDialog) {
+                return true;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        }
+        Class<?> cls = fragment.getClass();
+        while (cls != null && cls != Object.class) {
+            for (Field f : cls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                if (Dialog.class.isAssignableFrom(f.getType())) {
+                    try {
+                        f.setAccessible(true);
+                        if (f.get(fragment) == targetDialog) {
+                            return true;
+                        }
+                    } catch (IllegalAccessException | RuntimeException ignored) {
+                    }
+                }
+            }
+            cls = cls.getSuperclass();
+        }
+        return false;
+    }
+
+    private static void hideTemporaryToggleDialog(@NonNull Dialog dialog) {
+        try {
+            Window w = dialog.getWindow();
+            if (w != null) {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                WindowManager.LayoutParams attrs = w.getAttributes();
+                if (attrs != null) {
+                    attrs.alpha = 0f;
+                    attrs.dimAmount = 0f;
+                    w.setAttributes(attrs);
+                }
+                w.setDimAmount(0f);
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void triggerToggleActionKeepingMenuOpen(@NonNull String actionId) {
+        armKeepUnifiedMenuOpen(900L);
+        if (tryTriggerCachedActionInPlace(actionId)) {
+            return;
+        }
+        armKeepUnifiedMenuOpen(1500L);
+        startColdTrigger(actionId, true, true);
+    }
+
     // =========================================================================
     // Direct Cached Handler + Clean Single-Item On-Demand Trigger
     // =========================================================================
@@ -1717,10 +1809,14 @@ public final class YouTubeUnifiedMenusHelper {
 
         // 2. Cold first-tap fallback (runs ONLY after user explicitly tapped a cold row,
         //    never on three-dot menu open). Wait 1 frame so the three-dot sheet is completely dismissed.
-        MAIN_HANDLER.postDelayed(() -> startColdTrigger(actionId, livesInMoreSubmenu), 60L);
+        MAIN_HANDLER.postDelayed(() -> startColdTrigger(actionId, livesInMoreSubmenu, false), 60L);
     }
 
-    private static void startColdTrigger(@NonNull String actionId, boolean livesInMoreSubmenu) {
+    private static void startColdTrigger(
+            @NonNull String actionId,
+            boolean livesInMoreSubmenu,
+            boolean keepUnifiedOpen
+    ) {
         clearColdTriggerState();
 
         View gearBtn = findPlayerOverflowButton();
@@ -1731,8 +1827,12 @@ public final class YouTubeUnifiedMenusHelper {
         pendingColdAction = actionId;
         pendingColdNeedsMore = livesInMoreSubmenu;
         pendingColdMoreTriggered = false;
+        pendingColdKeepUnifiedOpen = keepUnifiedOpen;
 
-        coldTimeoutRunnable = YouTubeUnifiedMenusHelper::clearColdTriggerState;
+        coldTimeoutRunnable = () -> {
+            dismissTrackedColdTempDialogs();
+            clearColdTriggerState();
+        };
         MAIN_HANDLER.postDelayed(coldTimeoutRunnable, COLD_TRIGGER_TIMEOUT_MS);
 
         // If we already cached the "More" submenu handler, jump directly to More!
@@ -1754,18 +1854,33 @@ public final class YouTubeUnifiedMenusHelper {
         if (action == null) {
             return;
         }
+        boolean keepUnifiedOpen = pendingColdKeepUnifiedOpen;
         Dialog tempDlg = coldTempDialogRef.get();
         PopupWindow tempPopup = coldTempPopupRef.get();
+        List<Dialog> tempDialogsSnapshot = snapshotColdTempDialogs();
         clearColdTriggerState();
+
+        if (keepUnifiedOpen) {
+            armKeepUnifiedMenuOpen(900L);
+        }
 
         invokeElementsTapHandler(targetHandler, findPlayerOverflowButton());
 
-        // Dismiss any temporary intermediate settings dialog quietly if it's still open behind the target.
+        // Dismiss any temporary intermediate settings dialog quietly without touching our unified sheet.
         MAIN_HANDLER.postDelayed(() -> {
-            if (tempDlg != null && tempDlg.isShowing()) {
+            Dialog unifiedDialog = activeUnifiedDialogRef.get();
+            for (Dialog d : tempDialogsSnapshot) {
+                if (d != null && d != unifiedDialog && d.isShowing()) {
+                    try {
+                        d.dismiss();
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            }
+            if (tempDlg != null && tempDlg != unifiedDialog && tempDlg.isShowing()) {
                 Window w = tempDlg.getWindow();
                 View decor = w != null ? w.getDecorView() : null;
-                if (decor == null || !decor.hasWindowFocus()) {
+                if (keepUnifiedOpen || decor == null || !decor.hasWindowFocus()) {
                     try {
                         tempDlg.dismiss();
                     } catch (RuntimeException ignored) {
@@ -1778,14 +1893,43 @@ public final class YouTubeUnifiedMenusHelper {
                 } catch (RuntimeException ignored) {
                 }
             }
-        }, 120L);
+        }, keepUnifiedOpen ? 40L : 120L);
+    }
+
+    @NonNull
+    private static List<Dialog> snapshotColdTempDialogs() {
+        List<Dialog> out = new ArrayList<>();
+        synchronized (coldTempDialogs) {
+            for (WeakReference<Dialog> ref : coldTempDialogs) {
+                Dialog d = ref.get();
+                if (d != null) {
+                    out.add(d);
+                }
+            }
+            coldTempDialogs.clear();
+        }
+        return out;
+    }
+
+    private static void dismissTrackedColdTempDialogs() {
+        Dialog unifiedDialog = activeUnifiedDialogRef.get();
+        for (Dialog d : snapshotColdTempDialogs()) {
+            if (d != unifiedDialog && d.isShowing()) {
+                try {
+                    d.dismiss();
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
     }
 
     private static void clearColdTriggerState() {
         pendingColdAction = null;
         pendingColdNeedsMore = false;
         pendingColdMoreTriggered = false;
+        pendingColdKeepUnifiedOpen = false;
         coldTempDialogRef = new WeakReference<>(null);
+        coldTempDialogs.clear();
         coldTempPopupRef = new WeakReference<>(null);
         if (coldTimeoutRunnable != null) {
             MAIN_HANDLER.removeCallbacks(coldTimeoutRunnable);
@@ -2536,6 +2680,7 @@ public final class YouTubeUnifiedMenusHelper {
     }
 
     private static void dismissFlyout(@Nullable Dialog dialog, @Nullable PopupWindow popupWindow) {
+        keepUnifiedMenuOpenUntilMs = 0L;
         if (dialog != null && dialog.isShowing()) {
             try {
                 dialog.dismiss();

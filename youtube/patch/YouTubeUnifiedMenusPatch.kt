@@ -2,7 +2,9 @@ package app.morphe.patches.youtube.layout.fullscreen
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
+import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.string
@@ -28,6 +30,30 @@ private object YtUnifiedMenusBottomSheetDialogFingerprint : Fingerprint(
     accessFlags = listOf(AccessFlags.PUBLIC),
     returnType = "Landroid/app/Dialog;",
     parameters = listOf("Landroid/os/Bundle;")
+)
+
+private object YtUnifiedMenusBottomSheetCloseFingerprint : Fingerprint(
+    classFingerprint = Fingerprint(
+        parameters = listOf("Landroid/os/Bundle;"),
+        filters = listOf(
+            string("BaseBottomSheetDialogFragment.peekHeightEnabled"),
+            string("BaseBottomSheetDialogFragment.largeFormWidthDp")
+        )
+    ),
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf(),
+    filters = listOf(
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            definingClass = "this",
+            type = "Landroid/view/ViewGroup;"
+        ),
+        methodCall(
+            opcode = Opcode.INVOKE_VIRTUAL,
+            smali = "Landroid/view/ViewGroup;->post(Ljava/lang/Runnable;)Z"
+        )
+    )
 )
 
 private object YtUnifiedMenusPopupWindowFlyoutFingerprint : Fingerprint(
@@ -150,6 +176,35 @@ val unifiedMenusPatch = patch(
                         )
                     }
                 }
+            }
+
+        // 2b. Keep the unified bottom sheet open when inline toggles (Loop video, Ambient mode,
+        //     Stable volume) are tapped instead of letting YouTube auto-collapse the sheet.
+        YtUnifiedMenusBottomSheetCloseFingerprint.clearMatch()
+        runCatching { YtUnifiedMenusBottomSheetCloseFingerprint.matchOrNull() }
+            .getOrNull()
+            ?.method
+            ?.apply {
+                val instrs = implementation?.instructions?.toList() ?: return@apply
+                val alreadyHooked = instrs.any { insn ->
+                    val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>()
+                    ref != null
+                        && ref.definingClass == UNIFIED_MENUS_EXTENSION_CLASS
+                        && ref.name == "shouldAllowBottomSheetClose"
+                }
+                if (alreadyHooked) return@apply
+
+                addInstructions(
+                    0,
+                    """
+                        invoke-static/range { p0 .. p0 }, $UNIFIED_MENUS_EXTENSION_CLASS->shouldAllowBottomSheetClose(Ljava/lang/Object;)Z
+                        move-result v0
+                        if-nez v0, :allow_close
+                        return-void
+                        :allow_close
+                        nop
+                    """
+                )
             }
 
         // 3. Observe YouTube's PopupWindow flyouts (landscape / tablet player settings menus).
