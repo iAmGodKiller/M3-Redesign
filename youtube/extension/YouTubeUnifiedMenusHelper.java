@@ -5,12 +5,17 @@ import android.app.Activity;
 import android.app.Application;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -44,6 +49,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -117,9 +123,11 @@ public final class YouTubeUnifiedMenusHelper {
             (byte) 0xEA, (byte) 0xC0, (byte) 0xF8, (byte) 0xB3, 0x0D
     };
     private static final byte[] TOKEN_LOOP_VIDEO_1 =
-            "yt_outline_experimental_repeat_one_".getBytes(StandardCharsets.US_ASCII);
+            "yt_outline_experimental_repeat1_".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] TOKEN_LOOP_VIDEO_2 =
             "single_loop".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] TOKEN_LOOP_VIDEO_3 =
+            "X3ZpZGVvX2xvb3BfZW50aXR5".getBytes(StandardCharsets.US_ASCII);
 
     private static final String[] OVERFLOW_BUTTON_ID_NAMES = {
             "player_overflow_button",
@@ -128,10 +136,15 @@ public final class YouTubeUnifiedMenusHelper {
     };
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
-    private static final DecimalFormat SPEED_FORMAT = new DecimalFormat("0.##");
+    private static final DecimalFormat SPEED_FORMAT =
+            new DecimalFormat("0.0#", DecimalFormatSymbols.getInstance(Locale.US));
 
     private static final long COLD_TRIGGER_TIMEOUT_MS = 650L;
     private static final long WATCH_ACTION_TAP_WINDOW_MS = 1800L;
+
+    // Best-effort mirrored toggle states for YouTube 'More' toggles when prefs do not expose them.
+    private static volatile Boolean cachedAmbientModeState = null;
+    private static volatile Boolean cachedStableVolumeState = null;
 
     private static volatile boolean patchEnabled = false;
     private static volatile boolean lifecycleRegistered = false;
@@ -291,7 +304,7 @@ public final class YouTubeUnifiedMenusHelper {
      * Hooked at the end of YouTube's ElementsTapHandler constructor.
      * Passively caches native YouTube player-menu tap handlers (Captions, Lock screen,
      * Ambient mode, Stable volume, Sleep timer, More) whenever YouTube builds them.
-     * Strictly lightweight — runs only when the patch is enabled and the watch page is active.
+     * Strictly lightweight - runs only when the patch is enabled and the watch page is active.
      */
     public static void onElementsTapHandlerCreated(@Nullable Object tapHandler) {
         if (!isActive() || tapHandler == null) {
@@ -545,6 +558,8 @@ public final class YouTubeUnifiedMenusHelper {
         int addedCount = 0;
 
         if (includePlayer) {
+            int morpheTopCount = 0;
+
             // 1. Add to Morphe queue (only if Morphe custom queue is enabled)
             if (isMorpheCustomQueueEnabled()) {
                 String videoId = getCurrentVideoId();
@@ -552,10 +567,7 @@ public final class YouTubeUnifiedMenusHelper {
                     View row = buildNativeRow(
                             context,
                             injectedSection,
-                            resolveDrawable(context,
-                                    "yt_outline_experimental_playlist_add_vd_theme_24",
-                                    "yt_outline_list_add_black_24",
-                                    "morphe_ic_queue"),
+                            resolveMorpheQueueDrawable(context),
                             resolveString(context, "morphe_queue_flyout_title", "Add to Morphe queue"),
                             null,
                             false,
@@ -569,6 +581,7 @@ public final class YouTubeUnifiedMenusHelper {
                     if (row != null) {
                         injectedSection.addView(row);
                         addedCount++;
+                        morpheTopCount++;
                     }
                 }
             }
@@ -592,11 +605,17 @@ public final class YouTubeUnifiedMenusHelper {
                 if (row != null) {
                     injectedSection.addView(row);
                     addedCount++;
+                    morpheTopCount++;
                 }
             }
 
-            // 3. Quality (with live current resolution badge + chevron)
-            String currentQuality = getCurrentQualityLabel();
+            // Match YouTube/Morphe native gear menu divider between top custom items and Quality.
+            if (morpheTopCount > 0) {
+                injectedSection.addView(createNativeDivider(context));
+            }
+
+            // 3. Quality (with live current resolution badge + chevron, e.g. "1080p >")
+            String currentQuality = getCurrentQualityLabel(context);
             View qualityRow = buildNativeRow(
                     context,
                     injectedSection,
@@ -620,7 +639,7 @@ public final class YouTubeUnifiedMenusHelper {
                 addedCount++;
             }
 
-            // 4. Playback speed (with live current speed badge + chevron)
+            // 4. Playback speed (with live current speed badge + chevron, e.g. "1.0 >")
             String currentSpeed = getCurrentPlaybackSpeedLabel();
             View speedRow = buildNativeRow(
                     context,
@@ -645,7 +664,7 @@ public final class YouTubeUnifiedMenusHelper {
                 addedCount++;
             }
 
-            // 5. Captions
+            // 5. Captions (matches native YouTube row: no right chevron)
             View captionsRow = buildNativeRow(
                     context,
                     injectedSection,
@@ -655,7 +674,7 @@ public final class YouTubeUnifiedMenusHelper {
                             "quantum_ic_closed_caption_white_24"),
                     resolveString(context, "overflow_captions", "Captions"),
                     null,
-                    true,
+                    false,
                     null,
                     nativeTypeface,
                     v -> {
@@ -720,23 +739,23 @@ public final class YouTubeUnifiedMenusHelper {
                 injectedSection.addView(createNativeDivider(context));
             }
 
-            // 8. Loop video (native inline toggle switch — 0ms direct!)
+            // 8. Loop video (YouTube native repeat-1 icon + native pill toggle switch)
             boolean loopOn = isLoopVideoEnabled();
             Switch loopSwitch = createNativeSwitch(context, loopOn);
-            final boolean[] suppressSwitchCallback = {false};
+            final boolean[] suppressLoopCallback = {false};
             Runnable toggleLoopAction = () -> {
                 boolean newState = !isLoopVideoEnabled();
                 if (setLoopVideoEnabled(newState)) {
-                    suppressSwitchCallback[0] = true;
+                    suppressLoopCallback[0] = true;
                     loopSwitch.setChecked(newState);
-                    suppressSwitchCallback[0] = false;
+                    suppressLoopCallback[0] = false;
                 } else {
                     dismissCurrent.run();
                     triggerNativeAction(ACTION_LOOP_VIDEO, true);
                 }
             };
             loopSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
-                if (suppressSwitchCallback[0]) {
+                if (suppressLoopCallback[0]) {
                     return;
                 }
                 if (!setLoopVideoEnabled(isChecked)) {
@@ -748,7 +767,9 @@ public final class YouTubeUnifiedMenusHelper {
                     context,
                     injectedSection,
                     resolveDrawable(context,
-                            "yt_outline_experimental_repeat_one_vd_theme_24",
+                            "yt_outline_experimental_repeat1_vd_theme_24",
+                            "yt_outline_arrow_repeat_1_vd_theme_24",
+                            "yt_outline_arrow_repeat_1_black_24",
                             "yt_outline_loop_black_24",
                             "morphe_loop_video_button_off"),
                     resolveString(context, "single_loop_title", "loop_video", "Loop video"),
@@ -763,7 +784,31 @@ public final class YouTubeUnifiedMenusHelper {
                 addedCount++;
             }
 
-            // 9. Ambient mode
+            // 9. Ambient mode (native pill toggle switch)
+            boolean ambientOn = isAmbientModeEnabled(context);
+            Switch ambientSwitch = createNativeSwitch(context, ambientOn);
+            final boolean[] suppressAmbientCallback = {false};
+            Runnable applyAmbientToggle = () -> {
+                boolean newState = !isAmbientModeEnabled(context);
+                cachedAmbientModeState = newState;
+                suppressAmbientCallback[0] = true;
+                ambientSwitch.setChecked(newState);
+                suppressAmbientCallback[0] = false;
+                if (!tryTriggerCachedActionInPlace(ACTION_AMBIENT_MODE)) {
+                    dismissCurrent.run();
+                    triggerNativeAction(ACTION_AMBIENT_MODE, true);
+                }
+            };
+            ambientSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
+                if (suppressAmbientCallback[0]) {
+                    return;
+                }
+                cachedAmbientModeState = isChecked;
+                if (!tryTriggerCachedActionInPlace(ACTION_AMBIENT_MODE)) {
+                    dismissCurrent.run();
+                    triggerNativeAction(ACTION_AMBIENT_MODE, true);
+                }
+            });
             View ambientRow = buildNativeRow(
                     context,
                     injectedSection,
@@ -773,19 +818,40 @@ public final class YouTubeUnifiedMenusHelper {
                     resolveString(context, "cinematic_lighting_title", "ambient_mode", "Ambient mode"),
                     null,
                     false,
-                    null,
+                    ambientSwitch,
                     nativeTypeface,
-                    v -> {
-                        dismissCurrent.run();
-                        triggerNativeAction(ACTION_AMBIENT_MODE, true);
-                    }
+                    v -> applyAmbientToggle.run()
             );
             if (ambientRow != null) {
                 injectedSection.addView(ambientRow);
                 addedCount++;
             }
 
-            // 10. Stable volume
+            // 10. Stable volume (native pill toggle switch)
+            boolean stableOn = isStableVolumeEnabled(context);
+            Switch stableSwitch = createNativeSwitch(context, stableOn);
+            final boolean[] suppressStableCallback = {false};
+            Runnable applyStableToggle = () -> {
+                boolean newState = !isStableVolumeEnabled(context);
+                cachedStableVolumeState = newState;
+                suppressStableCallback[0] = true;
+                stableSwitch.setChecked(newState);
+                suppressStableCallback[0] = false;
+                if (!tryTriggerCachedActionInPlace(ACTION_STABLE_VOLUME)) {
+                    dismissCurrent.run();
+                    triggerNativeAction(ACTION_STABLE_VOLUME, true);
+                }
+            };
+            stableSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
+                if (suppressStableCallback[0]) {
+                    return;
+                }
+                cachedStableVolumeState = isChecked;
+                if (!tryTriggerCachedActionInPlace(ACTION_STABLE_VOLUME)) {
+                    dismissCurrent.run();
+                    triggerNativeAction(ACTION_STABLE_VOLUME, true);
+                }
+            });
             View stableVolRow = buildNativeRow(
                     context,
                     injectedSection,
@@ -796,19 +862,16 @@ public final class YouTubeUnifiedMenusHelper {
                     resolveString(context, "drc_audio_title", "stable_volume", "Stable volume"),
                     null,
                     false,
-                    null,
+                    stableSwitch,
                     nativeTypeface,
-                    v -> {
-                        dismissCurrent.run();
-                        triggerNativeAction(ACTION_STABLE_VOLUME, true);
-                    }
+                    v -> applyStableToggle.run()
             );
             if (stableVolRow != null) {
                 injectedSection.addView(stableVolRow);
                 addedCount++;
             }
 
-            // 11. Sleep timer
+            // 11. Sleep timer (with secondary status badge + chevron, e.g. "Off >")
             View sleepRow = buildNativeRow(
                     context,
                     injectedSection,
@@ -817,7 +880,7 @@ public final class YouTubeUnifiedMenusHelper {
                             "yt_outline_moon_z_black_24",
                             "morphe_yt_sleep_timer_button"),
                     resolveString(context, "sleep_timer_content_title", "sleep_timer", "Sleep timer"),
-                    null,
+                    resolveString(context, "sleep_timer_off", "Off"),
                     true,
                     null,
                     nativeTypeface,
@@ -842,7 +905,7 @@ public final class YouTubeUnifiedMenusHelper {
         mountInjectedSection(context, rootView, appList, injectedSection, putAboveExisting);
 
         if (dialog != null) {
-            expandBottomSheetIfNeeded(rootView);
+            scheduleFullSheetExpansion(dialog, rootView, appList);
         }
         if (popupWindow != null && popupWindow.isShowing()) {
             try {
@@ -870,7 +933,7 @@ public final class YouTubeUnifiedMenusHelper {
 
         View divider = createNativeDivider(context);
 
-        // Case 0: Classic ListView — use native header/footer views so ListView never collapses.
+        // Case 0: Classic ListView - use native header/footer views so ListView never collapses.
         if (appList instanceof ListView lv) {
             LinearLayout wrapper = new LinearLayout(context);
             wrapper.setOrientation(LinearLayout.VERTICAL);
@@ -927,10 +990,11 @@ public final class YouTubeUnifiedMenusHelper {
 
         LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
-        if (dragHandleHeight > 0 && putAboveExisting) {
-            content.setPadding(0, dragHandleHeight, 0, Dim.dp(8));
+        if (putAboveExisting) {
+            int topPad = Math.max(dragHandleHeight, dp(context, 12));
+            content.setPadding(0, topPad, 0, dp(context, 8));
         } else {
-            content.setPadding(0, 0, 0, Dim.dp(8));
+            content.setPadding(0, 0, 0, dp(context, 8));
         }
 
         if (putAboveExisting) {
@@ -1040,12 +1104,27 @@ public final class YouTubeUnifiedMenusHelper {
             secondarySep.setVisibility(View.GONE);
         }
 
-        if (endView != null && secondaryContainer != null) {
+        View resolvedEndView = endView;
+        if (resolvedEndView == null
+                && secondaryContainer != null
+                && (!TextUtils.isEmpty(secondaryText) || showChevron)) {
+            resolvedEndView = createSecondaryBadgeView(
+                    context,
+                    secondaryText,
+                    showChevron,
+                    fgColor,
+                    typeface
+            );
+        }
+
+        if (resolvedEndView != null && secondaryContainer != null) {
             for (int i = 0, c = secondaryContainer.getChildCount(); i < c; i++) {
                 secondaryContainer.getChildAt(i).setVisibility(View.GONE);
             }
+            if (secondaryTextView != null) secondaryTextView.setVisibility(View.GONE);
+            if (secondaryIconView != null) secondaryIconView.setVisibility(View.GONE);
             secondaryContainer.setVisibility(View.VISIBLE);
-            secondaryContainer.addView(endView, new FrameLayout.LayoutParams(
+            secondaryContainer.addView(resolvedEndView, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.CENTER_VERTICAL
@@ -1057,6 +1136,7 @@ public final class YouTubeUnifiedMenusHelper {
             if (secondaryTextView != null) {
                 if (!TextUtils.isEmpty(secondaryText)) {
                     secondaryTextView.setText(secondaryText);
+                    secondaryTextView.setTextColor(withAlpha(fgColor, 0.7f));
                     secondaryTextView.setVisibility(View.VISIBLE);
                 } else {
                     secondaryTextView.setVisibility(View.GONE);
@@ -1172,11 +1252,144 @@ public final class YouTubeUnifiedMenusHelper {
         return divider;
     }
 
+    private static View createSecondaryBadgeView(
+            @NonNull Context context,
+            @Nullable String secondaryText,
+            boolean showChevron,
+            int fgColor,
+            @Nullable Typeface typeface
+    ) {
+        LinearLayout container = new LinearLayout(context);
+        container.setOrientation(LinearLayout.HORIZONTAL);
+        container.setGravity(Gravity.CENTER_VERTICAL);
+
+        int mutedColor = withAlpha(fgColor, 0.7f);
+
+        if (!TextUtils.isEmpty(secondaryText)) {
+            TextView label = new TextView(context);
+            label.setText(secondaryText);
+            label.setTextColor(mutedColor);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            label.setSingleLine(true);
+            if (typeface != null) {
+                label.setTypeface(typeface);
+            }
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            if (showChevron) {
+                tlp.setMarginEnd(dp(context, 6));
+            }
+            container.addView(label, tlp);
+        }
+
+        if (showChevron) {
+            Drawable chevron = resolveDrawable(context,
+                    "yt_outline_experimental_chevron_right_vd_theme_24",
+                    "yt_outline_chevron_right_black_24",
+                    "quantum_ic_chevron_right_white_24");
+            if (chevron != null) {
+                ImageView chevronView = new ImageView(context);
+                chevronView.setImageDrawable(chevron.mutate());
+                chevronView.setImageTintList(ColorStateList.valueOf(mutedColor));
+                chevronView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                int size = dp(context, 20);
+                container.addView(chevronView, new LinearLayout.LayoutParams(size, size));
+            }
+        }
+
+        return container;
+    }
+
     private static Switch createNativeSwitch(@NonNull Context context, boolean checked) {
         Switch sw = new Switch(context);
+        applyYouTubeSwitchStyle(sw, context);
         sw.setChecked(checked);
         sw.setFocusable(false);
         return sw;
+    }
+
+    /**
+     * Applies YouTube's exact 40x24dp native pill switch geometry and palette
+     * (identical to official Morphe CaptionMenu.applySwitchStyle).
+     */
+    private static void applyYouTubeSwitchStyle(@NonNull Switch toggle, @NonNull Context context) {
+        final boolean isDark = ThemeUtils.isDarkThemeEnabled();
+        final int activeTrack = isDark
+                ? switchColor(context, "yt_ref_color_constants_baseline_opaque_white1_overlay10", 0xFFE6E6E6)
+                : 0xFF0F0F0F;
+        final int thumbColor = isDark
+                ? switchColor(context, "yt_ref_color_constants_baseline_opaque_black3_overlay10", 0xFF272727)
+                : 0xFFFFFFFF;
+        final int inactiveTrack = isDark
+                ? switchColor(context, "yt_ref_color_constants_default_grey50", 0xFF717171)
+                : 0xFF909090;
+
+        final int[][] states = {{android.R.attr.state_checked}, {}};
+
+        int thumbSize = dp(context, 18);
+        LayerDrawable thumb = new LayerDrawable(new Drawable[]{
+                createSwitchPillShape(context, 18f, 18f, ColorStateList.valueOf(thumbColor))
+        });
+        thumb.setLayerSize(0, thumbSize, thumbSize);
+        thumb.setLayerGravity(0, Gravity.CENTER);
+
+        Drawable.ConstantState thumbState = thumb.getConstantState();
+        LayerDrawable closedThumb = thumbState != null
+                ? (LayerDrawable) thumbState.newDrawable().mutate()
+                : thumb;
+        final int closedInset = dpFloat(context, 1.5f);
+        closedThumb.setLayerInset(0, closedInset, 0, -closedInset, 0);
+
+        final boolean rtl = context.getResources().getConfiguration().getLayoutDirection()
+                == View.LAYOUT_DIRECTION_RTL;
+        StateListDrawable thumbStates = new StateListDrawable();
+        thumbStates.addState(states[0], rtl ? closedThumb : thumb);
+        thumbStates.addState(states[1], rtl ? thumb : closedThumb);
+
+        int dp1 = dp(context, 1);
+        toggle.setThumbDrawable(new InsetDrawable(thumbStates, dp1, 0, dp1, 0));
+        toggle.setThumbTintList(null);
+
+        GradientDrawable track = createSwitchPillShape(
+                context,
+                37f,
+                22f,
+                new ColorStateList(states, new int[]{activeTrack, inactiveTrack})
+        );
+        toggle.setTrackDrawable(new InsetDrawable(track, closedInset, dp1, closedInset, dp1));
+        toggle.setTrackTintList(null);
+        toggle.setSwitchMinWidth(dp(context, 40));
+        toggle.setShowText(false);
+    }
+
+    private static int switchColor(@NonNull Context context, @NonNull String name, int fallback) {
+        final int id = ResourceUtils.getIdentifier(ResourceType.COLOR, name);
+        return id == 0 ? fallback : context.getColor(id);
+    }
+
+    private static GradientDrawable createSwitchPillShape(
+            @NonNull Context context,
+            float widthDp,
+            float heightDp,
+            @NonNull ColorStateList colors
+    ) {
+        GradientDrawable shape = new GradientDrawable();
+        int widthPx = dpFloat(context, widthDp);
+        int heightPx = dpFloat(context, heightDp);
+        shape.setSize(widthPx, heightPx);
+        shape.setCornerRadius(heightPx / 2f);
+        shape.setColor(colors);
+        return shape;
+    }
+
+    private static int dp(@NonNull Context context, int valueDp) {
+        return Math.max(1, Math.round(valueDp * context.getResources().getDisplayMetrics().density));
+    }
+
+    private static int dpFloat(@NonNull Context context, float valueDp) {
+        return Math.max(1, Math.round(valueDp * context.getResources().getDisplayMetrics().density));
     }
 
     // =========================================================================
@@ -1246,7 +1459,47 @@ public final class YouTubeUnifiedMenusHelper {
     }
 
     @Nullable
-    private static String getCurrentQualityLabel() {
+    private static Drawable resolveMorpheQueueDrawable(@NonNull Context context) {
+        try {
+            Class<?> cls = Class.forName("app.morphe.extension.youtube.patches.AddToQueuePatch");
+            Field f = cls.getDeclaredField("queueButtonDrawable");
+            f.setAccessible(true);
+            Object val = f.get(null);
+            if (val instanceof Drawable d) {
+                Drawable.ConstantState cs = d.getConstantState();
+                return cs != null ? cs.newDrawable(context.getResources()).mutate() : d.mutate();
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        }
+        try {
+            Class<?> qm = Class.forName("app.morphe.extension.youtube.patches.PlaylistPatch$QueueManager");
+            Object[] constants = qm.getEnumConstants();
+            if (constants != null) {
+                for (Object constant : constants) {
+                    if (constant instanceof Enum<?> e && "OPEN_QUEUE".equals(e.name())) {
+                        Field idField = qm.getField("drawableId");
+                        int drawableId = idField.getInt(constant);
+                        if (drawableId != 0) {
+                            Drawable d = context.getDrawable(drawableId);
+                            if (d != null) {
+                                return d;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        }
+        return resolveDrawable(context,
+                "yt_outline_experimental_playlist_vd_theme_24",
+                "yt_outline_list_play_arrow_black_24",
+                "yt_outline_experimental_playlist_add_vd_theme_24",
+                "morphe_ic_queue");
+    }
+
+    @Nullable
+    private static String getCurrentQualityLabel(@NonNull Context context) {
         try {
             Class<?> vi = Class.forName("app.morphe.extension.youtube.patches.VideoInformation");
             Method getQuality = vi.getMethod("getCurrentQuality");
@@ -1257,10 +1510,15 @@ public final class YouTubeUnifiedMenusHelper {
                 if (name instanceof String s && !s.isEmpty()) {
                     return s;
                 }
+                Method getRes = quality.getClass().getMethod("patch_getResolution");
+                Object resObj = getRes.invoke(quality);
+                if (resObj instanceof Integer res && res > 0) {
+                    return res + "p";
+                }
             }
         } catch (ReflectiveOperationException | RuntimeException ignored) {
         }
-        return null;
+        return resolveString(context, "quality_auto", "Auto");
     }
 
     private static boolean openMorpheVideoQualityDialog(@NonNull Context context) {
@@ -1281,17 +1539,17 @@ public final class YouTubeUnifiedMenusHelper {
         }
     }
 
-    @Nullable
+    @NonNull
     private static String getCurrentPlaybackSpeedLabel() {
         try {
             Class<?> vi = Class.forName("app.morphe.extension.youtube.patches.VideoInformation");
             Object val = vi.getMethod("getPlaybackSpeed").invoke(null);
             if (val instanceof Float f && f > 0f) {
-                return SPEED_FORMAT.format(f) + "x";
+                return SPEED_FORMAT.format(f);
             }
         } catch (ReflectiveOperationException | RuntimeException ignored) {
         }
-        return null;
+        return "1.0";
     }
 
     private static boolean openMorphePlaybackSpeedDialog(@NonNull Context context) {
@@ -1365,31 +1623,84 @@ public final class YouTubeUnifiedMenusHelper {
         return handled;
     }
 
-    // =========================================================================
-    // Direct Cached Handler + Clean Single-Item On-Demand Trigger
-    // =========================================================================
+    private static boolean isAmbientModeEnabled(@NonNull Context context) {
+        try {
+            Class<?> settingsCls = Class.forName("app.morphe.extension.youtube.settings.Settings");
+            Object setting = settingsCls.getField("DISABLE_AMBIENT_MODE").get(null);
+            if (setting != null && Boolean.TRUE.equals(setting.getClass().getMethod("get").invoke(setting))) {
+                return false;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        }
+        if (cachedAmbientModeState != null) {
+            return cachedAmbientModeState;
+        }
+        Boolean prefVal = readYouTubeBooleanPref(
+                context,
+                "cinematic_lighting_enabled",
+                "ambient_mode_enabled",
+                "ambient_mode"
+        );
+        return prefVal != null ? prefVal : true;
+    }
 
-    private static void triggerNativeAction(@NonNull String actionId, boolean livesInMoreSubmenu) {
-        // 1. Instant 0ms direct execution via cached ElementsTapHandler.
+    private static boolean isStableVolumeEnabled(@NonNull Context context) {
+        if (cachedStableVolumeState != null) {
+            return cachedStableVolumeState;
+        }
+        Boolean prefVal = readYouTubeBooleanPref(
+                context,
+                "drc_audio",
+                "stable_volume_enabled",
+                "stable_volume"
+        );
+        return prefVal != null ? prefVal : false;
+    }
+
+    @Nullable
+    private static Boolean readYouTubeBooleanPref(@NonNull Context context, String... keys) {
+        try {
+            SharedPreferences prefs = context.getSharedPreferences("youtube", Context.MODE_PRIVATE);
+            for (String key : keys) {
+                if (prefs.contains(key)) {
+                    return prefs.getBoolean(key, false);
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return null;
+    }
+
+    private static boolean tryTriggerCachedActionInPlace(@NonNull String actionId) {
         Object cachedHandler = cachedTapHandlers.get(actionId);
         if (cachedHandler != null && invokeElementsTapHandler(cachedHandler, findPlayerOverflowButton())) {
-            return;
+            return true;
         }
-
-        // 2. Instant 0ms direct execution via cached CommandRouter command.
         Object cachedCmd = cachedCommands.get(actionId);
         Object router = cachedCommandRouterRef.get();
         Method exec = cachedRouterExecuteMethod;
         if (cachedCmd != null && router != null && exec != null) {
             try {
                 exec.invoke(router, cachedCmd, new HashMap<String, Object>());
-                return;
+                return true;
             } catch (ReflectiveOperationException | RuntimeException ignored) {
                 cachedCommands.remove(actionId);
             }
         }
+        return false;
+    }
 
-        // 3. Cold first-tap fallback (runs ONLY after user explicitly tapped a cold row,
+    // =========================================================================
+    // Direct Cached Handler + Clean Single-Item On-Demand Trigger
+    // =========================================================================
+
+    private static void triggerNativeAction(@NonNull String actionId, boolean livesInMoreSubmenu) {
+        // 1. Instant 0ms direct execution via cached ElementsTapHandler or CommandRouter.
+        if (tryTriggerCachedActionInPlace(actionId)) {
+            return;
+        }
+
+        // 2. Cold first-tap fallback (runs ONLY after user explicitly tapped a cold row,
         //    never on three-dot menu open). Wait 1 frame so the three-dot sheet is completely dismissed.
         MAIN_HANDLER.postDelayed(() -> startColdTrigger(actionId, livesInMoreSubmenu), 60L);
     }
@@ -1783,24 +2094,154 @@ public final class YouTubeUnifiedMenusHelper {
         return 0;
     }
 
-    private static void expandBottomSheetIfNeeded(@NonNull View rootView) {
+    private static void scheduleFullSheetExpansion(
+            @NonNull Dialog dialog,
+            @NonNull View rootView,
+            @NonNull View appList
+    ) {
+        Runnable expandTask = () -> {
+            if (!dialog.isShowing()) {
+                return;
+            }
+            expandBottomSheetIfNeeded(dialog, rootView);
+            expandBottomSheetViaAccessibilityAction(appList, rootView);
+        };
+        expandTask.run();
+        rootView.post(expandTask);
+        rootView.postDelayed(expandTask, 80L);
+        rootView.postDelayed(expandTask, 220L);
+    }
+
+    /**
+     * Expands YouTube's R8-obfuscated BottomSheetBehavior via Android's un-obfuscated
+     * View.performAccessibilityAction(ACTION_EXPAND) path registered by BottomSheetBehavior.
+     */
+    private static void expandBottomSheetViaAccessibilityAction(
+            @NonNull View appList,
+            @NonNull View rootView
+    ) {
+        try {
+            int bsId = ResourceUtils.getIdentifier(ResourceType.ID, "design_bottom_sheet");
+            if (bsId != 0) {
+                View sheet = rootView.findViewById(bsId);
+                if (sheet != null
+                        && sheet.performAccessibilityAction(AccessibilityNodeInfo.ACTION_EXPAND, null)) {
+                    return;
+                }
+            }
+            ViewParent current = appList.getParent();
+            int hops = 0;
+            while (current instanceof View v && hops < 12) {
+                if (v.performAccessibilityAction(AccessibilityNodeInfo.ACTION_EXPAND, null)) {
+                    return;
+                }
+                if (v == rootView) {
+                    break;
+                }
+                current = v.getParent();
+                hops++;
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void expandBottomSheetIfNeeded(@NonNull Dialog dialog, @NonNull View rootView) {
+        try {
+            int screenHeight = rootView.getResources().getDisplayMetrics().heightPixels;
+            Object behavior = findBottomSheetBehavior(dialog, rootView);
+            if (behavior == null) {
+                return;
+            }
+            invokeBehaviorMethod(behavior, "setSkipCollapsed", boolean.class, Boolean.TRUE);
+            invokeBehaviorMethod(behavior, "setFitToContents", boolean.class, Boolean.TRUE);
+            if (screenHeight > 0) {
+                invokeBehaviorMethod(behavior, "setPeekHeight", int.class, screenHeight);
+            }
+            // BottomSheetBehavior.STATE_EXPANDED == 3
+            invokeBehaviorMethod(behavior, "setState", int.class, 3);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    @Nullable
+    private static Object findBottomSheetBehavior(@NonNull Dialog dialog, @NonNull View rootView) {
+        try {
+            Method getBehavior = dialog.getClass().getMethod("getBehavior");
+            Object b = getBehavior.invoke(dialog);
+            if (b != null) {
+                return b;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        }
+
         try {
             int bsId = ResourceUtils.getIdentifier(ResourceType.ID, "design_bottom_sheet");
             View sheet = bsId != 0 ? rootView.findViewById(bsId) : null;
-            if (sheet == null) {
-                return;
+            Object b = extractBehaviorFromView(sheet);
+            if (b != null) {
+                return b;
             }
-            ViewGroup.LayoutParams lp = sheet.getLayoutParams();
-            if (lp == null) {
-                return;
+        } catch (RuntimeException ignored) {
+        }
+
+        return findBehaviorRecursive(rootView, 0);
+    }
+
+    @Nullable
+    private static Object findBehaviorRecursive(@Nullable View view, int depth) {
+        if (view == null || depth > 8) {
+            return null;
+        }
+        Object b = extractBehaviorFromView(view);
+        if (b != null && hasSetStateMethod(b.getClass())) {
+            return b;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                Object found = findBehaviorRecursive(vg.getChildAt(i), depth + 1);
+                if (found != null) {
+                    return found;
+                }
             }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static Object extractBehaviorFromView(@Nullable View view) {
+        if (view == null) {
+            return null;
+        }
+        ViewGroup.LayoutParams lp = view.getLayoutParams();
+        if (lp == null) {
+            return null;
+        }
+        try {
             Method getBehavior = lp.getClass().getMethod("getBehavior");
-            Object behavior = getBehavior.invoke(lp);
-            if (behavior != null) {
-                // BottomSheetBehavior.STATE_EXPANDED == 3
-                Method setState = behavior.getClass().getMethod("setState", int.class);
-                setState.invoke(behavior, 3);
-            }
+            return getBehavior.invoke(lp);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean hasSetStateMethod(@NonNull Class<?> cls) {
+        try {
+            cls.getMethod("setState", int.class);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    private static void invokeBehaviorMethod(
+            @NonNull Object behavior,
+            @NonNull String name,
+            @NonNull Class<?> paramType,
+            @NonNull Object value
+    ) {
+        try {
+            Method m = behavior.getClass().getMethod(name, paramType);
+            m.invoke(behavior, value);
         } catch (ReflectiveOperationException | RuntimeException ignored) {
         }
     }
@@ -1921,7 +2362,9 @@ public final class YouTubeUnifiedMenusHelper {
         if (containsBytes(bytes, TOKEN_LOCK_SCREEN)) return ACTION_LOCK_SCREEN;
         if (containsBytes(bytes, TOKEN_QUALITY)) return ACTION_QUALITY;
         if (containsBytes(bytes, TOKEN_SPEED)) return ACTION_PLAYBACK_SPEED;
-        if (containsBytes(bytes, TOKEN_LOOP_VIDEO_1) || containsBytes(bytes, TOKEN_LOOP_VIDEO_2)) {
+        if (containsBytes(bytes, TOKEN_LOOP_VIDEO_1)
+                || containsBytes(bytes, TOKEN_LOOP_VIDEO_2)
+                || containsBytes(bytes, TOKEN_LOOP_VIDEO_3)) {
             return ACTION_LOOP_VIDEO;
         }
         return null;
