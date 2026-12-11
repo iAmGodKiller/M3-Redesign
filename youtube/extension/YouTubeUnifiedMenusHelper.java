@@ -219,6 +219,11 @@ public final class YouTubeUnifiedMenusHelper {
             registerLifecycleOnce(activity);
             installWatchTouchObserver(activity);
             MAIN_HANDLER.post(YouTubeUnifiedMenusHelper::syncPortraitGearButtonVisibility);
+            Logger.printDebug(() -> "UnifiedMenus enabled=" + YouTubeAddonSettings.UNIFIED_MENUS_ENABLED.get()
+                    + " order=" + YouTubeAddonSettings.UNIFIED_MENUS_SECTION_ORDER.get()
+                    + " includePlayer=" + YouTubeAddonSettings.UNIFIED_MENUS_INCLUDE_PLAYER.get()
+                    + " flattenMore=" + YouTubeAddonSettings.UNIFIED_MENUS_FLATTEN_MORE.get()
+                    + " unifyGear=" + YouTubeAddonSettings.UNIFIED_MENUS_UNIFY_PLAYER_GEAR.get());
         } catch (Exception ex) {
             Logger.printException(() -> "onUnifiedMenusPatchEnabled failure", ex);
         }
@@ -253,12 +258,17 @@ public final class YouTubeUnifiedMenusHelper {
             // track & cloak this temporary dialog and poll its rows so both Elements and native
             // RecyclerView/ListView menus (Gear -> More -> target) work reliably.
             if (pendingColdAction != null) {
+                Logger.printDebug(() -> "UnifiedMenus cold dialog created cls=" + dialog.getClass().getName()
+                        + " pending=" + pendingColdAction
+                        + " needsMore=" + pendingColdNeedsMore
+                        + " moreTriggered=" + pendingColdMoreTriggered);
                 coldTempDialogRef = new WeakReference<>(dialog);
                 coldTempDialogs.add(new WeakReference<>(dialog));
                 cloakTemporaryColdDialog(dialog);
                 scheduleColdSheetPoll(dialog);
                 return;
             }
+            Logger.printDebug(() -> "UnifiedMenus dialog created cls=" + dialog.getClass().getName());
 
             Window window = dialog.getWindow();
             if (window == null) {
@@ -298,7 +308,11 @@ public final class YouTubeUnifiedMenusHelper {
             if (unifiedDialog == null || !unifiedDialog.isShowing()) {
                 return true;
             }
-            return !fragmentOwnsDialog(fragment, unifiedDialog);
+            boolean owns = fragmentOwnsDialog(fragment, unifiedDialog);
+            Logger.printDebug(() -> "UnifiedMenus closeCheck frag=" + fragment.getClass().getName()
+                    + " ownsUnified=" + owns
+                    + " remMs=" + (keepUnifiedMenuOpenUntilMs - SystemClock.uptimeMillis()));
+            return !owns;
         } catch (Exception ex) {
             Logger.printException(() -> "shouldAllowBottomSheetClose failure", ex);
             return true;
@@ -471,7 +485,15 @@ public final class YouTubeUnifiedMenusHelper {
             }
 
             int menuType = classifyMenu(rowLabels);
+            Logger.printDebug(() -> "UnifiedMenus flyout classified type=" + menuType
+                    + " labels=" + rowLabels
+                    + " appList=" + appList.getClass().getName()
+                    + " appListH=" + appList.getHeight()
+                    + " children=" + (appList instanceof ViewGroup vg ? vg.getChildCount() : -1));
             if (menuType == MENU_NONE) {
+                if (dialog != null) {
+                    Logger.printDebug(() -> describeSheetGeometry("NonOverflowSheet", dialog, rootView, appList));
+                }
                 return;
             }
 
@@ -1022,6 +1044,13 @@ public final class YouTubeUnifiedMenusHelper {
         // never collapses to 0px when placed below injectedSection (PLAYER_FIRST order).
         int measuredAppListHeight = measureNativeListHeight(context, appList);
         int dragHandleHeight = getDragHandleHeight(parentGroup);
+        Logger.printDebug(() -> "UnifiedMenus wrapList putAbove=" + putAboveExisting
+                + " measuredAppListH=" + measuredAppListHeight
+                + " rawAppListH=" + appList.getHeight()
+                + " belowVideoH=" + belowVideoHeight
+                + " dragHandleH=" + dragHandleHeight
+                + " parent=" + parentGroup.getClass().getName()
+                + " appList=" + appList.getClass().getName());
         ViewGroup.LayoutParams originalParams = appList.getLayoutParams();
         parentGroup.removeViewAt(indexInParent);
 
@@ -1722,10 +1751,12 @@ public final class YouTubeUnifiedMenusHelper {
             Method setMode = lc.getDeclaredMethod("setAppRepeatMode", int.class);
             setMode.setAccessible(true);
             Object ok = setMode.invoke(null, enable ? 2 : 0);
+            Logger.printDebug(() -> "UnifiedMenus setLoopVideoEnabled(" + enable + ") LoopCountPatch=" + ok);
             if (Boolean.TRUE.equals(ok)) {
                 return true;
             }
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Logger.printDebug(() -> "UnifiedMenus setLoopVideoEnabled(" + enable + ") err=" + e);
         }
         return false;
     }
@@ -1898,6 +1929,14 @@ public final class YouTubeUnifiedMenusHelper {
         clearColdTriggerState();
 
         View gearBtn = findPlayerOverflowButton();
+        Logger.printDebug(() -> "UnifiedMenus startColdTrigger action=" + actionId
+                + " needsMore=" + livesInMoreSubmenu
+                + " keepOpen=" + keepUnifiedOpen
+                + " gearBtn=" + (gearBtn != null
+                ? (gearBtn.getClass().getSimpleName() + " vis=" + gearBtn.getVisibility()
+                + " clickable=" + gearBtn.isClickable() + " hasL=" + gearBtn.hasOnClickListeners())
+                : "null")
+                + " cachedMore=" + (cachedTapHandlers.get(ACTION_MORE) != null));
         if (gearBtn == null) {
             return;
         }
@@ -1909,6 +1948,8 @@ public final class YouTubeUnifiedMenusHelper {
         coldActionDispatched = false;
 
         coldTimeoutRunnable = () -> {
+            Logger.printDebug(() -> "UnifiedMenus coldTrigger TIMEOUT action=" + pendingColdAction
+                    + " moreTriggered=" + pendingColdMoreTriggered);
             dismissTrackedColdTempDialogs();
             clearColdTriggerState();
         };
@@ -1918,14 +1959,18 @@ public final class YouTubeUnifiedMenusHelper {
         if (livesInMoreSubmenu) {
             Object moreHandler = cachedTapHandlers.get(ACTION_MORE);
             if (moreHandler != null && invokeElementsTapHandler(moreHandler, gearBtn)) {
+                Logger.printDebug(() -> "UnifiedMenus startColdTrigger jumped directly via cached MORE handler");
                 pendingColdMoreTriggered = true;
                 return;
             }
         }
 
-        if (!gearBtn.performClick()) {
-            gearBtn.callOnClick();
+        boolean clicked = gearBtn.performClick();
+        if (!clicked) {
+            clicked = gearBtn.callOnClick();
         }
+        final boolean clickResult = clicked;
+        Logger.printDebug(() -> "UnifiedMenus startColdTrigger gearBtn click=" + clickResult);
     }
 
     /**
@@ -1968,6 +2013,8 @@ public final class YouTubeUnifiedMenusHelper {
                 List<String> targetLabels = getLabelsForAction(ctx, wanted);
                 View targetRow = findClickableRowByLabels(decor, targetLabels);
                 if (targetRow != null) {
+                    Logger.printDebug(() -> "UnifiedMenus coldPoll#" + pollCount[0]
+                            + " FOUND target=" + wanted + " row=" + targetRow.getClass().getName());
                     completeColdTriggerWithRowClick(dlg, targetRow);
                     return;
                 }
@@ -1978,6 +2025,8 @@ public final class YouTubeUnifiedMenusHelper {
                     List<String> moreLabels = getLabelsForAction(ctx, ACTION_MORE);
                     View moreRow = findClickableRowByLabels(decor, moreLabels);
                     if (moreRow != null) {
+                        Logger.printDebug(() -> "UnifiedMenus coldPoll#" + pollCount[0]
+                                + " FOUND More row=" + moreRow.getClass().getName() + " clicking...");
                         pendingColdMoreTriggered = true;
                         clickMenuRowView(moreRow);
                         MAIN_HANDLER.postDelayed(this, 60L);
@@ -1990,6 +2039,15 @@ public final class YouTubeUnifiedMenusHelper {
                             list.scrollBy(0, dp(ctx, 400));
                         }
                     }
+                }
+
+                if (pollCount[0] == 1 || pollCount[0] == 6 || pollCount[0] == 15) {
+                    Logger.printDebug(() -> {
+                        Set<String> seen = new LinkedHashSet<>();
+                        collectTextRecursive(decor, seen, 0);
+                        return "UnifiedMenus coldPoll#" + pollCount[0] + " wanted=" + wanted
+                                + " moreTriggered=" + pendingColdMoreTriggered + " texts=" + seen;
+                    });
                 }
 
                 if (pollCount[0] < 28) {
@@ -2005,6 +2063,8 @@ public final class YouTubeUnifiedMenusHelper {
         if (action == null || coldActionDispatched) {
             return;
         }
+        Logger.printDebug(() -> "UnifiedMenus completeColdTriggerWithRowClick action=" + action
+                + " keepOpen=" + pendingColdKeepUnifiedOpen + " row=" + targetRow.getClass().getName());
         coldActionDispatched = true;
         boolean keepUnifiedOpen = pendingColdKeepUnifiedOpen;
         List<Dialog> tempDialogsSnapshot = snapshotColdTempDialogs();
@@ -2023,6 +2083,8 @@ public final class YouTubeUnifiedMenusHelper {
         if (action == null || coldActionDispatched) {
             return;
         }
+        Logger.printDebug(() -> "UnifiedMenus completeColdTriggerWithHandler action=" + action
+                + " keepOpen=" + pendingColdKeepUnifiedOpen + " handler=" + targetHandler.getClass().getName());
         coldActionDispatched = true;
         boolean keepUnifiedOpen = pendingColdKeepUnifiedOpen;
         Dialog tempDlg = coldTempDialogRef.get();
@@ -2266,6 +2328,7 @@ public final class YouTubeUnifiedMenusHelper {
                 if (pos != AdapterView.INVALID_POSITION) {
                     long id = av.getAdapter() != null ? av.getAdapter().getItemId(pos) : 0L;
                     if (av.performItemClick(row, pos, id)) {
+                        Logger.printDebug(() -> "UnifiedMenus clickMenuRowView via AdapterView pos=" + pos);
                         return;
                     }
                 }
@@ -2273,23 +2336,28 @@ public final class YouTubeUnifiedMenusHelper {
 
             // 2. Try clicking the row itself if it has a click listener.
             if (row.hasOnClickListeners() && row.performClick()) {
+                Logger.printDebug(() -> "UnifiedMenus clickMenuRowView via row.performClick");
                 return;
             }
 
             // 3. If row contains a Switch/CompoundButton with a listener, toggle it directly.
             CompoundButton cb = findCompoundButton(row, 0);
             if (cb != null && cb.isEnabled() && cb.performClick()) {
+                Logger.printDebug(() -> "UnifiedMenus clickMenuRowView via CompoundButton");
                 return;
             }
 
             // 4. Fallback: try nearest clickable ancestor or dispatch synthetic tap.
             View clickable = findNearestClickableRow(row);
             if (clickable != null && clickable.performClick()) {
+                Logger.printDebug(() -> "UnifiedMenus clickMenuRowView via ancestor.performClick");
                 return;
             }
-            if (!row.performClick()) {
+            boolean directOk = row.performClick();
+            if (!directOk) {
                 dispatchSyntheticTap(row);
             }
+            Logger.printDebug(() -> "UnifiedMenus clickMenuRowView via fallback direct=" + directOk);
         } catch (RuntimeException e) {
             Logger.printDebug(() -> "UnifiedMenus clickMenuRowView failed: " + e.getMessage());
         }
@@ -2948,6 +3016,11 @@ public final class YouTubeUnifiedMenusHelper {
     ) {
         // 1. Primary path: R8-proof PatchBottomSheetBehavior interface injected by patch.
         PatchBottomSheetBehavior patchBehavior = findPatchBottomSheetBehavior(dialog, rootView, sheetView);
+        Logger.printDebug(() -> "UnifiedMenus applyGeometry patchBehavior="
+                + (patchBehavior != null ? patchBehavior.getClass().getName() : "null")
+                + " belowVideoH=" + belowVideoHeight
+                + " targetH=" + targetHeight
+                + " " + describeSheetGeometry("UnifiedSheet", dialog, rootView, appList));
         if (patchBehavior != null) {
             try {
                 if (targetHeight > 0) {
@@ -2956,13 +3029,49 @@ public final class YouTubeUnifiedMenusHelper {
                 // BottomSheetBehavior.STATE_EXPANDED == 3
                 patchBehavior.patch_setState(3);
                 return;
-            } catch (RuntimeException ignored) {
+            } catch (RuntimeException e) {
+                Logger.printDebug(() -> "UnifiedMenus patchBehavior invoke err=" + e);
             }
         }
 
         // 2. Fallback: un-obfuscated reflection + Android framework ACTION_EXPAND.
         expandBottomSheetIfNeeded(dialog, rootView, belowVideoHeight, targetHeight);
         expandBottomSheetViaAccessibilityAction(appList, rootView);
+    }
+
+    private static String describeSheetGeometry(
+            @NonNull String tag,
+            @NonNull Dialog dialog,
+            @NonNull View rootView,
+            @NonNull View appList
+    ) {
+        StringBuilder sb = new StringBuilder("UnifiedMenus ").append(tag);
+        View sheetView = findBottomSheetView(rootView, appList);
+        Window w = dialog.getWindow();
+        if (w != null) {
+            WindowManager.LayoutParams wlp = w.getAttributes();
+            sb.append(" winFlags=0x").append(Integer.toHexString(wlp.flags))
+                    .append(" dim=").append(wlp.dimAmount)
+                    .append(" winW=").append(wlp.width).append(" winH=").append(wlp.height);
+        }
+        if (sheetView != null) {
+            ViewGroup.LayoutParams lp = sheetView.getLayoutParams();
+            sb.append(" sheet=").append(sheetView.getClass().getSimpleName())
+                    .append(" size=").append(sheetView.getWidth()).append("x").append(sheetView.getHeight())
+                    .append(" lp=").append(lp != null ? (lp.width + "x" + lp.height) : "null");
+            if (lp instanceof ViewGroup.MarginLayoutParams mlp) {
+                sb.append(" margin=").append(mlp.leftMargin).append(",").append(mlp.topMargin)
+                        .append(",").append(mlp.rightMargin).append(",").append(mlp.bottomMargin);
+            }
+            sb.append(" pad=").append(sheetView.getPaddingLeft()).append(",").append(sheetView.getPaddingTop())
+                    .append(",").append(sheetView.getPaddingRight()).append(",").append(sheetView.getPaddingBottom())
+                    .append(" bg=").append(sheetView.getBackground() != null ? sheetView.getBackground().getClass().getSimpleName() : "null");
+            PatchBottomSheetBehavior pb = extractPatchBehaviorFromView(sheetView);
+            sb.append(" hasPatchBSB=").append(pb != null);
+        } else {
+            sb.append(" sheet=null");
+        }
+        return sb.toString();
     }
 
     @Nullable
