@@ -23,7 +23,6 @@ private const val UNIFIED_MENUS_BEHAVIOR_INTERFACE =
     "Lapp/morphe/extension/youtube/patches/fullscreen/YouTubeUnifiedMenusHelper\$PatchBottomSheetBehavior;"
 
 private object YtUnifiedMenusBottomSheetSetStateFingerprint : Fingerprint(
-    accessFlags = listOf(AccessFlags.PUBLIC),
     returnType = "V",
     parameters = listOf("I"),
     filters = listOf(
@@ -33,9 +32,25 @@ private object YtUnifiedMenusBottomSheetSetStateFingerprint : Fingerprint(
 
 private object YtUnifiedMenusBottomSheetSetPeekHeightFingerprint : Fingerprint(
     classFingerprint = YtUnifiedMenusBottomSheetSetStateFingerprint,
-    accessFlags = listOf(AccessFlags.PUBLIC),
     returnType = "V",
-    parameters = listOf("I", "Z")
+    parameters = listOf("I", "Z"),
+    filters = listOf(
+        methodCall(smali = "Ljava/lang/Math;->max(II)I")
+    )
+)
+
+private object YtUnifiedMenusBottomSheetShouldHideFingerprint : Fingerprint(
+    classFingerprint = YtUnifiedMenusBottomSheetSetStateFingerprint,
+    returnType = "Z",
+    parameters = listOf("Landroid/view/View;", "F"),
+    filters = listOf(
+        fieldAccess(
+            opcode = Opcode.IGET_BOOLEAN,
+            definingClass = "this",
+            type = "Z"
+        ),
+        methodCall(smali = "Ljava/lang/Math;->abs(F)F")
+    )
 )
 
 private object YtUnifiedMenusBottomSheetDialogFingerprint : Fingerprint(
@@ -226,17 +241,24 @@ val unifiedMenusPatch = patch(
                 )
             }
 
-        // 2c. Expose BottomSheetBehavior.setState(int) and setPeekHeight(int, boolean) via
-        //     a patch interface so portrait edge-to-edge positioning works even under R8.
+        // 2c. Expose BottomSheetBehavior.setState(int), setPeekHeight(int, boolean), and
+        //     skipCollapsed via a patch interface so portrait edge-to-edge positioning and
+        //     single-swipe dismiss work reliably even under R8.
         YtUnifiedMenusBottomSheetSetStateFingerprint.clearMatch()
         YtUnifiedMenusBottomSheetSetPeekHeightFingerprint.clearMatch()
+        YtUnifiedMenusBottomSheetShouldHideFingerprint.clearMatch()
         val bsStateMatch = runCatching { YtUnifiedMenusBottomSheetSetStateFingerprint.matchOrNull() }.getOrNull()
         val bsPeekMatch = if (bsStateMatch != null) {
             runCatching { YtUnifiedMenusBottomSheetSetPeekHeightFingerprint.matchOrNull() }.getOrNull()
         } else {
             null
         }
-        if (bsStateMatch != null && bsPeekMatch != null) {
+        val bsShouldHideMatch = if (bsStateMatch != null) {
+            runCatching { YtUnifiedMenusBottomSheetShouldHideFingerprint.matchOrNull() }.getOrNull()
+        } else {
+            null
+        }
+        if (bsStateMatch != null) {
             bsStateMatch.classDef.apply {
                 if (!interfaces.contains(UNIFIED_MENUS_BEHAVIOR_INTERFACE)) {
                     addPatchInterface(
@@ -247,13 +269,35 @@ val unifiedMenusPatch = patch(
                             return-void
                         """
                     )
-                    addPatchInterface(
-                        UNIFIED_MENUS_BEHAVIOR_INTERFACE,
-                        "patch_setPeekHeight",
+                    val peekBody = if (bsPeekMatch != null) {
                         """
                             invoke-virtual { p0, p1, p2 }, ${bsPeekMatch.originalMethod}
                             return-void
                         """
+                    } else {
+                        "return-void"
+                    }
+                    addPatchInterface(
+                        UNIFIED_MENUS_BEHAVIOR_INTERFACE,
+                        "patch_setPeekHeight",
+                        peekBody
+                    )
+                    val skipCollapsedField = bsShouldHideMatch
+                        ?.instructionMatches
+                        ?.firstOrNull()
+                        ?.let { runCatching { it.fieldReference }.getOrNull() }
+                    val skipCollapsedBody = if (skipCollapsedField != null) {
+                        """
+                            iput-boolean p1, p0, $skipCollapsedField
+                            return-void
+                        """
+                    } else {
+                        "return-void"
+                    }
+                    addPatchInterface(
+                        UNIFIED_MENUS_BEHAVIOR_INTERFACE,
+                        "patch_setSkipCollapsed",
+                        skipCollapsedBody
                     )
                 }
             }

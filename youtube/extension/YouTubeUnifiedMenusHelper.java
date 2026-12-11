@@ -90,6 +90,7 @@ public final class YouTubeUnifiedMenusHelper {
     public interface PatchBottomSheetBehavior {
         void patch_setState(int state);
         void patch_setPeekHeight(int peekHeight, boolean animate);
+        void patch_setSkipCollapsed(boolean skipCollapsed);
     }
 
     private static final Set<View> injectedFlyoutRoots =
@@ -133,17 +134,12 @@ public final class YouTubeUnifiedMenusHelper {
     private static final byte[] TAG_STABLE_VOLUME = new byte[]{
             (byte) 0xEA, (byte) 0xC0, (byte) 0xF8, (byte) 0xB3, 0x0D
     };
-    private static final byte[] TOKEN_LOOP_VIDEO_1 =
-            "yt_outline_experimental_repeat1_".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] TOKEN_LOOP_VIDEO_2 =
-            "single_loop".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] TOKEN_LOOP_VIDEO_3 =
-            "X3ZpZGVvX2xvb3BfZW50aXR5".getBytes(StandardCharsets.US_ASCII);
 
     private static final String[] OVERFLOW_BUTTON_ID_NAMES = {
             "player_overflow_button",
             "settings_button",
-            "player_settings_button"
+            "player_settings_button",
+            "overflow_button"
     };
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
@@ -1040,12 +1036,11 @@ public final class YouTubeUnifiedMenusHelper {
             return;
         }
 
-        // Capture appList's real bound height BEFORE moving it into ScrollView so RecyclerView
-        // never collapses to 0px when placed below injectedSection (PLAYER_FIRST order).
-        int measuredAppListHeight = measureNativeListHeight(context, appList);
+        // Use Morphe's exact InjectedItemsScrollView pattern: keep appList's nested scrolling
+        // enabled and bound content height with AT_MOST(otherHeight + listMaxHeight) so YouTube's
+        // Litho RecyclerView mounts and lays out every native row in BOTH PLAYER_FIRST and ACTIONS_FIRST.
         int dragHandleHeight = getDragHandleHeight(parentGroup);
         Logger.printDebug(() -> "UnifiedMenus wrapList putAbove=" + putAboveExisting
-                + " measuredAppListH=" + measuredAppListHeight
                 + " rawAppListH=" + appList.getHeight()
                 + " belowVideoH=" + belowVideoHeight
                 + " dragHandleH=" + dragHandleHeight
@@ -1054,10 +1049,8 @@ public final class YouTubeUnifiedMenusHelper {
         ViewGroup.LayoutParams originalParams = appList.getLayoutParams();
         parentGroup.removeViewAt(indexInParent);
 
-        // Make appList yield nested scrolling to our outer ScrollView so the whole unified sheet
-        // scrolls smoothly in one gesture from top to bottom.
         try {
-            appList.setNestedScrollingEnabled(false);
+            appList.setNestedScrollingEnabled(true);
         } catch (RuntimeException ignored) {
         }
 
@@ -1069,7 +1062,7 @@ public final class YouTubeUnifiedMenusHelper {
             scrollMaxHeight = Math.max(dp(context, 200), belowVideoHeight - chromeInset);
         }
 
-        ScrollView scrollView = new MaxHeightScrollView(context, scrollMaxHeight);
+        ScrollView scrollView = new MaxHeightScrollView(context, scrollMaxHeight, appList);
         scrollView.setVerticalScrollBarEnabled(false);
         scrollView.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         scrollView.setNestedScrollingEnabled(true);
@@ -1086,11 +1079,8 @@ public final class YouTubeUnifiedMenusHelper {
 
         LinearLayout.LayoutParams appListParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                measuredAppListHeight > 0 ? measuredAppListHeight : ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        if (measuredAppListHeight > 0) {
-            appList.setMinimumHeight(measuredAppListHeight);
-        }
         appList.setVisibility(View.VISIBLE);
 
         if (putAboveExisting) {
@@ -1117,47 +1107,6 @@ public final class YouTubeUnifiedMenusHelper {
             smlp.bottomMargin = 0;
         }
         parentGroup.addView(scrollView, indexInParent, scrollLp);
-    }
-
-    private static int measureNativeListHeight(@NonNull Context context, @NonNull View appList) {
-        int measured = appList.getHeight();
-        if (appList instanceof ViewGroup vg && vg.getChildCount() > 0) {
-            int sum = appList.getPaddingTop() + appList.getPaddingBottom();
-            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
-                View child = vg.getChildAt(i);
-                if (child.getVisibility() == View.GONE) {
-                    continue;
-                }
-                int ch = child.getHeight();
-                if (ch <= 0) {
-                    ch = child.getMeasuredHeight();
-                }
-                if (ch <= 0) {
-                    ch = dp(context, 48);
-                }
-                sum += ch;
-                if (child.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp) {
-                    sum += mlp.topMargin + mlp.bottomMargin;
-                }
-            }
-            if (sum > measured) {
-                measured = sum;
-            }
-        }
-        if (measured <= 0) {
-            try {
-                int w = appList.getWidth() > 0
-                        ? appList.getWidth()
-                        : context.getResources().getDisplayMetrics().widthPixels;
-                appList.measure(
-                        View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(dp(context, 420), View.MeasureSpec.AT_MOST)
-                );
-                measured = appList.getMeasuredHeight();
-            } catch (RuntimeException ignored) {
-            }
-        }
-        return measured;
     }
 
     private static LinearLayout.LayoutParams matchWrap() {
@@ -1928,19 +1877,6 @@ public final class YouTubeUnifiedMenusHelper {
     ) {
         clearColdTriggerState();
 
-        View gearBtn = findPlayerOverflowButton();
-        Logger.printDebug(() -> "UnifiedMenus startColdTrigger action=" + actionId
-                + " needsMore=" + livesInMoreSubmenu
-                + " keepOpen=" + keepUnifiedOpen
-                + " gearBtn=" + (gearBtn != null
-                ? (gearBtn.getClass().getSimpleName() + " vis=" + gearBtn.getVisibility()
-                + " clickable=" + gearBtn.isClickable() + " hasL=" + gearBtn.hasOnClickListeners())
-                : "null")
-                + " cachedMore=" + (cachedTapHandlers.get(ACTION_MORE) != null));
-        if (gearBtn == null) {
-            return;
-        }
-
         pendingColdAction = actionId;
         pendingColdNeedsMore = livesInMoreSubmenu;
         pendingColdMoreTriggered = false;
@@ -1953,7 +1889,17 @@ public final class YouTubeUnifiedMenusHelper {
             dismissTrackedColdTempDialogs();
             clearColdTriggerState();
         };
-        MAIN_HANDLER.postDelayed(coldTimeoutRunnable, COLD_TRIGGER_TIMEOUT_MS);
+        MAIN_HANDLER.postDelayed(coldTimeoutRunnable, COLD_TRIGGER_TIMEOUT_MS + 500L);
+
+        View gearBtn = findPlayerOverflowButton();
+        Logger.printDebug(() -> "UnifiedMenus startColdTrigger action=" + actionId
+                + " needsMore=" + livesInMoreSubmenu
+                + " keepOpen=" + keepUnifiedOpen
+                + " gearBtn=" + (gearBtn != null
+                ? (gearBtn.getClass().getSimpleName() + " vis=" + gearBtn.getVisibility()
+                + " clickable=" + gearBtn.isClickable() + " hasL=" + gearBtn.hasOnClickListeners())
+                : "null")
+                + " cachedMore=" + (cachedTapHandlers.get(ACTION_MORE) != null));
 
         // If we already cached the "More" submenu handler, jump directly to More!
         if (livesInMoreSubmenu) {
@@ -1965,12 +1911,106 @@ public final class YouTubeUnifiedMenusHelper {
             }
         }
 
+        if (gearBtn != null) {
+            clickGearButtonNow(gearBtn);
+            return;
+        }
+
+        // YouTube lazily inflates the player overlay ViewStub (including player_overflow_button)
+        // only after the video surface is tapped once. Tap the player container directly on
+        // MainActivity (bypasses any open bottom-sheet dialog window) and wait for gearBtn.
+        View playerTarget = findPlayerSurfaceTapTarget();
+        Logger.printDebug(() -> "UnifiedMenus gearBtn null; tapping playerTarget="
+                + (playerTarget != null ? playerTarget.getClass().getSimpleName() : "null"));
+        if (playerTarget == null) {
+            clearColdTriggerState();
+            return;
+        }
+        dispatchSyntheticTap(playerTarget);
+        pollForGearButtonAndClick(actionId, 0);
+    }
+
+    private static void clickGearButtonNow(@NonNull View gearBtn) {
         boolean clicked = gearBtn.performClick();
         if (!clicked) {
             clicked = gearBtn.callOnClick();
         }
+        if (!clicked) {
+            dispatchSyntheticTap(gearBtn);
+        }
         final boolean clickResult = clicked;
         Logger.printDebug(() -> "UnifiedMenus startColdTrigger gearBtn click=" + clickResult);
+    }
+
+    private static void pollForGearButtonAndClick(@NonNull String expectedAction, int attempt) {
+        MAIN_HANDLER.postDelayed(() -> {
+            if (!expectedAction.equals(pendingColdAction) || coldActionDispatched) {
+                return;
+            }
+            View gearBtn = findPlayerOverflowButton();
+            if (gearBtn != null) {
+                Logger.printDebug(() -> "UnifiedMenus gearBtn appeared on attempt=" + attempt
+                        + " cls=" + gearBtn.getClass().getSimpleName());
+                clickGearButtonNow(gearBtn);
+                return;
+            }
+            if (attempt < 12) {
+                pollForGearButtonAndClick(expectedAction, attempt + 1);
+            } else {
+                Logger.printDebug(() -> "UnifiedMenus gearBtn never appeared after player tap");
+                clearColdTriggerState();
+            }
+        }, 45L);
+    }
+
+    @Nullable
+    private static View findPlayerSurfaceTapTarget() {
+        Activity act = currentActivityRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
+            return null;
+        }
+        Resources res = act.getResources();
+        String pkg = act.getPackageName();
+        String[] playerIds = {
+                "player_overlays",
+                "watch_player",
+                "player_view",
+                "player_fragment_container",
+                "next_gen_watch_layout"
+        };
+        for (String name : playerIds) {
+            int id = res.getIdentifier(name, "id", pkg);
+            if (id != 0) {
+                View v = act.findViewById(id);
+                if (v != null && v.isAttachedToWindow() && v.getWidth() > 0 && v.getHeight() > 0) {
+                    return v;
+                }
+            }
+        }
+        Window w = act.getWindow();
+        View decor = w != null ? w.getDecorView() : null;
+        return findVideoSurfaceRecursive(decor, 0);
+    }
+
+    @Nullable
+    private static View findVideoSurfaceRecursive(@Nullable View view, int depth) {
+        if (view == null || depth > 14 || view.getVisibility() != View.VISIBLE) {
+            return null;
+        }
+        if ((view instanceof android.view.SurfaceView || view instanceof android.view.TextureView)
+                && view.getWidth() > 100 && view.getHeight() > 100) {
+            ViewParent p = view.getParent();
+            return (p instanceof View pv) ? pv : view;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                View found = findVideoSurfaceRecursive(vg.getChildAt(i), depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -2340,6 +2380,14 @@ public final class YouTubeUnifiedMenusHelper {
                 return;
             }
 
+            // 2b. In Litho RecyclerViews, ElementsTapHandler is attached to a child ComponentHost.
+            View clickableChild = findClickableDescendant(row, 0);
+            if (clickableChild != null && clickableChild.performClick()) {
+                Logger.printDebug(() -> "UnifiedMenus clickMenuRowView via child.performClick cls="
+                        + clickableChild.getClass().getSimpleName());
+                return;
+            }
+
             // 3. If row contains a Switch/CompoundButton with a listener, toggle it directly.
             CompoundButton cb = findCompoundButton(row, 0);
             if (cb != null && cb.isEnabled() && cb.performClick()) {
@@ -2361,6 +2409,25 @@ public final class YouTubeUnifiedMenusHelper {
         } catch (RuntimeException e) {
             Logger.printDebug(() -> "UnifiedMenus clickMenuRowView failed: " + e.getMessage());
         }
+    }
+
+    @Nullable
+    private static View findClickableDescendant(@Nullable View view, int depth) {
+        if (view == null || depth > 6) {
+            return null;
+        }
+        if (depth > 0 && view.isClickable() && view.hasOnClickListeners()) {
+            return view;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                View found = findClickableDescendant(vg.getChildAt(i), depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 
     @Nullable
@@ -2766,12 +2833,21 @@ public final class YouTubeUnifiedMenusHelper {
         return 0;
     }
 
+    /**
+     * Exact Morphe FlyoutUtils.InjectedItemsScrollView nested-scrolling pattern:
+     * bounds content height with AT_MOST(headerHeight + listMaxHeight) so YouTube's Litho
+     * RecyclerView mounts and lays out all rows cleanly whether placed above or below injectedSection,
+     * while forwarding nested scroll seamlessly so the whole unified sheet scrolls as one list.
+     */
     private static final class MaxHeightScrollView extends ScrollView {
         private final int maxHeightPx;
+        @Nullable
+        private final View appList;
 
-        MaxHeightScrollView(@NonNull Context context, int maxHeightPx) {
+        MaxHeightScrollView(@NonNull Context context, int maxHeightPx, @Nullable View appList) {
             super(context);
             this.maxHeightPx = maxHeightPx;
+            this.appList = appList;
         }
 
         @Override
@@ -2784,6 +2860,87 @@ public final class YouTubeUnifiedMenusHelper {
                 }
             }
             super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
+
+        @Override
+        protected void measureChildWithMargins(
+                View child,
+                int parentWidthMeasureSpec,
+                int widthUsed,
+                int parentHeightMeasureSpec,
+                int heightUsed
+        ) {
+            if (appList == null
+                    || MeasureSpec.getMode(parentHeightMeasureSpec) == MeasureSpec.UNSPECIFIED
+                    || !(child instanceof ViewGroup content)) {
+                super.measureChildWithMargins(child, parentWidthMeasureSpec, widthUsed,
+                        parentHeightMeasureSpec, heightUsed);
+                return;
+            }
+            int contentWidthMeasureSpec = getChildMeasureSpec(parentWidthMeasureSpec,
+                    getPaddingLeft() + getPaddingRight() + widthUsed, child.getLayoutParams().width);
+            int childWidthMeasureSpec = MeasureSpec.makeMeasureSpec(
+                    MeasureSpec.getSize(contentWidthMeasureSpec), MeasureSpec.EXACTLY);
+            int unspecifiedHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+            int otherHeight = content.getPaddingTop() + content.getPaddingBottom();
+            for (int i = 0, count = content.getChildCount(); i < count; i++) {
+                View contentChild = content.getChildAt(i);
+                if (contentChild != appList && contentChild.getVisibility() != GONE) {
+                    contentChild.measure(childWidthMeasureSpec, getChildMeasureSpec(
+                            unspecifiedHeightSpec, 0, contentChild.getLayoutParams().height));
+                    otherHeight += contentChild.getMeasuredHeight();
+                    if (contentChild.getLayoutParams() instanceof MarginLayoutParams mlp) {
+                        otherHeight += mlp.topMargin + mlp.bottomMargin;
+                    }
+                }
+            }
+            int listMaxHeight = MeasureSpec.getSize(parentHeightMeasureSpec)
+                    - getPaddingTop() - getPaddingBottom() - heightUsed;
+            child.measure(contentWidthMeasureSpec, MeasureSpec.makeMeasureSpec(
+                    otherHeight + Math.max(listMaxHeight, 0), MeasureSpec.AT_MOST));
+        }
+
+        @Override
+        public void onNestedPreScroll(View target, int dx, int dy, int[] consumed) {
+            super.dispatchNestedPreScroll(dx, dy, consumed, null);
+            int remainingY = dy - consumed[1];
+            if (remainingY > 0) {
+                int oldScrollY = getScrollY();
+                scrollBy(0, remainingY);
+                consumed[1] += getScrollY() - oldScrollY;
+            }
+        }
+
+        @Override
+        public void onNestedScroll(View target, int dxConsumed, int dyConsumed, int dxUnconsumed, int dyUnconsumed) {
+            int oldScrollY = getScrollY();
+            scrollBy(0, dyUnconsumed);
+            int scrolledY = getScrollY() - oldScrollY;
+            super.dispatchNestedScroll(0, scrolledY, 0, dyUnconsumed - scrolledY, null);
+        }
+
+        @Override
+        public boolean dispatchNestedScroll(
+                int dxConsumed,
+                int dyConsumed,
+                int dxUnconsumed,
+                int dyUnconsumed,
+                @Nullable int[] offsetInWindow
+        ) {
+            if (appList != null && dyUnconsumed > 0 && appList.canScrollVertically(1)) {
+                appList.scrollBy(0, dyUnconsumed);
+                dyConsumed += dyUnconsumed;
+                dyUnconsumed = 0;
+            }
+            return super.dispatchNestedScroll(dxConsumed, dyConsumed, dxUnconsumed, dyUnconsumed, offsetInWindow);
+        }
+
+        @Override
+        protected void onScrollChanged(int l, int t, int oldl, int oldt) {
+            super.onScrollChanged(l, t, oldl, oldt);
+            if (appList != null) {
+                appList.invalidate();
+            }
         }
     }
 
@@ -3023,6 +3180,8 @@ public final class YouTubeUnifiedMenusHelper {
                 + " " + describeSheetGeometry("UnifiedSheet", dialog, rootView, appList));
         if (patchBehavior != null) {
             try {
+                // Skip collapsed state so any normal downward swipe closes cleanly without bounce-back.
+                patchBehavior.patch_setSkipCollapsed(true);
                 if (targetHeight > 0) {
                     patchBehavior.patch_setPeekHeight(targetHeight, false);
                 }
@@ -3387,6 +3546,42 @@ public final class YouTubeUnifiedMenusHelper {
                 return v;
             }
         }
+        // Fallback: look inside the player overlay region (top half of screen) for Settings / More options button.
+        Window w = act.getWindow();
+        View decor = w != null ? w.getDecorView() : null;
+        int maxPlayerY = Math.max(dp(act, 320), act.getResources().getDisplayMetrics().heightPixels / 2);
+        View byDesc = findGearByContentDescription(decor, maxPlayerY, 0);
+        if (byDesc != null) {
+            playerGearButtonRef = new WeakReference<>(byDesc);
+            return byDesc;
+        }
+        return null;
+    }
+
+    @Nullable
+    private static View findGearByContentDescription(@Nullable View view, int maxPlayerY, int depth) {
+        if (view == null || depth > 14) {
+            return null;
+        }
+        CharSequence cd = view.getContentDescription();
+        if (!TextUtils.isEmpty(cd) && (view.isClickable() || view.hasOnClickListeners())) {
+            String lower = cd.toString().toLowerCase(Locale.ROOT).trim();
+            if (lower.equals("settings") || lower.equals("more options")) {
+                int[] loc = new int[2];
+                view.getLocationOnScreen(loc);
+                if (loc[1] >= 0 && loc[1] < maxPlayerY) {
+                    return view;
+                }
+            }
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                View found = findGearByContentDescription(vg.getChildAt(i), maxPlayerY, depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
         return null;
     }
 
@@ -3460,11 +3655,6 @@ public final class YouTubeUnifiedMenusHelper {
         if (containsBytes(bytes, TOKEN_LOCK_SCREEN)) return ACTION_LOCK_SCREEN;
         if (containsBytes(bytes, TOKEN_QUALITY)) return ACTION_QUALITY;
         if (containsBytes(bytes, TOKEN_SPEED)) return ACTION_PLAYBACK_SPEED;
-        if (containsBytes(bytes, TOKEN_LOOP_VIDEO_1)
-                || containsBytes(bytes, TOKEN_LOOP_VIDEO_2)
-                || containsBytes(bytes, TOKEN_LOOP_VIDEO_3)) {
-            return ACTION_LOOP_VIDEO;
-        }
         return null;
     }
 
