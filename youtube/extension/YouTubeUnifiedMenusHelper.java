@@ -32,6 +32,8 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.AbsListView;
+import android.widget.AdapterView;
+import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -81,6 +83,14 @@ import app.morphe.extension.shared.ui.Dim;
  */
 @SuppressWarnings("unused")
 public final class YouTubeUnifiedMenusHelper {
+
+    /**
+     * Added directly to YouTube's obfuscated BottomSheetBehavior by YouTubeUnifiedMenusPatch.
+     */
+    public interface PatchBottomSheetBehavior {
+        void patch_setState(int state);
+        void patch_setPeekHeight(int peekHeight, boolean animate);
+    }
 
     private static final Set<View> injectedFlyoutRoots =
             Collections.newSetFromMap(new WeakHashMap<>());
@@ -140,7 +150,8 @@ public final class YouTubeUnifiedMenusHelper {
     private static final DecimalFormat SPEED_FORMAT =
             new DecimalFormat("0.0#", DecimalFormatSymbols.getInstance(Locale.US));
 
-    private static final long COLD_TRIGGER_TIMEOUT_MS = 650L;
+    private static final long COLD_TRIGGER_TIMEOUT_MS = 1100L;
+    private static final long COLD_POLL_INTERVAL_MS = 35L;
     private static final long WATCH_ACTION_TAP_WINDOW_MS = 1800L;
 
     // Best-effort mirrored toggle states for YouTube 'More' toggles when prefs do not expose them.
@@ -187,6 +198,9 @@ public final class YouTubeUnifiedMenusHelper {
     private static volatile WeakReference<PopupWindow> coldTempPopupRef = new WeakReference<>(null);
     @Nullable
     private static Runnable coldTimeoutRunnable = null;
+    @Nullable
+    private static Runnable coldPollRunnable = null;
+    private static volatile boolean coldActionDispatched = false;
 
     private YouTubeUnifiedMenusHelper() {
     }
@@ -236,13 +250,13 @@ public final class YouTubeUnifiedMenusHelper {
             }
 
             // If we are running a single-item cold trigger (only after the user tapped a cold row),
-            // track this temporary dialog so we can dismiss it once the target handler fires.
+            // track & cloak this temporary dialog and poll its rows so both Elements and native
+            // RecyclerView/ListView menus (Gear -> More -> target) work reliably.
             if (pendingColdAction != null) {
                 coldTempDialogRef = new WeakReference<>(dialog);
                 coldTempDialogs.add(new WeakReference<>(dialog));
-                if (pendingColdKeepUnifiedOpen) {
-                    hideTemporaryToggleDialog(dialog);
-                }
+                cloakTemporaryColdDialog(dialog);
+                scheduleColdSheetPoll(dialog);
                 return;
             }
 
@@ -1004,6 +1018,9 @@ public final class YouTubeUnifiedMenusHelper {
             return;
         }
 
+        // Capture appList's real bound height BEFORE moving it into ScrollView so RecyclerView
+        // never collapses to 0px when placed below injectedSection (PLAYER_FIRST order).
+        int measuredAppListHeight = measureNativeListHeight(context, appList);
         int dragHandleHeight = getDragHandleHeight(parentGroup);
         ViewGroup.LayoutParams originalParams = appList.getLayoutParams();
         parentGroup.removeViewAt(indexInParent);
@@ -1033,17 +1050,26 @@ public final class YouTubeUnifiedMenusHelper {
         content.setOrientation(LinearLayout.VERTICAL);
         if (putAboveExisting) {
             int topPad = Math.max(dragHandleHeight, dp(context, 12));
-            content.setPadding(0, topPad, 0, dp(context, 8));
+            content.setPadding(0, topPad, 0, dp(context, 24));
         } else {
-            content.setPadding(0, 0, 0, dp(context, 8));
+            content.setPadding(0, 0, 0, dp(context, 24));
         }
+
+        LinearLayout.LayoutParams appListParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                measuredAppListHeight > 0 ? measuredAppListHeight : ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        if (measuredAppListHeight > 0) {
+            appList.setMinimumHeight(measuredAppListHeight);
+        }
+        appList.setVisibility(View.VISIBLE);
 
         if (putAboveExisting) {
             content.addView(injectedSection, matchWrap());
             content.addView(divider, dividerParams());
-            content.addView(appList, matchWrap());
+            content.addView(appList, appListParams);
         } else {
-            content.addView(appList, matchWrap());
+            content.addView(appList, appListParams);
             content.addView(divider, dividerParams());
             content.addView(injectedSection, matchWrap());
         }
@@ -1053,7 +1079,56 @@ public final class YouTubeUnifiedMenusHelper {
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
-        parentGroup.addView(scrollView, indexInParent, originalParams != null ? originalParams : matchWrap());
+        ViewGroup.LayoutParams scrollLp = originalParams != null ? originalParams : matchWrap();
+        scrollLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+        scrollLp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+        if (belowVideoHeight > 0 && scrollLp instanceof ViewGroup.MarginLayoutParams smlp) {
+            smlp.leftMargin = 0;
+            smlp.rightMargin = 0;
+            smlp.bottomMargin = 0;
+        }
+        parentGroup.addView(scrollView, indexInParent, scrollLp);
+    }
+
+    private static int measureNativeListHeight(@NonNull Context context, @NonNull View appList) {
+        int measured = appList.getHeight();
+        if (appList instanceof ViewGroup vg && vg.getChildCount() > 0) {
+            int sum = appList.getPaddingTop() + appList.getPaddingBottom();
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                View child = vg.getChildAt(i);
+                if (child.getVisibility() == View.GONE) {
+                    continue;
+                }
+                int ch = child.getHeight();
+                if (ch <= 0) {
+                    ch = child.getMeasuredHeight();
+                }
+                if (ch <= 0) {
+                    ch = dp(context, 48);
+                }
+                sum += ch;
+                if (child.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp) {
+                    sum += mlp.topMargin + mlp.bottomMargin;
+                }
+            }
+            if (sum > measured) {
+                measured = sum;
+            }
+        }
+        if (measured <= 0) {
+            try {
+                int w = appList.getWidth() > 0
+                        ? appList.getWidth()
+                        : context.getResources().getDisplayMetrics().widthPixels;
+                appList.measure(
+                        View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(dp(context, 420), View.MeasureSpec.AT_MOST)
+                );
+                measured = appList.getMeasuredHeight();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return measured;
     }
 
     private static LinearLayout.LayoutParams matchWrap() {
@@ -1642,27 +1717,17 @@ public final class YouTubeUnifiedMenusHelper {
     }
 
     private static boolean setLoopVideoEnabled(boolean enable) {
-        boolean handled = false;
         try {
             Class<?> lc = Class.forName("app.morphe.extension.youtube.patches.LoopCountPatch");
             Method setMode = lc.getDeclaredMethod("setAppRepeatMode", int.class);
             setMode.setAccessible(true);
             Object ok = setMode.invoke(null, enable ? 2 : 0);
             if (Boolean.TRUE.equals(ok)) {
-                handled = true;
+                return true;
             }
         } catch (ReflectiveOperationException | RuntimeException ignored) {
         }
-        if (!handled) {
-            try {
-                Class<?> lb = Class.forName("app.morphe.extension.youtube.videoplayer.LoopVideoButton");
-                Method setBtn = lb.getMethod("setLoopButton", boolean.class);
-                setBtn.invoke(null, enable);
-                handled = true;
-            } catch (ReflectiveOperationException | RuntimeException ignored) {
-            }
-        }
-        return handled;
+        return false;
     }
 
     private static boolean isAmbientModeEnabled(@NonNull Context context) {
@@ -1769,20 +1834,33 @@ public final class YouTubeUnifiedMenusHelper {
         return false;
     }
 
-    private static void hideTemporaryToggleDialog(@NonNull Dialog dialog) {
+    private static void cloakTemporaryColdDialog(@NonNull Dialog dialog) {
         try {
             Window w = dialog.getWindow();
             if (w != null) {
                 w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
                 w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                         | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
-                WindowManager.LayoutParams attrs = w.getAttributes();
-                if (attrs != null) {
-                    attrs.alpha = 0f;
-                    attrs.dimAmount = 0f;
-                    w.setAttributes(attrs);
-                }
                 w.setDimAmount(0f);
+                View decor = w.getDecorView();
+                if (decor != null) {
+                    decor.setAlpha(0f);
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void revealTemporaryColdDialog(@NonNull Dialog dialog) {
+        try {
+            Window w = dialog.getWindow();
+            if (w != null) {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                View decor = w.getDecorView();
+                if (decor != null) {
+                    decor.setAlpha(1f);
+                }
             }
         } catch (RuntimeException ignored) {
         }
@@ -1793,7 +1871,7 @@ public final class YouTubeUnifiedMenusHelper {
         if (tryTriggerCachedActionInPlace(actionId)) {
             return;
         }
-        armKeepUnifiedMenuOpen(1500L);
+        armKeepUnifiedMenuOpen(2000L);
         startColdTrigger(actionId, true, true);
     }
 
@@ -1828,6 +1906,7 @@ public final class YouTubeUnifiedMenusHelper {
         pendingColdNeedsMore = livesInMoreSubmenu;
         pendingColdMoreTriggered = false;
         pendingColdKeepUnifiedOpen = keepUnifiedOpen;
+        coldActionDispatched = false;
 
         coldTimeoutRunnable = () -> {
             dismissTrackedColdTempDialogs();
@@ -1849,40 +1928,145 @@ public final class YouTubeUnifiedMenusHelper {
         }
     }
 
-    private static void completeColdTriggerWithHandler(@NonNull Object targetHandler) {
+    /**
+     * Polls a cloaked temporary Gear / More dialog and clicks the native row directly when
+     * YouTube renders the menu with standard RecyclerView/ListView items instead of Elements.
+     */
+    private static void scheduleColdSheetPoll(@NonNull Dialog dialog) {
+        stopColdPoll();
+        final WeakReference<Dialog> dlgRef = new WeakReference<>(dialog);
+        final int[] pollCount = {0};
+        coldPollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                String wanted = pendingColdAction;
+                if (wanted == null || coldActionDispatched) {
+                    stopColdPoll();
+                    return;
+                }
+                Dialog dlg = dlgRef.get();
+                if (dlg == null || !dlg.isShowing()) {
+                    return;
+                }
+                Window w = dlg.getWindow();
+                View decor = w != null ? w.getDecorView() : null;
+                if (decor == null) {
+                    MAIN_HANDLER.postDelayed(this, COLD_POLL_INTERVAL_MS);
+                    return;
+                }
+                if (decor.getAlpha() > 0f) {
+                    decor.setAlpha(0f);
+                }
+                pollCount[0]++;
+
+                Context ctx = getUiContext(decor);
+                if (ctx == null) {
+                    ctx = decor.getContext();
+                }
+
+                // 1. Check if the target row itself is already present in this sheet.
+                List<String> targetLabels = getLabelsForAction(ctx, wanted);
+                View targetRow = findClickableRowByLabels(decor, targetLabels);
+                if (targetRow != null) {
+                    completeColdTriggerWithRowClick(dlg, targetRow);
+                    return;
+                }
+
+                // 2. Otherwise, if target lives inside the "More" submenu and we haven't opened
+                //    More yet, find & click the "More" / "Additional settings" row!
+                if (pendingColdNeedsMore && !pendingColdMoreTriggered) {
+                    List<String> moreLabels = getLabelsForAction(ctx, ACTION_MORE);
+                    View moreRow = findClickableRowByLabels(decor, moreLabels);
+                    if (moreRow != null) {
+                        pendingColdMoreTriggered = true;
+                        clickMenuRowView(moreRow);
+                        MAIN_HANDLER.postDelayed(this, 60L);
+                        return;
+                    }
+                    // Scroll list down once if "More" is offscreen at the bottom.
+                    if (pollCount[0] == 4) {
+                        View list = findMenuListView(decor);
+                        if (list != null) {
+                            list.scrollBy(0, dp(ctx, 400));
+                        }
+                    }
+                }
+
+                if (pollCount[0] < 28) {
+                    MAIN_HANDLER.postDelayed(this, COLD_POLL_INTERVAL_MS);
+                }
+            }
+        };
+        MAIN_HANDLER.postDelayed(coldPollRunnable, 30L);
+    }
+
+    private static void completeColdTriggerWithRowClick(@NonNull Dialog sourceDialog, @NonNull View targetRow) {
         String action = pendingColdAction;
-        if (action == null) {
+        if (action == null || coldActionDispatched) {
             return;
         }
+        coldActionDispatched = true;
         boolean keepUnifiedOpen = pendingColdKeepUnifiedOpen;
-        Dialog tempDlg = coldTempDialogRef.get();
-        PopupWindow tempPopup = coldTempPopupRef.get();
         List<Dialog> tempDialogsSnapshot = snapshotColdTempDialogs();
         clearColdTriggerState();
 
         if (keepUnifiedOpen) {
-            armKeepUnifiedMenuOpen(900L);
+            armKeepUnifiedMenuOpen(1100L);
+        }
+
+        clickMenuRowView(targetRow);
+        finishColdTempDialogs(sourceDialog, tempDialogsSnapshot, keepUnifiedOpen, action);
+    }
+
+    private static void completeColdTriggerWithHandler(@NonNull Object targetHandler) {
+        String action = pendingColdAction;
+        if (action == null || coldActionDispatched) {
+            return;
+        }
+        coldActionDispatched = true;
+        boolean keepUnifiedOpen = pendingColdKeepUnifiedOpen;
+        Dialog tempDlg = coldTempDialogRef.get();
+        List<Dialog> tempDialogsSnapshot = snapshotColdTempDialogs();
+        clearColdTriggerState();
+
+        if (keepUnifiedOpen) {
+            armKeepUnifiedMenuOpen(1100L);
         }
 
         invokeElementsTapHandler(targetHandler, findPlayerOverflowButton());
+        finishColdTempDialogs(tempDlg, tempDialogsSnapshot, keepUnifiedOpen, action);
+    }
 
-        // Dismiss any temporary intermediate settings dialog quietly without touching our unified sheet.
+    private static void finishColdTempDialogs(
+            @Nullable Dialog latestTempDlg,
+            @NonNull List<Dialog> tempDialogsSnapshot,
+            boolean keepUnifiedOpen,
+            @NonNull String action
+    ) {
+        PopupWindow tempPopup = coldTempPopupRef.get();
         MAIN_HANDLER.postDelayed(() -> {
             Dialog unifiedDialog = activeUnifiedDialogRef.get();
             for (Dialog d : tempDialogsSnapshot) {
-                if (d != null && d != unifiedDialog && d.isShowing()) {
-                    try {
-                        d.dismiss();
-                    } catch (RuntimeException ignored) {
-                    }
+                if (d == null || d == unifiedDialog || !d.isShowing()) {
+                    continue;
+                }
+                if (!keepUnifiedOpen && d == latestTempDlg && sheetSwappedToSubpicker(d, action)) {
+                    revealTemporaryColdDialog(d);
+                    continue;
+                }
+                try {
+                    d.dismiss();
+                } catch (RuntimeException ignored) {
                 }
             }
-            if (tempDlg != null && tempDlg != unifiedDialog && tempDlg.isShowing()) {
-                Window w = tempDlg.getWindow();
-                View decor = w != null ? w.getDecorView() : null;
-                if (keepUnifiedOpen || decor == null || !decor.hasWindowFocus()) {
+            if (latestTempDlg != null
+                    && latestTempDlg != unifiedDialog
+                    && latestTempDlg.isShowing()) {
+                if (!keepUnifiedOpen && sheetSwappedToSubpicker(latestTempDlg, action)) {
+                    revealTemporaryColdDialog(latestTempDlg);
+                } else {
                     try {
-                        tempDlg.dismiss();
+                        latestTempDlg.dismiss();
                     } catch (RuntimeException ignored) {
                     }
                 }
@@ -1893,7 +2077,266 @@ public final class YouTubeUnifiedMenusHelper {
                 } catch (RuntimeException ignored) {
                 }
             }
-        }, keepUnifiedOpen ? 40L : 120L);
+        }, keepUnifiedOpen ? 80L : 150L);
+    }
+
+    private static boolean sheetSwappedToSubpicker(@NonNull Dialog dialog, @NonNull String action) {
+        if (!ACTION_SLEEP_TIMER.equals(action)
+                && !ACTION_CAPTIONS.equals(action)
+                && !ACTION_QUALITY.equals(action)
+                && !ACTION_PLAYBACK_SPEED.equals(action)) {
+            return false;
+        }
+        Window w = dialog.getWindow();
+        View decor = w != null ? w.getDecorView() : null;
+        if (decor == null) {
+            return false;
+        }
+        Set<String> texts = new LinkedHashSet<>();
+        collectTextRecursive(decor, texts, 0);
+        for (String t : texts) {
+            String s = t.toLowerCase(Locale.ROOT);
+            if (ACTION_SLEEP_TIMER.equals(action)
+                    && (s.contains("10 minutes") || s.contains("15 minutes")
+                    || s.contains("30 minutes") || s.contains("end of video"))) {
+                return true;
+            }
+            if (ACTION_CAPTIONS.equals(action)
+                    && (s.contains("turn off captions") || s.contains("auto-generated")
+                    || s.contains("english"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @NonNull
+    private static List<String> getLabelsForAction(@NonNull Context context, @NonNull String actionId) {
+        Set<String> out = new LinkedHashSet<>();
+        switch (actionId) {
+            case ACTION_MORE -> {
+                addLower(out, resolveString(context, "additional_settings", "additional_settings_title", "more_settings", ""));
+                addLower(out, resolveString(context, "more", "overflow_more_settings", ""));
+                out.add("more");
+                out.add("additional settings");
+                out.add("more settings");
+            }
+            case ACTION_LOOP_VIDEO -> {
+                addLower(out, resolveString(context, "single_loop_title", "loop_video", ""));
+                out.add("loop video");
+            }
+            case ACTION_AMBIENT_MODE -> {
+                addLower(out, resolveString(context, "cinematic_lighting_title", "ambient_mode", ""));
+                out.add("ambient mode");
+            }
+            case ACTION_STABLE_VOLUME -> {
+                addLower(out, resolveString(context, "drc_audio_title", "stable_volume", ""));
+                out.add("stable volume");
+            }
+            case ACTION_SLEEP_TIMER -> {
+                addLower(out, resolveString(context, "sleep_timer_content_title", "sleep_timer", ""));
+                out.add("sleep timer");
+            }
+            case ACTION_CAPTIONS -> {
+                addLower(out, resolveString(context, "overflow_captions", ""));
+                out.add("captions");
+            }
+            case ACTION_LOCK_SCREEN -> {
+                addLower(out, resolveString(context, "lock_screen_title", "player_lock_screen", ""));
+                out.add("lock screen");
+            }
+            case ACTION_QUALITY -> {
+                addLower(out, resolveString(context, "quality_title", "video_quality_quick_menu_title", ""));
+                out.add("quality");
+            }
+            case ACTION_PLAYBACK_SPEED -> {
+                addLower(out, resolveString(context, "playback_rate_title", ""));
+                out.add("playback speed");
+            }
+            default -> {
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    private static void addLower(@NonNull Set<String> out, @Nullable String value) {
+        if (!TextUtils.isEmpty(value)) {
+            String trimmed = value.toLowerCase(Locale.ROOT).trim();
+            if (!trimmed.isEmpty()) {
+                out.add(trimmed);
+            }
+        }
+    }
+
+    @Nullable
+    private static View findClickableRowByLabels(@NonNull View root, @NonNull List<String> labels) {
+        if (labels.isEmpty()) {
+            return null;
+        }
+        View list = findMenuListView(root);
+        if (list instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                View row = vg.getChildAt(i);
+                if (row == null || row.getVisibility() != View.VISIBLE) {
+                    continue;
+                }
+                Set<String> texts = new LinkedHashSet<>();
+                collectTextRecursive(row, texts, 0);
+                if (matchesAnyLabel(texts, labels)) {
+                    return row;
+                }
+            }
+        }
+        return findViewByLabelsRecursive(root, labels, 0);
+    }
+
+    @Nullable
+    private static View findViewByLabelsRecursive(
+            @Nullable View view,
+            @NonNull List<String> labels,
+            int depth
+    ) {
+        if (view == null || depth > 12 || view.getVisibility() != View.VISIBLE) {
+            return null;
+        }
+        Set<String> directTexts = new LinkedHashSet<>();
+        if (view instanceof TextView tv && !TextUtils.isEmpty(tv.getText())) {
+            directTexts.add(tv.getText().toString().trim());
+        }
+        if (!TextUtils.isEmpty(view.getContentDescription())) {
+            directTexts.add(view.getContentDescription().toString().trim());
+        }
+        if (!directTexts.isEmpty() && matchesAnyLabel(directTexts, labels)) {
+            View clickable = findNearestClickableRow(view);
+            return clickable != null ? clickable : view;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                View found = findViewByLabelsRecursive(vg.getChildAt(i), labels, depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesAnyLabel(@NonNull Set<String> rowTexts, @NonNull List<String> targets) {
+        for (String raw : rowTexts) {
+            String s = raw.toLowerCase(Locale.ROOT).trim();
+            if (s.isEmpty()) {
+                continue;
+            }
+            for (String target : targets) {
+                if (s.equals(target)
+                        || s.startsWith(target + " ")
+                        || s.startsWith(target + ",")
+                        || s.startsWith(target + "\n")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private static View findNearestClickableRow(@NonNull View view) {
+        View cur = view;
+        int hops = 0;
+        while (cur != null && hops < 6) {
+            if (cur.getParent() instanceof AdapterView<?>) {
+                return cur;
+            }
+            if (cur.isClickable() && cur.hasOnClickListeners()) {
+                return cur;
+            }
+            ViewParent p = cur.getParent();
+            cur = (p instanceof View v) ? v : null;
+            hops++;
+        }
+        return null;
+    }
+
+    private static void clickMenuRowView(@NonNull View row) {
+        try {
+            // 1. If inside a classic ListView / AdapterView, fire performItemClick directly.
+            ViewParent parent = row.getParent();
+            if (parent instanceof AdapterView<?> av) {
+                int pos = av.getPositionForView(row);
+                if (pos != AdapterView.INVALID_POSITION) {
+                    long id = av.getAdapter() != null ? av.getAdapter().getItemId(pos) : 0L;
+                    if (av.performItemClick(row, pos, id)) {
+                        return;
+                    }
+                }
+            }
+
+            // 2. Try clicking the row itself if it has a click listener.
+            if (row.hasOnClickListeners() && row.performClick()) {
+                return;
+            }
+
+            // 3. If row contains a Switch/CompoundButton with a listener, toggle it directly.
+            CompoundButton cb = findCompoundButton(row, 0);
+            if (cb != null && cb.isEnabled() && cb.performClick()) {
+                return;
+            }
+
+            // 4. Fallback: try nearest clickable ancestor or dispatch synthetic tap.
+            View clickable = findNearestClickableRow(row);
+            if (clickable != null && clickable.performClick()) {
+                return;
+            }
+            if (!row.performClick()) {
+                dispatchSyntheticTap(row);
+            }
+        } catch (RuntimeException e) {
+            Logger.printDebug(() -> "UnifiedMenus clickMenuRowView failed: " + e.getMessage());
+        }
+    }
+
+    @Nullable
+    private static CompoundButton findCompoundButton(@Nullable View view, int depth) {
+        if (view == null || depth > 5) {
+            return null;
+        }
+        if (view instanceof CompoundButton cb) {
+            return cb;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                CompoundButton found = findCompoundButton(vg.getChildAt(i), depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void dispatchSyntheticTap(@NonNull View target) {
+        try {
+            long downTime = SystemClock.uptimeMillis();
+            float x = Math.max(1f, target.getWidth() * 0.5f);
+            float y = Math.max(1f, target.getHeight() * 0.5f);
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
+            MotionEvent up = MotionEvent.obtain(downTime, downTime + 15L, MotionEvent.ACTION_UP, x, y, 0);
+            try {
+                target.dispatchTouchEvent(down);
+                target.dispatchTouchEvent(up);
+            } finally {
+                down.recycle();
+                up.recycle();
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void stopColdPoll() {
+        if (coldPollRunnable != null) {
+            MAIN_HANDLER.removeCallbacks(coldPollRunnable);
+            coldPollRunnable = null;
+        }
     }
 
     @NonNull
@@ -1924,10 +2367,12 @@ public final class YouTubeUnifiedMenusHelper {
     }
 
     private static void clearColdTriggerState() {
+        stopColdPoll();
         pendingColdAction = null;
         pendingColdNeedsMore = false;
         pendingColdMoreTriggered = false;
         pendingColdKeepUnifiedOpen = false;
+        coldActionDispatched = false;
         coldTempDialogRef = new WeakReference<>(null);
         coldTempDialogs.clear();
         coldTempPopupRef = new WeakReference<>(null);
@@ -2382,10 +2827,12 @@ public final class YouTubeUnifiedMenusHelper {
     }
 
     /**
-     * Presents the unified bottom sheet cleanly:
-     * - In portrait mode: removes background dimming/scrim so the playing video above stays
-     *   completely bright and unobstructed, caps sheet height right up to the bottom edge of
-     *   the video, and reliably expands the sheet to that exact height without fighting swipes.
+     * Adjusts YouTube's native bottom sheet panel into an edge-to-edge Comments-panel style
+     * directly below the playing video (portrait mode):
+     * - No background dimming / scrim so the video above stays at full brightness.
+     * - Edge-to-edge full width with flat bottom edge and top-only 16dp rounded corners.
+     * - Exact peekHeight == sheetHeight == belowVideoHeight via PatchBottomSheetBehavior so it
+     *   slides straight up to the video edge on Frame 1 and closes cleanly on one downward swipe.
      */
     private static void scheduleSheetPresentation(
             @NonNull Dialog dialog,
@@ -2393,73 +2840,195 @@ public final class YouTubeUnifiedMenusHelper {
             @NonNull View appList,
             int belowVideoHeight
     ) {
+        Context context = getUiContext(rootView);
+        if (context == null) {
+            context = rootView.getContext();
+        }
         View sheetView = findBottomSheetView(rootView, appList);
+        int targetHeight = belowVideoHeight > 0
+                ? belowVideoHeight
+                : context.getResources().getDisplayMetrics().heightPixels;
+
         if (belowVideoHeight > 0) {
             clearSheetDimming(dialog, rootView, sheetView);
-            capSheetViewHeight(sheetView, belowVideoHeight);
+            applyEdgeToEdgeCommentsPanelStyle(context, sheetView, appList, belowVideoHeight);
         }
 
-        final int targetHeight = belowVideoHeight > 0
-                ? belowVideoHeight
-                : rootView.getResources().getDisplayMetrics().heightPixels;
-        final int tolerancePx = dp(rootView.getContext(), 24);
-        final boolean[] expansionSettled = {false};
-        final View.OnLayoutChangeListener[] layoutListenerHolder = new View.OnLayoutChangeListener[1];
+        // Apply exact peekHeight + STATE_EXPANDED directly via PatchBottomSheetBehavior (no
+        // fighting OnLayoutChangeListener or delayed bounce loops during user swipe-down).
+        applyNativeBottomSheetGeometry(dialog, rootView, sheetView, appList, belowVideoHeight, targetHeight);
 
-        Runnable ensureExpanded = () -> {
+        final Context uiCtx = context;
+        rootView.post(() -> {
             if (!dialog.isShowing()) {
                 return;
             }
             if (belowVideoHeight > 0) {
                 clearSheetDimming(dialog, rootView, sheetView);
+                applyEdgeToEdgeCommentsPanelStyle(uiCtx, sheetView, appList, belowVideoHeight);
             }
-            if (expansionSettled[0]) {
-                return;
-            }
-            if (sheetView != null && rootView.getHeight() > 0 && sheetView.getHeight() > 0) {
-                int expectedTop = Math.max(0, rootView.getHeight() - sheetView.getHeight());
-                int minReadyHeight = Math.min(targetHeight - tolerancePx, dp(rootView.getContext(), 300));
-                if (sheetView.getTop() <= expectedTop + tolerancePx
-                        && sheetView.getHeight() >= minReadyHeight) {
-                    expansionSettled[0] = true;
-                    if (layoutListenerHolder[0] != null) {
-                        sheetView.removeOnLayoutChangeListener(layoutListenerHolder[0]);
-                        layoutListenerHolder[0] = null;
-                    }
-                    return;
-                }
-            }
-            expandBottomSheetIfNeeded(dialog, rootView, belowVideoHeight, targetHeight);
-            expandBottomSheetViaAccessibilityAction(appList, rootView);
-        };
+            applyNativeBottomSheetGeometry(dialog, rootView, sheetView, appList, belowVideoHeight, targetHeight);
+        });
+    }
 
-        if (sheetView != null) {
-            View.OnLayoutChangeListener listener = (v, l, t, r, b, ol, ot, or, ob) -> {
-                if (expansionSettled[0] || !dialog.isShowing()) {
-                    v.removeOnLayoutChangeListener(layoutListenerHolder[0]);
-                    layoutListenerHolder[0] = null;
-                    return;
+    private static void applyEdgeToEdgeCommentsPanelStyle(
+            @NonNull Context context,
+            @Nullable View sheetView,
+            @NonNull View appList,
+            int belowVideoHeight
+    ) {
+        if (sheetView == null || belowVideoHeight <= 0) {
+            return;
+        }
+        try {
+            // Make sheetView full-width edge-to-edge and exact height up to the video bottom.
+            ViewGroup.LayoutParams lp = sheetView.getLayoutParams();
+            if (lp != null) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.height = belowVideoHeight;
+                if (lp instanceof ViewGroup.MarginLayoutParams mlp) {
+                    mlp.leftMargin = 0;
+                    mlp.rightMargin = 0;
+                    mlp.bottomMargin = 0;
                 }
-                if (t != ot || b != ob) {
-                    v.post(ensureExpanded);
+                sheetView.setLayoutParams(lp);
+            }
+            sheetView.setPadding(0, sheetView.getPaddingTop(), 0, 0);
+
+            // Comments-panel surface: rounded top corners only, flush flat bottom edge.
+            GradientDrawable panelBg = new GradientDrawable();
+            panelBg.setColor(ThemeUtils.getAppBackgroundColor());
+            float topRadius = dp(context, 16);
+            panelBg.setCornerRadii(new float[]{
+                    topRadius, topRadius,
+                    topRadius, topRadius,
+                    0f, 0f,
+                    0f, 0f
+            });
+            sheetView.setBackground(panelBg);
+            sheetView.setClipToOutline(true);
+
+            // Remove floating-popup side/bottom margins & rounded-pill card backgrounds on any
+            // intermediate container between sheetView and our ScrollView.
+            ViewParent p = appList.getParent();
+            int hops = 0;
+            while (p instanceof View v && v != sheetView && hops < 6) {
+                if (v instanceof ScrollView) {
+                    // Start stripping card margins from the parent of our ScrollView upwards.
+                    ViewParent sp = v.getParent();
+                    while (sp instanceof View card && card != sheetView && hops < 8) {
+                        ViewGroup.LayoutParams clp = card.getLayoutParams();
+                        if (clp instanceof ViewGroup.MarginLayoutParams cmlp) {
+                            cmlp.leftMargin = 0;
+                            cmlp.rightMargin = 0;
+                            cmlp.bottomMargin = 0;
+                            card.setLayoutParams(cmlp);
+                        }
+                        card.setPadding(0, card.getPaddingTop(), 0, 0);
+                        card.setBackgroundColor(Color.TRANSPARENT);
+                        sp = card.getParent();
+                        hops++;
+                    }
+                    break;
                 }
-            };
-            layoutListenerHolder[0] = listener;
-            sheetView.addOnLayoutChangeListener(listener);
-            rootView.postDelayed(() -> {
-                if (layoutListenerHolder[0] != null) {
-                    sheetView.removeOnLayoutChangeListener(layoutListenerHolder[0]);
-                    layoutListenerHolder[0] = null;
+                p = v.getParent();
+                hops++;
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void applyNativeBottomSheetGeometry(
+            @NonNull Dialog dialog,
+            @NonNull View rootView,
+            @Nullable View sheetView,
+            @NonNull View appList,
+            int belowVideoHeight,
+            int targetHeight
+    ) {
+        // 1. Primary path: R8-proof PatchBottomSheetBehavior interface injected by patch.
+        PatchBottomSheetBehavior patchBehavior = findPatchBottomSheetBehavior(dialog, rootView, sheetView);
+        if (patchBehavior != null) {
+            try {
+                if (targetHeight > 0) {
+                    patchBehavior.patch_setPeekHeight(targetHeight, false);
                 }
-            }, 650L);
+                // BottomSheetBehavior.STATE_EXPANDED == 3
+                patchBehavior.patch_setState(3);
+                return;
+            } catch (RuntimeException ignored) {
+            }
         }
 
-        ensureExpanded.run();
-        rootView.post(ensureExpanded);
-        rootView.postDelayed(ensureExpanded, 70L);
-        rootView.postDelayed(ensureExpanded, 170L);
-        rootView.postDelayed(ensureExpanded, 310L);
-        rootView.postDelayed(ensureExpanded, 480L);
+        // 2. Fallback: un-obfuscated reflection + Android framework ACTION_EXPAND.
+        expandBottomSheetIfNeeded(dialog, rootView, belowVideoHeight, targetHeight);
+        expandBottomSheetViaAccessibilityAction(appList, rootView);
+    }
+
+    @Nullable
+    private static PatchBottomSheetBehavior findPatchBottomSheetBehavior(
+            @NonNull Dialog dialog,
+            @NonNull View rootView,
+            @Nullable View sheetView
+    ) {
+        PatchBottomSheetBehavior direct = extractPatchBehaviorFromView(sheetView);
+        if (direct != null) {
+            return direct;
+        }
+        Object reflected = findBottomSheetBehavior(dialog, rootView);
+        if (reflected instanceof PatchBottomSheetBehavior pb) {
+            return pb;
+        }
+        return findPatchBehaviorRecursive(rootView, 0);
+    }
+
+    @Nullable
+    private static PatchBottomSheetBehavior extractPatchBehaviorFromView(@Nullable View view) {
+        if (view == null) {
+            return null;
+        }
+        ViewGroup.LayoutParams lp = view.getLayoutParams();
+        if (lp == null) {
+            return null;
+        }
+        Class<?> cls = lp.getClass();
+        while (cls != null && cls != Object.class) {
+            for (Field f : cls.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(lp);
+                    if (val instanceof PatchBottomSheetBehavior pb) {
+                        return pb;
+                    }
+                } catch (IllegalAccessException | RuntimeException ignored) {
+                }
+            }
+            cls = cls.getSuperclass();
+        }
+        return null;
+    }
+
+    @Nullable
+    private static PatchBottomSheetBehavior findPatchBehaviorRecursive(@Nullable View view, int depth) {
+        if (view == null || depth > 8) {
+            return null;
+        }
+        PatchBottomSheetBehavior pb = extractPatchBehaviorFromView(view);
+        if (pb != null) {
+            return pb;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0, c = vg.getChildCount(); i < c; i++) {
+                PatchBottomSheetBehavior found = findPatchBehaviorRecursive(vg.getChildAt(i), depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 
     private static void clearSheetDimming(
@@ -2497,20 +3066,6 @@ public final class YouTubeUnifiedMenusHelper {
         }
     }
 
-    private static void capSheetViewHeight(@Nullable View sheetView, int maxHeightPx) {
-        if (sheetView == null || maxHeightPx <= 0) {
-            return;
-        }
-        try {
-            ViewGroup.LayoutParams lp = sheetView.getLayoutParams();
-            if (lp != null && lp.height == ViewGroup.LayoutParams.MATCH_PARENT) {
-                lp.height = maxHeightPx;
-                sheetView.setLayoutParams(lp);
-            }
-        } catch (RuntimeException ignored) {
-        }
-    }
-
     @Nullable
     private static View findBottomSheetView(@NonNull View rootView, @NonNull View appList) {
         try {
@@ -2524,7 +3079,7 @@ public final class YouTubeUnifiedMenusHelper {
             ViewParent current = appList.getParent();
             int hops = 0;
             while (current instanceof View v && hops < 12) {
-                if (extractBehaviorFromView(v) != null) {
+                if (extractPatchBehaviorFromView(v) != null || extractBehaviorFromView(v) != null) {
                     return v;
                 }
                 if (v == rootView) {
@@ -2845,50 +3400,94 @@ public final class YouTubeUnifiedMenusHelper {
     }
 
     private static void ensureTapHandlerReflectionCached(@NonNull Class<?> cls) {
-        if (cachedTapHandlerClass == cls && cachedCommandHolderField != null) {
+        if (cachedTapHandlerClass == cls && cachedTapInvokeMethod != null) {
             return;
         }
-        cachedTapHandlerClass = cls;
-        cachedTapInvokeMethod = null;
-        cachedCommandHolderField = null;
-        cachedCommandHolderGetter = null;
-        cachedCommandFieldIsDirect = false;
-
-        for (Method m : cls.getDeclaredMethods()) {
-            Class<?>[] params = m.getParameterTypes();
-            if (params.length == 3
-                    && params[0] == View.class
-                    && params[2] == MotionEvent.class
-                    && m.getReturnType() == Void.TYPE) {
-                m.setAccessible(true);
-                cachedTapInvokeMethod = m;
-                break;
-            }
-        }
-
-        for (Field f : cls.getDeclaredFields()) {
-            if (Modifier.isStatic(f.getModifiers())) {
-                continue;
-            }
-            Class<?> ft = f.getType();
-            if (ft.getName().endsWith("CommandOuterClass$Command")) {
-                f.setAccessible(true);
-                cachedCommandHolderField = f;
-                cachedCommandFieldIsDirect = true;
+        synchronized (YouTubeUnifiedMenusHelper.class) {
+            if (cachedTapHandlerClass == cls && cachedTapInvokeMethod != null) {
                 return;
             }
-            for (Method gm : ft.getMethods()) {
-                if (gm.getParameterCount() == 0
-                        && gm.getReturnType().getName().endsWith("CommandOuterClass$Command")) {
-                    f.setAccessible(true);
-                    gm.setAccessible(true);
-                    cachedCommandHolderField = f;
-                    cachedCommandHolderGetter = gm;
-                    cachedCommandFieldIsDirect = false;
-                    return;
+            Method tapMethod = null;
+            Field holderField = null;
+            Method holderGetter = null;
+            boolean directCmdField = false;
+
+            Class<?> cur = cls;
+            while (cur != null && cur != Object.class && tapMethod == null) {
+                for (Method m : cur.getDeclaredMethods()) {
+                    if (m.getReturnType() != Void.TYPE) {
+                        continue;
+                    }
+                    Class<?>[] params = m.getParameterTypes();
+                    if (params.length == 3
+                            && params[0] == View.class
+                            && params[2] == MotionEvent.class) {
+                        m.setAccessible(true);
+                        tapMethod = m;
+                        break;
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+
+            cur = cls;
+            while (cur != null && cur != Object.class && holderField == null) {
+                for (Field f : cur.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> ft = f.getType();
+                    if (ft.isPrimitive() || ft == String.class) {
+                        continue;
+                    }
+                    if (ft.getName().endsWith("CommandOuterClass$Command")) {
+                        f.setAccessible(true);
+                        holderField = f;
+                        directCmdField = true;
+                        break;
+                    }
+                    Method getter = findElementsCommandGetter(ft);
+                    if (getter != null) {
+                        f.setAccessible(true);
+                        holderField = f;
+                        holderGetter = getter;
+                        directCmdField = false;
+                        break;
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+
+            cachedTapInvokeMethod = tapMethod;
+            cachedCommandHolderField = holderField;
+            cachedCommandHolderGetter = holderGetter;
+            cachedCommandFieldIsDirect = directCmdField;
+            cachedTapHandlerClass = cls;
+        }
+    }
+
+    @Nullable
+    private static Method findElementsCommandGetter(@NonNull Class<?> holderType) {
+        try {
+            for (Method m : holderType.getDeclaredMethods()) {
+                if (m.getParameterTypes().length == 0
+                        && !Modifier.isStatic(m.getModifiers())
+                        && m.getReturnType().getName().endsWith("CommandOuterClass$Command")) {
+                    m.setAccessible(true);
+                    return m;
                 }
             }
+            for (Method m : holderType.getMethods()) {
+                if (m.getParameterTypes().length == 0
+                        && !Modifier.isStatic(m.getModifiers())
+                        && m.getReturnType().getName().endsWith("CommandOuterClass$Command")) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            }
+        } catch (RuntimeException ignored) {
         }
+        return null;
     }
 
     private static boolean invokeElementsTapHandler(@NonNull Object tapHandler, @Nullable View anchorView) {
@@ -2898,21 +3497,26 @@ public final class YouTubeUnifiedMenusHelper {
             if (m == null) {
                 return false;
             }
-            View v = anchorView;
-            if (v == null) {
-                Activity act = currentActivityRef.get();
-                v = (act != null && act.getWindow() != null) ? act.getWindow().getDecorView() : null;
-            }
-            if (v == null) {
-                return false;
-            }
-            long now = SystemClock.uptimeMillis();
-            MotionEvent ev = MotionEvent.obtain(now, now, MotionEvent.ACTION_UP, 1f, 1f, 0);
             try {
-                m.invoke(tapHandler, v, null, ev);
+                m.invoke(tapHandler, new Object[]{null, null, null});
                 return true;
-            } finally {
-                ev.recycle();
+            } catch (ReflectiveOperationException | RuntimeException firstErr) {
+                View v = anchorView;
+                if (v == null || !v.isAttachedToWindow()) {
+                    Activity act = currentActivityRef.get();
+                    v = (act != null && act.getWindow() != null) ? act.getWindow().getDecorView() : null;
+                }
+                if (v == null) {
+                    return false;
+                }
+                long now = SystemClock.uptimeMillis();
+                MotionEvent ev = MotionEvent.obtain(now, now, MotionEvent.ACTION_UP, 1f, 1f, 0);
+                try {
+                    m.invoke(tapHandler, v, null, ev);
+                    return true;
+                } finally {
+                    ev.recycle();
+                }
             }
         } catch (ReflectiveOperationException | RuntimeException e) {
             Logger.printDebug(() -> "UnifiedMenus invokeElementsTapHandler failed: " + e.getMessage());

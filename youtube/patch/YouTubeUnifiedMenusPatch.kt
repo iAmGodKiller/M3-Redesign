@@ -8,6 +8,7 @@ import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.string
+import app.morphe.patcher.util.addPatchInterface
 import app.morphe.patcher.util.getReference
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
@@ -18,6 +19,24 @@ import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstructio
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 private const val UNIFIED_MENUS_PREFERENCE_KEY = "morphe_yt_unified_menus_entry"
+private const val UNIFIED_MENUS_BEHAVIOR_INTERFACE =
+    "Lapp/morphe/extension/youtube/patches/fullscreen/YouTubeUnifiedMenusHelper\$PatchBottomSheetBehavior;"
+
+private object YtUnifiedMenusBottomSheetSetStateFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC),
+    returnType = "V",
+    parameters = listOf("I"),
+    filters = listOf(
+        string(" should not be set externally.")
+    )
+)
+
+private object YtUnifiedMenusBottomSheetSetPeekHeightFingerprint : Fingerprint(
+    classFingerprint = YtUnifiedMenusBottomSheetSetStateFingerprint,
+    accessFlags = listOf(AccessFlags.PUBLIC),
+    returnType = "V",
+    parameters = listOf("I", "Z")
+)
 
 private object YtUnifiedMenusBottomSheetDialogFingerprint : Fingerprint(
     classFingerprint = Fingerprint(
@@ -206,6 +225,39 @@ val unifiedMenusPatch = patch(
                     """
                 )
             }
+
+        // 2c. Expose BottomSheetBehavior.setState(int) and setPeekHeight(int, boolean) via
+        //     a patch interface so portrait edge-to-edge positioning works even under R8.
+        YtUnifiedMenusBottomSheetSetStateFingerprint.clearMatch()
+        YtUnifiedMenusBottomSheetSetPeekHeightFingerprint.clearMatch()
+        val bsStateMatch = runCatching { YtUnifiedMenusBottomSheetSetStateFingerprint.matchOrNull() }.getOrNull()
+        val bsPeekMatch = if (bsStateMatch != null) {
+            runCatching { YtUnifiedMenusBottomSheetSetPeekHeightFingerprint.matchOrNull() }.getOrNull()
+        } else {
+            null
+        }
+        if (bsStateMatch != null && bsPeekMatch != null) {
+            bsStateMatch.classDef.apply {
+                if (!interfaces.contains(UNIFIED_MENUS_BEHAVIOR_INTERFACE)) {
+                    addPatchInterface(
+                        UNIFIED_MENUS_BEHAVIOR_INTERFACE,
+                        "patch_setState",
+                        """
+                            invoke-virtual { p0, p1 }, ${bsStateMatch.originalMethod}
+                            return-void
+                        """
+                    )
+                    addPatchInterface(
+                        UNIFIED_MENUS_BEHAVIOR_INTERFACE,
+                        "patch_setPeekHeight",
+                        """
+                            invoke-virtual { p0, p1, p2 }, ${bsPeekMatch.originalMethod}
+                            return-void
+                        """
+                    )
+                }
+            }
+        }
 
         // 3. Observe YouTube's PopupWindow flyouts (landscape / tablet player settings menus).
         YtUnifiedMenusPopupWindowFlyoutFingerprint.clearMatch()
