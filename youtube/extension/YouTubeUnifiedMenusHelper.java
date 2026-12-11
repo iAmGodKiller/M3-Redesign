@@ -29,6 +29,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.Window;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.AbsListView;
 import android.widget.FrameLayout;
@@ -902,10 +903,14 @@ public final class YouTubeUnifiedMenusHelper {
         boolean putAboveExisting = (menuType == MENU_WATCH_OVERFLOW)
                 && "PLAYER_FIRST".equals(YouTubeAddonSettings.UNIFIED_MENUS_SECTION_ORDER.get());
 
-        mountInjectedSection(context, rootView, appList, injectedSection, putAboveExisting);
+        int belowVideoHeight = (dialog != null)
+                ? computeBelowVideoSheetHeight(context, rootView)
+                : 0;
+
+        mountInjectedSection(context, rootView, appList, injectedSection, putAboveExisting, belowVideoHeight);
 
         if (dialog != null) {
-            scheduleFullSheetExpansion(dialog, rootView, appList);
+            scheduleSheetPresentation(dialog, rootView, appList, belowVideoHeight);
         }
         if (popupWindow != null && popupWindow.isShowing()) {
             try {
@@ -924,7 +929,8 @@ public final class YouTubeUnifiedMenusHelper {
             @NonNull View rootView,
             @NonNull View appList,
             @NonNull LinearLayout injectedSection,
-            boolean putAboveExisting
+            boolean putAboveExisting,
+            int belowVideoHeight
     ) {
         ViewParent parent = appList.getParent();
         if (!(parent instanceof ViewGroup parentGroup)) {
@@ -982,7 +988,15 @@ public final class YouTubeUnifiedMenusHelper {
         } catch (RuntimeException ignored) {
         }
 
-        ScrollView scrollView = new ScrollView(context);
+        int scrollMaxHeight = 0;
+        if (belowVideoHeight > 0) {
+            int chromeInset = Math.max(dragHandleHeight, dp(context, 20))
+                    + parentGroup.getPaddingTop()
+                    + parentGroup.getPaddingBottom();
+            scrollMaxHeight = Math.max(dp(context, 200), belowVideoHeight - chromeInset);
+        }
+
+        ScrollView scrollView = new MaxHeightScrollView(context, scrollMaxHeight);
         scrollView.setVerticalScrollBarEnabled(false);
         scrollView.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         scrollView.setNestedScrollingEnabled(true);
@@ -2095,22 +2109,289 @@ public final class YouTubeUnifiedMenusHelper {
         return 0;
     }
 
-    private static void scheduleFullSheetExpansion(
+    private static final class MaxHeightScrollView extends ScrollView {
+        private final int maxHeightPx;
+
+        MaxHeightScrollView(@NonNull Context context, int maxHeightPx) {
+            super(context);
+            this.maxHeightPx = maxHeightPx;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            if (maxHeightPx > 0) {
+                int mode = MeasureSpec.getMode(heightMeasureSpec);
+                int size = MeasureSpec.getSize(heightMeasureSpec);
+                if (mode == MeasureSpec.UNSPECIFIED || size > maxHeightPx) {
+                    heightMeasureSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST);
+                }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
+    }
+
+    /**
+     * In portrait mode, computes the exact height below the playing video (comments-panel style)
+     * so the unified sheet opens flush with the bottom of the video without covering it.
+     * Returns 0 in landscape mode so landscape flyouts use normal full sizing.
+     */
+    private static int computeBelowVideoSheetHeight(@NonNull Context context, @NonNull View rootView) {
+        if (context.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            return 0;
+        }
+        int screenWidth = context.getResources().getDisplayMetrics().widthPixels;
+        int fullHeight = getFullWindowHeight(context, rootView);
+        if (screenWidth <= 0 || fullHeight <= 0) {
+            return 0;
+        }
+
+        int videoBottomY = findVideoPlayerBottomY(context, screenWidth, fullHeight);
+        int belowVideo = fullHeight - videoBottomY;
+        int minHeight = Math.round(fullHeight * 0.42f);
+        int maxHeight = Math.round(fullHeight * 0.78f);
+        return Math.max(minHeight, Math.min(maxHeight, belowVideo));
+    }
+
+    private static int getFullWindowHeight(@NonNull Context context, @NonNull View rootView) {
+        Activity act = currentActivityRef.get();
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            Window w = act.getWindow();
+            if (w != null) {
+                View decor = w.getDecorView();
+                if (decor.getHeight() > 0) {
+                    return decor.getHeight();
+                }
+            }
+        }
+        if (rootView.getHeight() > 0) {
+            return rootView.getHeight();
+        }
+        return context.getResources().getDisplayMetrics().heightPixels;
+    }
+
+    private static int findVideoPlayerBottomY(@NonNull Context context, int screenWidth, int fullHeight) {
+        Activity act = currentActivityRef.get();
+        if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+            Resources res = act.getResources();
+            String pkg = act.getPackageName();
+            String[] playerContainerIds = {
+                    "next_gen_watch_player_view",
+                    "player_view",
+                    "watch_player",
+                    "player_fragment_container",
+                    "player_overlays"
+            };
+            for (String idName : playerContainerIds) {
+                int id = res.getIdentifier(idName, "id", pkg);
+                if (id == 0) {
+                    continue;
+                }
+                View v = act.findViewById(id);
+                int bottom = extractValidPlayerBottomY(v, screenWidth, fullHeight);
+                if (bottom > 0) {
+                    return bottom;
+                }
+            }
+
+            View gearBtn = findPlayerOverflowButton();
+            if (gearBtn != null) {
+                ViewParent p = gearBtn.getParent();
+                int hops = 0;
+                while (p instanceof View v && hops < 10) {
+                    int bottom = extractValidPlayerBottomY(v, screenWidth, fullHeight);
+                    if (bottom > 0) {
+                        return bottom;
+                    }
+                    p = v.getParent();
+                    hops++;
+                }
+            }
+        }
+
+        int statusBarHeight = getStatusBarHeight(context);
+        return statusBarHeight + Math.round(screenWidth * 9f / 16f);
+    }
+
+    private static int extractValidPlayerBottomY(@Nullable View view, int screenWidth, int fullHeight) {
+        if (view == null || !view.isAttachedToWindow() || view.getVisibility() != View.VISIBLE) {
+            return 0;
+        }
+        int w = view.getWidth();
+        int h = view.getHeight();
+        if (w < Math.round(screenWidth * 0.85f)
+                || h < Math.round(screenWidth * 0.35f)
+                || h > Math.round(fullHeight * 0.65f)) {
+            return 0;
+        }
+        int[] loc = new int[2];
+        view.getLocationOnScreen(loc);
+        if (loc[1] < 0 || loc[1] > Math.round(fullHeight * 0.25f)) {
+            return 0;
+        }
+        return loc[1] + h;
+    }
+
+    private static int getStatusBarHeight(@NonNull Context context) {
+        Resources res = context.getResources();
+        int id = res.getIdentifier("status_bar_height", "dimen", "android");
+        return id != 0 ? res.getDimensionPixelSize(id) : dp(context, 24);
+    }
+
+    /**
+     * Presents the unified bottom sheet cleanly:
+     * - In portrait mode: removes background dimming/scrim so the playing video above stays
+     *   completely bright and unobstructed, caps sheet height right up to the bottom edge of
+     *   the video, and reliably expands the sheet to that exact height without fighting swipes.
+     */
+    private static void scheduleSheetPresentation(
             @NonNull Dialog dialog,
             @NonNull View rootView,
-            @NonNull View appList
+            @NonNull View appList,
+            int belowVideoHeight
     ) {
-        Runnable expandTask = () -> {
+        View sheetView = findBottomSheetView(rootView, appList);
+        if (belowVideoHeight > 0) {
+            clearSheetDimming(dialog, rootView, sheetView);
+            capSheetViewHeight(sheetView, belowVideoHeight);
+        }
+
+        final int targetHeight = belowVideoHeight > 0
+                ? belowVideoHeight
+                : rootView.getResources().getDisplayMetrics().heightPixels;
+        final int tolerancePx = dp(rootView.getContext(), 24);
+        final boolean[] expansionSettled = {false};
+        final View.OnLayoutChangeListener[] layoutListenerHolder = new View.OnLayoutChangeListener[1];
+
+        Runnable ensureExpanded = () -> {
             if (!dialog.isShowing()) {
                 return;
             }
-            expandBottomSheetIfNeeded(dialog, rootView);
+            if (belowVideoHeight > 0) {
+                clearSheetDimming(dialog, rootView, sheetView);
+            }
+            if (expansionSettled[0]) {
+                return;
+            }
+            if (sheetView != null && rootView.getHeight() > 0 && sheetView.getHeight() > 0) {
+                int expectedTop = Math.max(0, rootView.getHeight() - sheetView.getHeight());
+                int minReadyHeight = Math.min(targetHeight - tolerancePx, dp(rootView.getContext(), 300));
+                if (sheetView.getTop() <= expectedTop + tolerancePx
+                        && sheetView.getHeight() >= minReadyHeight) {
+                    expansionSettled[0] = true;
+                    if (layoutListenerHolder[0] != null) {
+                        sheetView.removeOnLayoutChangeListener(layoutListenerHolder[0]);
+                        layoutListenerHolder[0] = null;
+                    }
+                    return;
+                }
+            }
+            expandBottomSheetIfNeeded(dialog, rootView, belowVideoHeight, targetHeight);
             expandBottomSheetViaAccessibilityAction(appList, rootView);
         };
-        expandTask.run();
-        rootView.post(expandTask);
-        rootView.postDelayed(expandTask, 80L);
-        rootView.postDelayed(expandTask, 220L);
+
+        if (sheetView != null) {
+            View.OnLayoutChangeListener listener = (v, l, t, r, b, ol, ot, or, ob) -> {
+                if (expansionSettled[0] || !dialog.isShowing()) {
+                    v.removeOnLayoutChangeListener(layoutListenerHolder[0]);
+                    layoutListenerHolder[0] = null;
+                    return;
+                }
+                if (t != ot || b != ob) {
+                    v.post(ensureExpanded);
+                }
+            };
+            layoutListenerHolder[0] = listener;
+            sheetView.addOnLayoutChangeListener(listener);
+            rootView.postDelayed(() -> {
+                if (layoutListenerHolder[0] != null) {
+                    sheetView.removeOnLayoutChangeListener(layoutListenerHolder[0]);
+                    layoutListenerHolder[0] = null;
+                }
+            }, 650L);
+        }
+
+        ensureExpanded.run();
+        rootView.post(ensureExpanded);
+        rootView.postDelayed(ensureExpanded, 70L);
+        rootView.postDelayed(ensureExpanded, 170L);
+        rootView.postDelayed(ensureExpanded, 310L);
+        rootView.postDelayed(ensureExpanded, 480L);
+    }
+
+    private static void clearSheetDimming(
+            @NonNull Dialog dialog,
+            @NonNull View rootView,
+            @Nullable View sheetView
+    ) {
+        try {
+            Window window = dialog.getWindow();
+            if (window != null) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                WindowManager.LayoutParams attrs = window.getAttributes();
+                if (attrs != null && attrs.dimAmount != 0f) {
+                    attrs.dimAmount = 0f;
+                    window.setAttributes(attrs);
+                }
+                window.setDimAmount(0f);
+            }
+        } catch (RuntimeException ignored) {
+        }
+
+        try {
+            rootView.setBackgroundColor(Color.TRANSPARENT);
+            String[] scrimIds = {"touch_outside", "coordinator", "container"};
+            for (String name : scrimIds) {
+                int id = ResourceUtils.getIdentifier(ResourceType.ID, name);
+                if (id != 0) {
+                    View v = rootView.findViewById(id);
+                    if (v != null && v != sheetView) {
+                        v.setBackgroundColor(Color.TRANSPARENT);
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void capSheetViewHeight(@Nullable View sheetView, int maxHeightPx) {
+        if (sheetView == null || maxHeightPx <= 0) {
+            return;
+        }
+        try {
+            ViewGroup.LayoutParams lp = sheetView.getLayoutParams();
+            if (lp != null && lp.height == ViewGroup.LayoutParams.MATCH_PARENT) {
+                lp.height = maxHeightPx;
+                sheetView.setLayoutParams(lp);
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    @Nullable
+    private static View findBottomSheetView(@NonNull View rootView, @NonNull View appList) {
+        try {
+            int bsId = ResourceUtils.getIdentifier(ResourceType.ID, "design_bottom_sheet");
+            if (bsId != 0) {
+                View sheet = rootView.findViewById(bsId);
+                if (sheet != null) {
+                    return sheet;
+                }
+            }
+            ViewParent current = appList.getParent();
+            int hops = 0;
+            while (current instanceof View v && hops < 12) {
+                if (extractBehaviorFromView(v) != null) {
+                    return v;
+                }
+                if (v == rootView) {
+                    break;
+                }
+                current = v.getParent();
+                hops++;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return null;
     }
 
     /**
@@ -2146,17 +2427,24 @@ public final class YouTubeUnifiedMenusHelper {
         }
     }
 
-    private static void expandBottomSheetIfNeeded(@NonNull Dialog dialog, @NonNull View rootView) {
+    private static void expandBottomSheetIfNeeded(
+            @NonNull Dialog dialog,
+            @NonNull View rootView,
+            int belowVideoHeight,
+            int targetHeight
+    ) {
         try {
-            int screenHeight = rootView.getResources().getDisplayMetrics().heightPixels;
             Object behavior = findBottomSheetBehavior(dialog, rootView);
             if (behavior == null) {
                 return;
             }
             invokeBehaviorMethod(behavior, "setSkipCollapsed", boolean.class, Boolean.TRUE);
             invokeBehaviorMethod(behavior, "setFitToContents", boolean.class, Boolean.TRUE);
-            if (screenHeight > 0) {
-                invokeBehaviorMethod(behavior, "setPeekHeight", int.class, screenHeight);
+            if (belowVideoHeight > 0) {
+                invokeBehaviorMethod(behavior, "setMaxHeight", int.class, belowVideoHeight);
+            }
+            if (targetHeight > 0) {
+                invokeBehaviorMethod(behavior, "setPeekHeight", int.class, targetHeight);
             }
             // BottomSheetBehavior.STATE_EXPANDED == 3
             invokeBehaviorMethod(behavior, "setState", int.class, 3);
