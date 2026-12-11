@@ -633,7 +633,6 @@ public final class YouTubeTransparentStatusBarHelper {
                         clearScrimsOnViewGroup(appBar, false, true, false, false, false, isTallHero, topInset);
                     }
                     if (hasCollapsingHero) {
-                        clearRecordedTopOffsetsInAppBar(appBar, topInset);
                         if (hasPlaylistBackdrop) {
                             unclipWithTopOnlyClipBounds(appBar, 0);
                         } else {
@@ -683,7 +682,6 @@ public final class YouTubeTransparentStatusBarHelper {
                         clearScrimsOnViewGroup((ViewGroup) v, false, false, true, false, false, isTallHero, topInset);
                     }
                     if (hasCollapsingHero) {
-                        clearRecordedTopOffsetsOnView(v);
                         if (hasPlaylistBackdrop) {
                             unclipWithTopOnlyClipBounds(v, desiredTop);
                         } else {
@@ -709,7 +707,7 @@ public final class YouTubeTransparentStatusBarHelper {
                             trackedAppBars.add(parentAppBar);
                             if (findFirstVisibleNonSpacerChild(parentAppBar, topInset) == v
                                     && parentAppBar.getPaddingTop() < getMinStatusBarPx(v, topInset)
-                                    && !isInnerToolbarAlreadyOffset(v, topInset)) {
+                                    && !isInnerToolbarAlreadyOffsetAtRest(parentAppBar, v, topInset)) {
                                 setIdempotentTopMargin(v, desiredTop);
                             }
                         }
@@ -1330,7 +1328,6 @@ public final class YouTubeTransparentStatusBarHelper {
 
                     // O(1) guard on managed neutral top-bar MarginRecords.
                     if (!marginRecords.isEmpty()) {
-                        int minSbMarginGuard = sbHForGuard > 0 ? getMinStatusBarPx(dec, sbHForGuard) : 0;
                         for (Map.Entry<View, MarginRecord> entry : marginRecords.entrySet()) {
                             View bar = entry.getKey();
                             MarginRecord rec = entry.getValue();
@@ -1340,24 +1337,14 @@ public final class YouTubeTransparentStatusBarHelper {
                                 continue;
                             }
                             if (sbHForGuard > 0) {
-                                boolean parentHasNativePad = bar.getParent() instanceof View
-                                        && YouTubeScrollToolbarHelper.isAppBarLayoutClass((View) bar.getParent())
-                                        && ((View) bar.getParent()).getPaddingTop() >= minSbMarginGuard;
-                                boolean hasHeroOrNativeInset = hasCollapsingHeroInSelfOrParent(bar, sbHForGuard)
-                                        || isTallHeroHeader(bar, sbHForGuard)
+                                // Collapsing hero headers (You tab, Playlist) are governed cleanly by the
+                                // trackedAppBars screen-Y invariant below; never thrash or force-clear them here.
+                                if (hasCollapsingHeroInSelfOrParent(bar, sbHForGuard)) {
+                                    continue;
+                                }
+                                if (isTallHeroHeader(bar, sbHForGuard)
                                         || hasColoredOrGradientBackground(bar, sbHForGuard)
-                                        || (bar instanceof ViewGroup && hasColoredInnerToolbar((ViewGroup) bar, sbHForGuard))
-                                        || parentHasNativePad
-                                        || isInnerToolbarAlreadyOffset(bar, sbHForGuard);
-                                if (hasHeroOrNativeInset) {
-                                    if (parentHasNativePad || isInnerToolbarAlreadyOffset(bar, sbHForGuard)) {
-                                        if (setIdempotentTopMargin(bar, 0)) {
-                                            frameMutated = true;
-                                            Logger.printDebug(() -> "TSB preDraw reverted stale topMargin on "
-                                                    + bar.getClass().getSimpleName()
-                                                    + " parentPad=" + parentHasNativePad);
-                                        }
-                                    }
+                                        || (bar instanceof ViewGroup && hasColoredInnerToolbar((ViewGroup) bar, sbHForGuard))) {
                                     state.tsbLayoutDirty = true;
                                     continue;
                                 }
@@ -1407,8 +1394,9 @@ public final class YouTubeTransparentStatusBarHelper {
                     }
 
                     // O(1) guard on ALL tracked AppBarLayouts (YouTube has BOTH global activity-level
-                    // and per-fragment AppBarLayouts). Prevents any toolbar from EVER rendering a single
-                    // frame stuck behind the status bar at y = 0 OR double-inset at y = 2 * statusBarH!
+                    // and per-fragment AppBarLayouts). Uses exact at-rest screen coordinates so toolbars
+                    // NEVER get stuck behind the status bar (y = 0) OR double-inset (y = 2 * statusBarH)
+                    // and NEVER oscillate during scrolling!
                     if (sbHForGuard > 0) {
                         int desiredTopForGuard = sbHForGuard + getExtraTopPaddingPx(dec);
                         int minSbForGuard = getMinStatusBarPx(dec, sbHForGuard);
@@ -1436,22 +1424,6 @@ public final class YouTubeTransparentStatusBarHelper {
                                 boolean curColored = collapsingHdr == null
                                         && hasColoredOrGradientHeaderInAppBar(bar, sbHForGuard);
 
-                                View innerTbForGuard = (curFirst instanceof ViewGroup
-                                        && isSubclassNamed(curFirst.getClass(), "CollapsingToolbarLayout"))
-                                        ? findToolbarInsideCollapsing((ViewGroup) curFirst, 0)
-                                        : null;
-                                boolean hasLaidOutInnerTb = innerTbForGuard != null
-                                        && innerTbForGuard.isLaidOut()
-                                        && innerTbForGuard.getHeight() > 0;
-                                int effectiveLocalTop = hasLaidOutInnerTb
-                                        ? (curFirst.getTop() + getRelativeTopInAncestor(innerTbForGuard, curFirst))
-                                        : curFirst.getTop();
-                                bar.getLocationOnScreen(tmpLoc);
-                                int barScreenTop = tmpLoc[1] - decScreenTop;
-                                int effectiveScreenTop = barScreenTop + effectiveLocalTop;
-                                MarginRecord firstMarginRec = marginRecords.get(curFirst);
-                                boolean hasActiveFirstMargin = firstMarginRec != null && firstMarginRec.appliedPx > 0;
-
                                 if (bar == state.trackedAppBarRef.get()) {
                                     if (curFirst != state.trackedAppBarFirstChildRef.get()
                                             || curHero != state.trackedAppBarHeroMode
@@ -1461,40 +1433,65 @@ public final class YouTubeTransparentStatusBarHelper {
                                         state.trackedAppBarColoredMode = curColored;
                                         state.tsbLayoutDirty = true;
                                     }
-                                } else if (collapsingHdr != null) {
-                                    if (hasActiveFirstMargin
-                                            || effectiveScreenTop >= doubleInsetForGuard
-                                            || (!trackedCollapsingHeaders.contains(collapsingHdr)
-                                            && hasFullBleedBackdropImageInHeader(collapsingHdr, dec.getWidth(), sbHForGuard))) {
-                                        state.tsbLayoutDirty = true;
-                                    }
+                                } else if (collapsingHdr != null
+                                        && !trackedCollapsingHeaders.contains(collapsingHdr)
+                                        && hasFullBleedBackdropImageInHeader(collapsingHdr, dec.getWidth(), sbHForGuard)) {
+                                    state.tsbLayoutDirty = true;
                                 }
 
-                                // Hard O(1) anti-double-inset & anti-stuck-behind-status-bar invariant:
-                                if (barScreenTop >= -2
-                                        && bar.getTop() >= -2
+                                // Only enforce at-rest vertical position when AppBarLayout is NOT scrolled/translating.
+                                if (bar.getTop() >= -2
                                         && Math.abs(bar.getTranslationY()) <= 1.5f
                                         && Math.abs(curFirst.getTranslationY()) <= 1.5f) {
-                                    if (effectiveScreenTop >= doubleInsetForGuard) {
+                                    bar.getLocationOnScreen(tmpLoc);
+                                    int barScreenTop = tmpLoc[1] - decScreenTop;
+                                    if (barScreenTop < -2) {
+                                        continue;
+                                    }
+                                    View innerTbForGuard = (curFirst instanceof ViewGroup
+                                            && isSubclassNamed(curFirst.getClass(), "CollapsingToolbarLayout"))
+                                            ? findToolbarInsideCollapsing((ViewGroup) curFirst, 0)
+                                            : null;
+                                    View anchor = (innerTbForGuard != null
+                                            && innerTbForGuard.isLaidOut()
+                                            && innerTbForGuard.getHeight() > 0)
+                                            ? innerTbForGuard
+                                            : curFirst;
+                                    anchor.getLocationOnScreen(tmpLoc);
+                                    int anchorScreenTop = tmpLoc[1] - decScreenTop;
+                                    int anchorContentTop = (anchor == curFirst)
+                                            ? anchorScreenTop + curFirst.getPaddingTop()
+                                            : anchorScreenTop;
+                                    MarginRecord firstMarginRec = marginRecords.get(curFirst);
+                                    boolean hasActiveFirstMargin = firstMarginRec != null && firstMarginRec.appliedPx > 0;
+
+                                    if (anchorContentTop >= doubleInsetForGuard) {
                                         if (hasActiveFirstMargin
-                                                && effectiveScreenTop - firstMarginRec.appliedPx >= safeFloorForGuard) {
-                                            final int loggedEffTop = effectiveScreenTop;
+                                                && anchorContentTop - firstMarginRec.appliedPx >= safeFloorForGuard) {
+                                            final int loggedTop = anchorContentTop;
                                             final int loggedApplied = firstMarginRec.appliedPx;
                                             if (setIdempotentTopMargin(curFirst, 0)) {
                                                 frameMutated = true;
-                                                Logger.printDebug(() -> "TSB preDraw fixed double-inset effTop="
-                                                        + loggedEffTop + " revertedMargin=" + loggedApplied
-                                                        + " hero=" + curHero);
+                                                Logger.printDebug(() -> "TSB preDraw reverted double-inset top="
+                                                        + loggedTop + " margin=" + loggedApplied + " hero=" + curHero);
                                             }
+                                        } else if (barScreenTop >= minSbForGuard
+                                                || readTopMargin(curFirst) >= minSbForGuard
+                                                || (innerTbForGuard != null && readTopMargin(innerTbForGuard) >= minSbForGuard)) {
+                                            state.tsbLayoutDirty = true;
                                         }
-                                        state.tsbLayoutDirty = true;
-                                    } else if (!curHero && !curColored) {
-                                        if (bar.getPaddingTop() == 0
-                                                && effectiveScreenTop < desiredTopForGuard - tol2dpForGuard) {
+                                    } else if (anchorContentTop < desiredTopForGuard - tol2dpForGuard) {
+                                        if ((!curHero || collapsingHdr != null)
+                                                && !curColored
+                                                && bar.getPaddingTop() == 0
+                                                && curFirst.getPaddingTop() == 0) {
                                             if (setIdempotentTopMargin(curFirst, desiredTopForGuard)) {
                                                 frameMutated = true;
                                             }
+                                        } else if (curHero) {
+                                            state.tsbLayoutDirty = true;
                                         }
+                                    } else if (!curHero && !curColored) {
                                         if (stripInternalToolbarStatusBarPadding(curFirst, minSbForGuard, maxSbForGuard)) {
                                             frameMutated = true;
                                         }
@@ -3258,8 +3255,17 @@ public final class YouTubeTransparentStatusBarHelper {
         return total;
     }
 
-    private static boolean isInnerToolbarAlreadyOffset(@Nullable View container, int statusBarH) {
-        if (!(container instanceof ViewGroup) || statusBarH <= 0
+    /**
+     * Checks whether a CollapsingToolbarLayout's inner Toolbar is already natively offset by
+     * statusBarH ONLY when its parent AppBarLayout is at rest (never during scroll pinning!).
+     */
+    private static boolean isInnerToolbarAlreadyOffsetAtRest(
+            @Nullable ViewGroup parentAppBar,
+            @Nullable View container,
+            int statusBarH
+    ) {
+        if (parentAppBar == null || parentAppBar.getTop() < -2
+                || !(container instanceof ViewGroup) || statusBarH <= 0
                 || !isSubclassNamed(container.getClass(), "CollapsingToolbarLayout")) {
             return false;
         }
@@ -3270,49 +3276,6 @@ public final class YouTubeTransparentStatusBarHelper {
         return getRelativeTopInAncestor(innerTb, container) >= getMinStatusBarPx(container, statusBarH);
     }
 
-    private static void clearRecordedTopOffsetsOnView(@Nullable View target) {
-        if (target == null) {
-            return;
-        }
-        MarginRecord mRec = marginRecords.get(target);
-        if (mRec != null && mRec.appliedPx > 0) {
-            setIdempotentTopMargin(target, 0);
-        }
-        PadRecord pRec = padRecords.get(target);
-        if (pRec != null && pRec.appliedPx > 0) {
-            setIdempotentTopPadding(target, 0);
-        }
-        if (target instanceof ViewGroup && isSubclassNamed(target.getClass(), "CollapsingToolbarLayout")) {
-            View innerTb = findToolbarInsideCollapsing((ViewGroup) target, 0);
-            if (innerTb != null) {
-                MarginRecord im = marginRecords.get(innerTb);
-                if (im != null && im.appliedPx > 0) {
-                    setIdempotentTopMargin(innerTb, 0);
-                }
-                PadRecord ip = padRecords.get(innerTb);
-                if (ip != null && ip.appliedPx > 0) {
-                    setIdempotentTopPadding(innerTb, 0);
-                }
-            }
-        }
-    }
-
-    private static void clearRecordedTopOffsetsInAppBar(@Nullable ViewGroup appBar, int statusBarH) {
-        if (appBar == null) {
-            return;
-        }
-        clearRecordedTopOffsetsOnView(appBar);
-        View first = findFirstVisibleNonSpacerChild(appBar, statusBarH);
-        if (first != null) {
-            clearRecordedTopOffsetsOnView(first);
-        }
-        WeakReference<View> prevRef = appBarManagedChild.get(appBar);
-        View prev = prevRef != null ? prevRef.get() : null;
-        if (prev != null && prev != first) {
-            clearRecordedTopOffsetsOnView(prev);
-        }
-    }
-
     private static boolean applyAppBarFirstChildTopMargin(ViewGroup appBar, int desiredTopPx, int statusBarH) {
         if (appBar == null || appBar.getVisibility() == View.GONE || !appBar.isShown()) {
             return false;
@@ -3321,7 +3284,7 @@ public final class YouTubeTransparentStatusBarHelper {
         if (target == null || isTallHeroHeader(appBar, statusBarH) || isTallHeroHeader(target, statusBarH)
                 || hasColoredOrGradientHeaderInAppBar(appBar, statusBarH)
                 || appBar.getPaddingTop() >= getMinStatusBarPx(appBar, statusBarH)
-                || isInnerToolbarAlreadyOffset(target, statusBarH)) {
+                || isInnerToolbarAlreadyOffsetAtRest(appBar, target, statusBarH)) {
             return false;
         }
         boolean mutated = false;
@@ -4395,13 +4358,7 @@ public final class YouTubeTransparentStatusBarHelper {
                 mutated = true;
             }
         }
-        if (curTop >= triggerTop && appBar != null) {
-            int appPad = appBar.getPaddingTop();
-            if (appPad >= minSb && appPad <= maxSb && curTop - appPad >= safeFloor && zeroTopPadding(appBar)) {
-                curTop -= appPad;
-                mutated = true;
-            }
-        }
+        boolean allowZeroHeaderPadding = !"Path0".equals(pathTag);
         if (curTop >= triggerTop && targetBar != null) {
             int nativeMargin = readTopMargin(targetBar);
             if (nativeMargin >= minSb && nativeMargin <= maxSb && curTop - nativeMargin >= safeFloor
@@ -4409,11 +4366,13 @@ public final class YouTubeTransparentStatusBarHelper {
                 curTop -= nativeMargin;
                 mutated = true;
             }
-            int nativePad = targetBar.getPaddingTop();
-            if (curTop >= triggerTop && nativePad >= minSb && nativePad <= maxSb
-                    && curTop - nativePad >= safeFloor && zeroTopPadding(targetBar)) {
-                curTop -= nativePad;
-                mutated = true;
+            if (allowZeroHeaderPadding && curTop >= triggerTop) {
+                int nativePad = targetBar.getPaddingTop();
+                if (nativePad >= minSb && nativePad <= maxSb
+                        && curTop - nativePad >= safeFloor && zeroTopPadding(targetBar)) {
+                    curTop -= nativePad;
+                    mutated = true;
+                }
             }
         }
         if (curTop >= triggerTop && innerTb != null) {
@@ -4423,10 +4382,19 @@ public final class YouTubeTransparentStatusBarHelper {
                 curTop -= innerMargin;
                 mutated = true;
             }
-            int innerPad = innerTb.getPaddingTop();
-            if (curTop >= triggerTop && innerPad >= minSb && innerPad <= maxSb
-                    && curTop - innerPad >= safeFloor && zeroTopPadding(innerTb)) {
-                curTop -= innerPad;
+            if (allowZeroHeaderPadding && curTop >= triggerTop) {
+                int innerPad = innerTb.getPaddingTop();
+                if (innerPad >= minSb && innerPad <= maxSb
+                        && curTop - innerPad >= safeFloor && zeroTopPadding(innerTb)) {
+                    curTop -= innerPad;
+                    mutated = true;
+                }
+            }
+        }
+        if (allowZeroHeaderPadding && curTop >= triggerTop && appBar != null) {
+            int appPad = appBar.getPaddingTop();
+            if (appPad >= minSb && appPad <= maxSb && curTop - appPad >= safeFloor && zeroTopPadding(appBar)) {
+                curTop -= appPad;
                 mutated = true;
             }
         }
