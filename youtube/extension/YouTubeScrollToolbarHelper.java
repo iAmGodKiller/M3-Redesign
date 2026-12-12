@@ -280,7 +280,6 @@ final class YouTubeScrollToolbarHelper {
                     View decor = w != null ? w.getDecorView() : null;
                     if (decor != null) {
                         state.tsbLayoutDirty = true;
-                        state.tsbGuardSettled = false;
                         YouTubeTransparentStatusBarHelper.applyTransparentStatusBar(act, decor, state);
                     }
                 }
