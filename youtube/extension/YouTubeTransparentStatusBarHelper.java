@@ -402,7 +402,9 @@ public final class YouTubeTransparentStatusBarHelper {
         }
         try {
             if (YouTubeFullscreenFilter.isFullscreenBlackBarActiveForWindow(window)) {
-                window.setStatusBarColor(Color.TRANSPARENT);
+                if (window.getStatusBarColor() != Color.TRANSPARENT) {
+                    window.setStatusBarColor(Color.TRANSPARENT);
+                }
                 return;
             }
             boolean tracked = isTrackedYouTubeWindow(window);
@@ -411,8 +413,10 @@ public final class YouTubeTransparentStatusBarHelper {
                 lastAppStatusBarColor = color;
             }
             if (isActive() && !isShortsModeActive() && tracked) {
-                window.setStatusBarColor(Color.TRANSPARENT);
-            } else {
+                if (window.getStatusBarColor() != Color.TRANSPARENT) {
+                    window.setStatusBarColor(Color.TRANSPARENT);
+                }
+            } else if (window.getStatusBarColor() != color) {
                 window.setStatusBarColor(color);
             }
         } catch (Exception ex) {
@@ -427,7 +431,15 @@ public final class YouTubeTransparentStatusBarHelper {
         try {
             if (Build.VERSION.SDK_INT >= 30) {
                 if (YouTubeFullscreenFilter.isFullscreenBlackBarActiveForWindow(window)) {
-                    window.setDecorFitsSystemWindows(false);
+                    Activity act = YouTubeFullscreenFilter.currentActivityRef.get();
+                    YouTubeFullscreenFilter.ActivityState st = act != null
+                            ? YouTubeFullscreenFilter.getState(act) : null;
+                    if (st == null || !st.fullscreenDecorFitsDisabled) {
+                        window.setDecorFitsSystemWindows(false);
+                        if (st != null) {
+                            st.fullscreenDecorFitsDisabled = true;
+                        }
+                    }
                     return;
                 }
                 boolean tracked = isTrackedYouTubeWindow(window);
@@ -436,7 +448,15 @@ public final class YouTubeTransparentStatusBarHelper {
                     lastAppDecorFits = decorFitsSystemWindows;
                 }
                 if (isActive() && !isShortsModeActive() && tracked) {
-                    window.setDecorFitsSystemWindows(false);
+                    Activity act = YouTubeFullscreenFilter.currentActivityRef.get();
+                    YouTubeFullscreenFilter.ActivityState st = act != null
+                            ? YouTubeFullscreenFilter.getState(act) : null;
+                    if (st == null || !st.tsbDecorFitsDisabled) {
+                        window.setDecorFitsSystemWindows(false);
+                        if (st != null) {
+                            st.tsbDecorFitsDisabled = true;
+                        }
+                    }
                 } else {
                     window.setDecorFitsSystemWindows(decorFitsSystemWindows);
                 }
@@ -453,7 +473,9 @@ public final class YouTubeTransparentStatusBarHelper {
         try {
             if (Build.VERSION.SDK_INT >= 29) {
                 if (YouTubeFullscreenFilter.isFullscreenBlackBarActiveForWindow(window)) {
-                    window.setStatusBarContrastEnforced(false);
+                    if (window.isStatusBarContrastEnforced()) {
+                        window.setStatusBarContrastEnforced(false);
+                    }
                     return;
                 }
                 boolean tracked = isTrackedYouTubeWindow(window);
@@ -462,8 +484,10 @@ public final class YouTubeTransparentStatusBarHelper {
                     lastAppStatusBarContrast = ensureContrast;
                 }
                 if (isActive() && !isShortsModeActive() && tracked) {
-                    window.setStatusBarContrastEnforced(false);
-                } else {
+                    if (window.isStatusBarContrastEnforced()) {
+                        window.setStatusBarContrastEnforced(false);
+                    }
+                } else if (window.isStatusBarContrastEnforced() != ensureContrast) {
                     window.setStatusBarContrastEnforced(ensureContrast);
                 }
             }

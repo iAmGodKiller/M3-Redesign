@@ -601,7 +601,10 @@ public final class YouTubeFullscreenFilter {
             if (view.getAlpha() != 0f) {
                 view.setAlpha(0f);
             }
-            view.setBackgroundColor(Color.TRANSPARENT);
+            Drawable bg = view.getBackground();
+            if (bg != null && (!(bg instanceof ColorDrawable) || ((ColorDrawable) bg).getColor() != Color.TRANSPARENT)) {
+                view.setBackgroundColor(Color.TRANSPARENT);
+            }
             ViewGroup.LayoutParams lp = view.getLayoutParams();
             if (lp != null && lp.height > 0) {
                 int maxBand = getTopBandPx(view.getResources());
@@ -705,10 +708,14 @@ public final class YouTubeFullscreenFilter {
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                         | View.SYSTEM_UI_FLAG_FULLSCREEN
                         | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
-                view.setSystemUiVisibility(enforced);
+                if (view.getSystemUiVisibility() != enforced) {
+                    view.setSystemUiVisibility(enforced);
+                }
                 return;
             }
-            view.setSystemUiVisibility(visibility);
+            if (view.getSystemUiVisibility() != visibility) {
+                view.setSystemUiVisibility(visibility);
+            }
         } catch (Exception ex) {
             Logger.printException(() -> "setSystemUiVisibility failure", ex);
             try {
