@@ -200,6 +200,12 @@ public final class YouTubeAddonSettings {
             new StringSetting("morphe_yt_unified_menus_section_order", "ACTIONS_FIRST", false,
                     Setting.parent(UNIFIED_MENUS_ENABLED));
 
+    // -------------------------------------------------------------------------
+    // 10. Tablet video action bar layout (Player -> next to Video action bar layout)
+    // -------------------------------------------------------------------------
+    public static final BooleanSetting TABLET_ACTION_BAR_ENABLED =
+            new BooleanSetting("morphe_yt_tablet_action_bar_enabled", false, true);
+
     private static final SharedPreferences.OnSharedPreferenceChangeListener PREF_CHANGE_LISTENER =
             (sharedPreferences, key) -> {
                 if (key == null || !key.startsWith("morphe_yt_")) {
@@ -430,6 +436,7 @@ public final class YouTubeAddonSettings {
             };
         }
         if (key.startsWith("morphe_yt_tablet_watch_")
+                || key.startsWith("morphe_yt_tablet_action_bar_")
                 || key.startsWith("morphe_yt_sleep_timer_")
                 || key.startsWith("morphe_yt_unified_menus_")) {
             return new String[]{
