@@ -256,8 +256,7 @@ val tabletVideoActionBarPatch = patch(
                 if (match.classDef.methods.any { it.name == TABLET_ACTION_BAR_HELPER_METHOD }) {
                     return@let
                 }
-                match.method.apply {
-                    cloneParameters()
+                match.method.cloneParameters().apply {
                     match.classDef.addMethod(
                         name = TABLET_ACTION_BAR_HELPER_METHOD,
                         accessFlags = listOf(AccessFlags.PRIVATE, AccessFlags.FINAL),

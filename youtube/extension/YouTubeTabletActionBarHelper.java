@@ -28,6 +28,7 @@ public final class YouTubeTabletActionBarHelper {
             if (!YouTubeAddonSettings.TABLET_ACTION_BAR_ENABLED.get()) {
                 return isTablet;
             }
+            Logger.printDebug(() -> "TabletActionBar overrideIsTabletForActionBar isTablet=" + isTablet + " -> false");
             return false;
         } catch (Exception ex) {
             Logger.printException(() -> "overrideIsTabletForActionBar failure", ex);
@@ -47,10 +48,9 @@ public final class YouTubeTabletActionBarHelper {
             if (!YouTubeAddonSettings.TABLET_ACTION_BAR_ENABLED.get()) {
                 return original;
             }
-            if (original == FORM_FACTOR_LARGE) {
-                return FORM_FACTOR_SMALL;
-            }
-            return original;
+            final int result = (original == FORM_FACTOR_LARGE) ? FORM_FACTOR_SMALL : original;
+            Logger.printDebug(() -> "TabletActionBar getWatchActionBarFormFactor " + original + " -> " + result);
+            return result;
         } catch (Exception ex) {
             Logger.printException(() -> "getWatchActionBarFormFactor failure", ex);
             return original;
