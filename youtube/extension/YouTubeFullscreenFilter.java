@@ -81,7 +81,6 @@ public final class YouTubeFullscreenFilter {
             "watch_status_bar_background",
             "fullscreen_status_bar_background",
             "top_status_bar_scrim",
-            "top_bar_scrim",
             "system_bar_background"
     };
 
@@ -1734,6 +1733,10 @@ public final class YouTubeFullscreenFilter {
         if (view == null || depth > 5 || view.getVisibility() != View.VISIBLE) {
             return;
         }
+        if (YouTubeScrollToolbarHelper.isAppBarLayoutClass(view)
+                || view.getClass().getName().contains("Toolbar")) {
+            return;
+        }
         if (view != sysStatusBg && view.getClass() == View.class) {
             int w = view.getWidth();
             int h = view.getHeight();
@@ -1852,9 +1855,10 @@ public final class YouTubeFullscreenFilter {
 
     private static int getTopBandPx(Resources res) {
         int sb = cachedStatusBarHeightPx >= 0 ? cachedStatusBarHeightPx : readStatusBarHeightPx(res);
-        int minBand = dpToPx(res, 56);
-        int sbBand = sb + dpToPx(res, 16);
-        return Math.max(minBand, sbBand);
+        if (sb > 0) {
+            return sb + dpToPx(res, 6);
+        }
+        return dpToPx(res, 36);
     }
 
     static int dpToPx(Resources res, int dp) {
