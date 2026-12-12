@@ -155,6 +155,8 @@ public final class YouTubeFullscreenFilter {
         boolean floatingOrSplitInitialized = false;
         boolean tsbDecorFitsDisabled = false;
         boolean tsbSuspendedForFullscreen = false;
+        boolean tsbGuardSettled = false;
+        boolean lastTsbTrackedBarScrolled = false;
         boolean pendingPaneTabSwitch = false;
         int tsbConsecutivePreDrawSkips = 0;
         int coldStartRetries = 0;
@@ -174,6 +176,9 @@ public final class YouTubeFullscreenFilter {
         int lastScrollPaneVisMask = 0;
         int lastTsbDecorWidth = -1;
         int lastTsbDecorHeight = -1;
+        int lastTsbTrackedBarHeight = -1;
+        int lastTsbTrackedBarChildCount = -1;
+        int lastTsbCollapsingHeaderHeight = -1;
 
         final WeakHashMap<ViewGroup, YouTubeScrollToolbarHelper.AppBarHook> hookedAppBars = new WeakHashMap<>();
         final WeakHashMap<View, Integer> originalScrollFlags = new WeakHashMap<>();

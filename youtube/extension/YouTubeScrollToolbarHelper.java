@@ -69,6 +69,7 @@ final class YouTubeScrollToolbarHelper {
         final View.OnLayoutChangeListener layoutListener;
         final Runnable syncTask;
         boolean pendingLayoutRefresh = false;
+        boolean lastShouldScrollAway = true;
         int lastChildCount = -1;
         int lastRangeFixHeight = -1;
         int lastRangeFixChildCount = -1;
@@ -261,11 +262,13 @@ final class YouTubeScrollToolbarHelper {
             state.pendingPaneTabSwitch = false;
             if (act != null && !act.isFinishing() && !act.isDestroyed()) {
                 if (YouTubeFullscreenFilter.transparentStatusBarEnabled
-                        && YouTubeAddonSettings.TSB_ENABLED.get()) {
+                        && YouTubeAddonSettings.TSB_ENABLED.get()
+                        && !YouTubeFullscreenFilter.isFullscreenBlackBarActive(act)) {
                     Window w = act.getWindow();
                     View decor = w != null ? w.getDecorView() : null;
                     if (decor != null) {
                         state.tsbLayoutDirty = true;
+                        state.tsbGuardSettled = false;
                         YouTubeTransparentStatusBarHelper.applyTransparentStatusBar(act, decor, state);
                     }
                 }
@@ -282,7 +285,8 @@ final class YouTubeScrollToolbarHelper {
             Activity act = actRef.get();
             if (act != null && !act.isFinishing() && !act.isDestroyed()) {
                 if (YouTubeFullscreenFilter.transparentStatusBarEnabled
-                        && YouTubeAddonSettings.TSB_ENABLED.get()) {
+                        && YouTubeAddonSettings.TSB_ENABLED.get()
+                        && !YouTubeFullscreenFilter.isFullscreenBlackBarActive(act)) {
                     Window w = act.getWindow();
                     View decor = w != null ? w.getDecorView() : null;
                     if (decor != null) {
@@ -295,10 +299,11 @@ final class YouTubeScrollToolbarHelper {
             }
         };
         state.paneLayoutChangeListener = (v, l, t, r, b, ol, ot, or, ob) -> {
-            // Detect pane resizes and real tab/fragment switches (including tablet NavigationRail
-            // where all tab fragments stay attached and toggle visibility), while ignoring routine
-            // RecyclerView card layout passes while scrolling.
-            boolean boundsChanged = (l != ol || t != ot || r != or || b != ob);
+            // Detect pane SIZE changes and real tab/fragment switches (including tablet NavigationRail
+            // where all tab fragments stay attached and toggle visibility). NEVER trigger on vertical
+            // scroll translations (t != ot, b != ob with same width/height) caused by
+            // AppBarLayout$ScrollingViewBehavior shifting pane_fragment_container as the toolbar scrolls!
+            boolean sizeChanged = (r - l) != (or - ol) || (b - t) != (ob - ot);
             boolean childrenChanged = false;
             if (v instanceof ViewGroup) {
                 ViewGroup vg = (ViewGroup) v;
@@ -314,7 +319,7 @@ final class YouTubeScrollToolbarHelper {
                     childrenChanged = true;
                 }
             }
-            if (!boundsChanged && !childrenChanged) {
+            if (!sizeChanged && !childrenChanged) {
                 return;
             }
             if (childrenChanged) {
@@ -401,7 +406,7 @@ final class YouTubeScrollToolbarHelper {
                     }
                 };
                 View.OnLayoutChangeListener listener = (v, l, t, r, b, ol, ot, or, ob) -> {
-                    // Ignore vertical scroll offset translations and no-op layout passes while scrolling.
+                    // Ignore vertical scroll offset translations and mid-scroll layout passes.
                     int newW = r - l;
                     int newH = b - t;
                     int oldW = or - ol;
@@ -413,11 +418,14 @@ final class YouTubeScrollToolbarHelper {
                     if (sameSizeAndX && v instanceof ViewGroup) {
                         ViewGroup vg = (ViewGroup) v;
                         AppBarHook h = state.hookedAppBars.get(vg);
-                        if (h != null
-                                && !h.pendingLayoutRefresh
-                                && vg.getChildCount() == h.lastChildCount
-                                && !hasMismatchedScrollFlags(vg)) {
-                            return;
+                        if (h != null && vg.getChildCount() == h.lastChildCount) {
+                            // While scrolled off-screen (t < 0), never run reflection or reschedule syncs.
+                            if (t < 0) {
+                                return;
+                            }
+                            if (!h.pendingLayoutRefresh && !hasMismatchedScrollFlags(vg, h)) {
+                                return;
+                            }
                         }
                     }
                     v.removeCallbacks(syncTask);
@@ -494,8 +502,11 @@ final class YouTubeScrollToolbarHelper {
             return;
         }
 
+        AppBarHook hook = state.hookedAppBars.get(appBar);
         boolean pauseInSearch = YouTubeAddonSettings.SCROLL_PAUSE_IN_SEARCH.get()
-                && containsSearchEditText(appBar, 0);
+                && (appBar.getTop() >= 0
+                        ? containsSearchEditText(appBar, 0)
+                        : (hook != null && !hook.lastShouldScrollAway));
         boolean subpageAllowed = YouTubeAddonSettings.SCROLL_SUBPAGES.get()
                 || YouTubeLibraryIconHelper.isHomeTabSelected();
         boolean shouldScrollAway = isActive() && subpageAllowed && !pauseInSearch;
@@ -505,9 +516,9 @@ final class YouTubeScrollToolbarHelper {
         boolean modified = false;
         boolean hasScrollableChild = false;
         int count = appBar.getChildCount();
-        AppBarHook hook = state.hookedAppBars.get(appBar);
         if (hook != null) {
             hook.lastChildCount = count;
+            hook.lastShouldScrollAway = shouldScrollAway;
         }
         for (int i = 0; i < count; i++) {
             View child = appBar.getChildAt(i);
@@ -602,8 +613,8 @@ final class YouTubeScrollToolbarHelper {
         }
     }
 
-    private static boolean hasMismatchedScrollFlags(ViewGroup appBar) {
-        if (!isActive() || appBar == null) {
+    private static boolean hasMismatchedScrollFlags(ViewGroup appBar, AppBarHook hook) {
+        if (!isActive() || appBar == null || (hook != null && !hook.lastShouldScrollAway)) {
             return false;
         }
         boolean subpageAllowed = YouTubeAddonSettings.SCROLL_SUBPAGES.get()

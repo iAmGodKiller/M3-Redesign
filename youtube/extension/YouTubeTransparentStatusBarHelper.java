@@ -1137,6 +1137,11 @@ public final class YouTubeTransparentStatusBarHelper {
             }
             if (state != null) {
                 state.tsbConsecutivePreDrawSkips = 0;
+                state.tsbGuardSettled = false;
+                state.lastTsbTrackedBarScrolled = false;
+                state.lastTsbTrackedBarHeight = -1;
+                state.lastTsbTrackedBarChildCount = -1;
+                state.lastTsbCollapsingHeaderHeight = -1;
                 state.trackedAppBarHeroMode = false;
                 state.trackedAppBarColoredMode = false;
                 state.shortsActive = keepShortsActive;
@@ -1281,10 +1286,12 @@ public final class YouTubeTransparentStatusBarHelper {
                 state.lastTsbDecorWidth = w;
                 state.lastTsbDecorHeight = h;
                 state.tsbLayoutDirty = true;
+                state.tsbGuardSettled = false;
                 return;
             }
             if (trackedAppBars.isEmpty()) {
                 state.tsbLayoutDirty = true;
+                state.tsbGuardSettled = false;
                 return;
             }
             View pane = state.cachedPaneContainerRef.get();
@@ -1300,6 +1307,7 @@ public final class YouTubeTransparentStatusBarHelper {
                     state.lastWatchedPaneTopChildRef = new WeakReference<>(topChild);
                     state.lastWatchedPaneTopVis = topVis;
                     state.tsbLayoutDirty = true;
+                    state.tsbGuardSettled = false;
                 }
             }
         };
@@ -1334,26 +1342,10 @@ public final class YouTubeTransparentStatusBarHelper {
                 if (state.tsbSuspendedForFullscreen) {
                     state.tsbSuspendedForFullscreen = false;
                     state.tsbLayoutDirty = true;
+                    state.tsbGuardSettled = false;
                 }
 
                 try {
-                    // Always monitor pane child changes even in Shorts mode so leaving Shorts resumes TSB immediately.
-                    View pane = state.cachedPaneContainerRef.get();
-                    if (pane instanceof ViewGroup) {
-                        ViewGroup paneVg = (ViewGroup) pane;
-                        int cnt = paneVg.getChildCount();
-                        View topChild = findTopVisibleChild(paneVg);
-                        int topVis = topChild != null ? topChild.getVisibility() : -1;
-                        if (cnt != state.lastWatchedPaneChildCount
-                                || topChild != state.lastWatchedPaneTopChildRef.get()
-                                || topVis != state.lastWatchedPaneTopVis) {
-                            state.lastWatchedPaneChildCount = cnt;
-                            state.lastWatchedPaneTopChildRef = new WeakReference<>(topChild);
-                            state.lastWatchedPaneTopVis = topVis;
-                            state.tsbLayoutDirty = true;
-                        }
-                    }
-
                     // While Shorts is active (or Shorts PivotBar tab is selected), NEVER touch Window,
                     // scrims, margins, padding, or backgrounds!
                     if (YouTubeLibraryIconHelper.isShortsTabSelected()) {
@@ -1361,18 +1353,18 @@ public final class YouTubeTransparentStatusBarHelper {
                             enterShortsPassThroughMode();
                         }
                         state.tsbConsecutivePreDrawSkips = 0;
+                        state.tsbGuardSettled = false;
                         return true;
                     }
                     if (shortsModeActive) {
                         state.tsbConsecutivePreDrawSkips = 0;
+                        state.tsbGuardSettled = false;
                         if (state.tsbLayoutDirty) {
                             state.tsbLayoutDirty = false;
                             applyTransparentStatusBarInternal(act, dec, state);
                         }
                         return true;
                     }
-
-                    boolean frameMutated = false;
 
                     Window w = act.getWindow();
                     if (w != null && w.getStatusBarColor() != Color.TRANSPARENT) {
@@ -1394,6 +1386,46 @@ public final class YouTubeTransparentStatusBarHelper {
                             }
                         }
                     }
+
+                    // O(1) steady-state fast path for 60/120Hz scrolling:
+                    // Once layout has settled and nothing is dirty, avoid JNI getResourceEntryName()
+                    // lookups, getLocationOnScreen(), and ViewGroup walks on every scroll frame.
+                    if (!state.tsbLayoutDirty && state.tsbGuardSettled) {
+                        boolean needFullGuard = false;
+                        ViewGroup primaryBar = state.trackedAppBarRef.get();
+                        if (primaryBar == null || !primaryBar.isAttachedToWindow()) {
+                            if (!trackedAppBars.isEmpty()) {
+                                needFullGuard = true;
+                            }
+                        } else if (primaryBar.isShown()) {
+                            boolean nowScrolled = primaryBar.getTop() < -2
+                                    || Math.abs(primaryBar.getTranslationY()) > 1.5f;
+                            int curH = primaryBar.getHeight();
+                            int curChildren = primaryBar.getChildCount();
+                            if ((state.lastTsbTrackedBarScrolled && !nowScrolled)
+                                    || curH != state.lastTsbTrackedBarHeight
+                                    || curChildren != state.lastTsbTrackedBarChildCount) {
+                                needFullGuard = true;
+                            }
+                            state.lastTsbTrackedBarScrolled = nowScrolled;
+                        }
+                        if (!needFullGuard && !trackedCollapsingHeaders.isEmpty()) {
+                            for (ViewGroup hdr : trackedCollapsingHeaders) {
+                                if (hdr != null && hdr.isAttachedToWindow() && hdr.isShown()
+                                        && hdr.getHeight() != state.lastTsbCollapsingHeaderHeight) {
+                                    needFullGuard = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!needFullGuard) {
+                            state.tsbConsecutivePreDrawSkips = 0;
+                            return true;
+                        }
+                        state.tsbGuardSettled = false;
+                    }
+
+                    boolean frameMutated = false;
 
                     int sbHForGuard = YouTubeFullscreenFilter.cachedStatusBarHeightPx;
 
@@ -1615,6 +1647,26 @@ public final class YouTubeTransparentStatusBarHelper {
                         }
                     }
 
+                    // Snapshot O(1) steady-state signature when no mutations occurred this frame.
+                    if (!frameMutated && !state.tsbLayoutDirty) {
+                        ViewGroup primaryBar = state.trackedAppBarRef.get();
+                        if (primaryBar != null && primaryBar.isAttachedToWindow() && primaryBar.isShown()) {
+                            state.lastTsbTrackedBarScrolled = primaryBar.getTop() < -2
+                                    || Math.abs(primaryBar.getTranslationY()) > 1.5f;
+                            state.lastTsbTrackedBarHeight = primaryBar.getHeight();
+                            state.lastTsbTrackedBarChildCount = primaryBar.getChildCount();
+                        }
+                        if (!trackedCollapsingHeaders.isEmpty()) {
+                            for (ViewGroup hdr : trackedCollapsingHeaders) {
+                                if (hdr != null && hdr.isAttachedToWindow() && hdr.isShown()) {
+                                    state.lastTsbCollapsingHeaderHeight = hdr.getHeight();
+                                    break;
+                                }
+                            }
+                        }
+                        state.tsbGuardSettled = true;
+                    }
+
                     if (frameMutated && state.tsbConsecutivePreDrawSkips < MAX_CONSECUTIVE_PREDRAW_SKIPS) {
                         state.tsbConsecutivePreDrawSkips++;
                         return false;
@@ -1661,6 +1713,11 @@ public final class YouTubeTransparentStatusBarHelper {
             state.tsbConsecutivePreDrawSkips = 0;
             state.tsbDecorFitsDisabled = false;
             state.tsbSuspendedForFullscreen = false;
+            state.tsbGuardSettled = false;
+            state.lastTsbTrackedBarScrolled = false;
+            state.lastTsbTrackedBarHeight = -1;
+            state.lastTsbTrackedBarChildCount = -1;
+            state.lastTsbCollapsingHeaderHeight = -1;
         } catch (Exception ex) {
             Logger.printDebug(() -> "detachPreDrawGuard failed: " + ex.getMessage());
         }
