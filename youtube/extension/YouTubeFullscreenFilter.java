@@ -138,6 +138,18 @@ public final class YouTubeFullscreenFilter {
     static int tabLabelTextId = 0;
     static int cachedStatusBarHeightPx = -1;
 
+    private static final class InsetsCacheEntry {
+        final WindowInsets raw;
+        final WindowInsets stripped;
+
+        InsetsCacheEntry(WindowInsets raw, WindowInsets stripped) {
+            this.raw = raw;
+            this.stripped = stripped;
+        }
+    }
+
+    private static volatile InsetsCacheEntry lastStrippedInsetsCache = null;
+
     static final class ActivityState {
         boolean decorListenersInstalled = false;
         boolean sysStatusBgSearched = false;
@@ -1200,7 +1212,7 @@ public final class YouTubeFullscreenFilter {
         }
         state.postLaunchSettleScheduled = true;
         final WeakReference<Activity> actRef = new WeakReference<>(activity);
-        final long[] delaysMs = {220L, 650L, 1300L};
+        final long[] delaysMs = {250L, 700L, 1400L, 2200L};
         Runnable[] tasks = new Runnable[delaysMs.length];
         for (int i = 0; i < delaysMs.length; i++) {
             Runnable r = new Runnable() {
@@ -1497,6 +1509,11 @@ public final class YouTubeFullscreenFilter {
         if (insets == null) {
             return null;
         }
+        InsetsCacheEntry cached = lastStrippedInsetsCache;
+        if (cached != null && (cached.raw == insets || cached.stripped == insets)) {
+            return cached.stripped;
+        }
+        WindowInsets result = insets;
         if (Build.VERSION.SDK_INT >= 30) {
             try {
                 DisplayCutout cutout = insets.getDisplayCutout();
@@ -1518,6 +1535,7 @@ public final class YouTubeFullscreenFilter {
                         || insets.getInsets(WindowInsets.Type.systemGestures()).top != 0
                         || insets.getInsets(WindowInsets.Type.mandatorySystemGestures()).top != 0;
                 if (!needsStrip) {
+                    lastStrippedInsetsCache = new InsetsCacheEntry(insets, insets);
                     return insets;
                 }
 
@@ -1543,7 +1561,9 @@ public final class YouTubeFullscreenFilter {
                     }
                 }
 
-                return builder.build();
+                result = builder.build();
+                lastStrippedInsetsCache = new InsetsCacheEntry(insets, result);
+                return result;
             } catch (RuntimeException e) {
                 Logger.printDebug(() -> "Failed stripping API 30+ top insets: " + e.getMessage());
             }
@@ -1561,6 +1581,7 @@ public final class YouTubeFullscreenFilter {
                         && cutout.getSafeInsetBottom() == 0;
                 if (sys.top == 0 && stable.top == 0 && tappable.top == 0
                         && mandatory.top == 0 && !hasTopOnlyCutout) {
+                    lastStrippedInsetsCache = new InsetsCacheEntry(insets, insets);
                     return insets;
                 }
                 WindowInsets.Builder builder = new WindowInsets.Builder(insets);
@@ -1579,7 +1600,9 @@ public final class YouTubeFullscreenFilter {
                 if (hasTopOnlyCutout) {
                     builder.setDisplayCutout(null);
                 }
-                return builder.build();
+                result = builder.build();
+                lastStrippedInsetsCache = new InsetsCacheEntry(insets, result);
+                return result;
             } catch (RuntimeException e) {
                 Logger.printDebug(() -> "Failed stripping API 29 top insets: " + e.getMessage());
             }

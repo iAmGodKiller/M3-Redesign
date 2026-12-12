@@ -41,8 +41,9 @@ final class YouTubeScrollToolbarHelper {
     private static final int SCROLL_FLAG_SNAP = 0x10;
     private static final int VALID_SCROLL_FLAGS_MASK = 0x3F;
     private static final long APPBAR_UPDATE_DEBOUNCE_MS = 120L;
-    private static final long REQUEST_LAYOUT_COOLDOWN_MS = 1500L;
-    private static final int MAX_REQUEST_LAYOUTS_PER_TAB = 4;
+    private static final long REQUEST_LAYOUT_COOLDOWN_MS = 250L;
+    private static final long PINNED_ZERO_CHECK_INTERVAL_MS = 450L;
+    private static final int MAX_REQUEST_LAYOUTS_PER_TAB = 6;
 
     private static final HashMap<Class<?>, ScrollFlagsAccessor> SCROLL_FLAGS_CACHE = new HashMap<>();
     private static final ScrollFlagsAccessor NO_ACCESSOR = new ScrollFlagsAccessor(null, null, null);
@@ -77,6 +78,7 @@ final class YouTubeScrollToolbarHelper {
         int lastRangeFixHeight = -1;
         int lastRangeFixChildCount = -1;
         long lastRequestLayoutMs = 0L;
+        long lastPinnedCheckMs = 0L;
         int requestLayoutCount = 0;
 
         AppBarHook(View.OnLayoutChangeListener layoutListener, Runnable syncTask) {
@@ -413,10 +415,8 @@ final class YouTubeScrollToolbarHelper {
                     }
                 };
                 View.OnLayoutChangeListener listener = (v, l, t, r, b, ol, ot, or, ob) -> {
-                    // Zero-cost during scrolling: ONLY react when AppBarLayout's child count
-                    // literally changed (e.g. lazy ChipBar or Search toolbar added) or a one-shot
-                    // cold-start refresh is pending while the bar is at rest (t >= 0).
-                    if (!(v instanceof ViewGroup)) {
+                    // Strictly zero work while scrolling or translating vertically (t < 0 or t != ot).
+                    if (t < 0 || t != ot || !(v instanceof ViewGroup)) {
                         return;
                     }
                     ViewGroup vg = (ViewGroup) v;
@@ -425,8 +425,17 @@ final class YouTubeScrollToolbarHelper {
                         return;
                     }
                     boolean childCountChanged = vg.getChildCount() != h.lastChildCount;
-                    boolean needsOneShotAtRest = h.pendingLayoutRefresh && t >= 0 && (b - t) > 0;
-                    if (!childCountChanged && !needsOneShotAtRest) {
+                    boolean needsOneShotAtRest = h.pendingLayoutRefresh && (b - t) > 0;
+                    boolean rePinnedToZero = false;
+                    if (!childCountChanged && !needsOneShotAtRest && (b - t) > 0
+                            && h.requestLayoutCount < MAX_REQUEST_LAYOUTS_PER_TAB) {
+                        long now = SystemClock.uptimeMillis();
+                        if ((now - h.lastPinnedCheckMs) >= PINNED_ZERO_CHECK_INTERVAL_MS) {
+                            h.lastPinnedCheckMs = now;
+                            rePinnedToZero = isPrimaryChildPinnedToZero(vg, h);
+                        }
+                    }
+                    if (!childCountChanged && !needsOneShotAtRest && !rePinnedToZero) {
                         return;
                     }
                     v.removeCallbacks(syncTask);
@@ -604,8 +613,12 @@ final class YouTubeScrollToolbarHelper {
                     hook.requestLayoutCount++;
                 }
                 appBar.requestLayout();
-            } else if (hook != null && !atRestAndLaidOut) {
+            } else if (hook != null) {
                 hook.pendingLayoutRefresh = true;
+                if (atRestAndLaidOut && hook.requestLayoutCount < MAX_REQUEST_LAYOUTS_PER_TAB) {
+                    appBar.removeCallbacks(hook.syncTask);
+                    appBar.postDelayed(hook.syncTask, REQUEST_LAYOUT_COOLDOWN_MS + 20L);
+                }
             }
         } else if (shouldScrollAway && canRequestLayout) {
             if (hook != null && hook.pendingLayoutRefresh) {
@@ -631,6 +644,33 @@ final class YouTubeScrollToolbarHelper {
                     appBar.requestLayout();
                 }
             }
+        }
+    }
+
+    private static boolean isPrimaryChildPinnedToZero(ViewGroup appBar, AppBarHook hook) {
+        if (!isActive() || appBar == null || (hook != null && !hook.lastShouldScrollAway)) {
+            return false;
+        }
+        if (appBar.getChildCount() <= 0) {
+            return false;
+        }
+        View child0 = appBar.getChildAt(0);
+        if (child0 == null) {
+            return false;
+        }
+        ViewGroup.LayoutParams lp = child0.getLayoutParams();
+        if (lp == null) {
+            return false;
+        }
+        ScrollFlagsAccessor accessor = getScrollFlagsAccessor(appBar, lp);
+        if (accessor == null || !accessor.isValid()) {
+            return false;
+        }
+        try {
+            return (accessor.get(lp) & SCROLL_FLAG_SCROLL) == 0;
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "isPrimaryChildPinnedToZero failed: " + ex.getMessage());
+            return false;
         }
     }
 
