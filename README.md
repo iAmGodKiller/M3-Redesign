@@ -1,13 +1,24 @@
 # M3-Redesign
-_this is built completely by AI, no human has ever wrote or read any line of code_
+#### _This is built completely by AI, NO Human has ever wrote or read any line of code_
 
-A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, and **Instagram**, built for the [Morphe](https://github.com/MorpheApp/morphe-patches) patcher ecosystem (and designed to work cleanly alongside [HushGram](https://github.com/SysAdminDoc/HushGram) on Instagram).
+A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, and **Instagram**, built for the [Morphe App](https://github.com/MorpheApp) ecosystem.
 
 [![Add to Morphe Manager](https://img.shields.io/badge/Add%20to-Morphe%20Manager-1E88E5?style=for-the-badge)](https://morphe.software/add-source?github=iAmGodKiller/M3-Redesign)
 
-**Direct Morphe Manager link:** [https://morphe.software/add-source?github=iAmGodKiller/M3-Redesign](https://morphe.software/add-source?github=iAmGodKiller/M3-Redesign)
+---
 
-**Author:** `iAmGodKiller`
+![M3-Redesign-Navigation](M3-Redesign-Navigation.jpg)
+
+## YouTube Music Highlights (`M3 Redesign addon`)
+
+- **In-Place Native Miniplayer Redesign** — Restyles YouTube Music's native `@id/mini_player` directly instead of replacing it, preserving 120Hz `WatchWhileLayout` expand/collapse transitions, native horizontal track swiping, and native Now Playing / Up Next / Lyrics / Comments panels.
+- **Material 3 Expressive Floating Navigation Bar** — Connected frosted-glass capsules (`Home` · `Miniplayer` · `Library`) with live hardware-accelerated backdrop blur (Android 12+), auto-hide on scroll, and optional tablet/landscape split layout.
+- **Rotating 12-Lobed Wavy Search Button** — Customizable lobe depth, scale, opacity, inverted palette, and smooth continuous rotation.
+- **Animated Wave Seekbar** — Custom animated sine-wave seekbar embedded inside the miniplayer, with native miniplayer progress bar residue cleanly suppressed (while leaving the fullscreen Now Playing seekbar untouched).
+- **Dynamic Album Colour Palette & Now Playing Ambient Mode** — Extracts Material 3 tonal colours and a living, blurred multi-quadrant ambient glow directly from the song artwork behind Now Playing, alongside rounded miniplayer album art that scales automatically with navigation bar height.
+- **Full-Width Expanded Lyrics & Up Next Header** — Automatically widens the top miniplayer bar when viewing Lyrics or Up Next inside Now Playing, then smoothly narrows back into the M3 capsule when minimized.
+- **Last-Played Track Persistence** — Remembers your last played song & colour when YouTube Music starts idle, falling back to *"Ek Pal Ka Jeena"* by *Lucky Ali* when no prior track is stored (tap to resume playback).
+- **Automatic Official Morphe Settings Harmony** — Enabling `M3 Redesign addon` backs up your existing official Morphe toggles, syncs and greys out conflicting official settings automatically, and restores them cleanly if you turn M3 Redesign back off.
 
 ---
 
@@ -63,19 +74,6 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, and **I
   - **Replace profile photo with vector icon:** Hides both your profile picture and its circular border ring on the Profile tab (preserving tiny notification dots) and draws a crisp vector person silhouette (outlined when unselected, filled when selected) matching the YouTube profile icon.
   - **Move Reels `@handle` + `Follow` button to the top:** Moves the creator's `@handle` row together with its same-row `Follow` / `Subscribe` button from the bottom of Reels all the way to the top of the screen while keeping avatar taps, handle taps, and Follow actions working natively.
   - **Configurable at patch time & live in-app:** Supports Morphe patch options for default enablement, tab position (`Before Profile`, `After Home`, `After Search`, `Middle`, `End`, `Start`), profile icon swap, and Reels handle on top — and all four controls can be changed live inside **HushGram Settings → Tab bar** or by **long-pressing the Saved tab button**.
-
----
-
-## YouTube Music Highlights (`M3 Redesign addon`)
-
-- **In-Place Native Miniplayer Redesign** — Restyles YouTube Music's native `@id/mini_player` directly instead of replacing it, preserving 120Hz `WatchWhileLayout` expand/collapse transitions, native horizontal track swiping, and native Now Playing / Up Next / Lyrics / Comments panels.
-- **Material 3 Expressive Floating Navigation Bar** — Connected frosted-glass capsules (`Home` · `Miniplayer` · `Library`) with live hardware-accelerated backdrop blur (Android 12+), auto-hide on scroll, and optional tablet/landscape split layout.
-- **Rotating 12-Lobed Wavy Search Button** — Customizable lobe depth, scale, opacity, inverted palette, and smooth continuous rotation.
-- **Animated Wave Seekbar** — Custom animated sine-wave seekbar embedded inside the miniplayer, with native miniplayer progress bar residue cleanly suppressed (while leaving the fullscreen Now Playing seekbar untouched).
-- **Dynamic Album Colour Palette & Now Playing Ambient Mode** — Extracts Material 3 tonal colours and a living, blurred multi-quadrant ambient glow directly from the song artwork behind Now Playing, alongside rounded miniplayer album art that scales automatically with navigation bar height.
-- **Full-Width Expanded Lyrics & Up Next Header** — Automatically widens the top miniplayer bar when viewing Lyrics or Up Next inside Now Playing, then smoothly narrows back into the M3 capsule when minimized.
-- **Last-Played Track Persistence** — Remembers your last played song & colour when YouTube Music starts idle, falling back to *"Ek Pal Ka Jeena"* by *Lucky Ali* when no prior track is stored (tap to resume playback).
-- **Automatic Official Morphe Settings Harmony** — Enabling `M3 Redesign addon` backs up your existing official Morphe toggles, syncs and greys out conflicting official settings automatically, and restores them cleanly if you turn M3 Redesign back off.
 
 ---
 
