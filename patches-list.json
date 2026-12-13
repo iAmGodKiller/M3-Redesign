@@ -1,6 +1,6 @@
 {
   "NOTE": "Do NOT manually edit this file. This file is automatically updated when semantic release (release.yml) runs. Manually editing this file can break your releases and break third party tools that use this file.",
-  "version": "1.0.250",
+  "version": "1.0.251",
   "patches": [
     {
       "name": "Audio stream info",
@@ -176,7 +176,7 @@
     },
     {
       "name": "Hide status bar",
-      "description": "Hides the Android status bar in Brave Browser on phones and tablets (portrait and landscape) while keeping the navigation bar visible, stripping top status-bar/cutout/caption insets so Brave's tab strip, toolbar, and web pages extend all the way to the top edge with zero black bar or gap. Swipe down from the top edge anytime to temporarily reveal the status bar.",
+      "description": "Hides the Android status bar in Brave Browser on phones and tablets (portrait and landscape) while keeping the navigation bar visible, stripping top status-bar/cutout/caption insets so Brave's tab strip, toolbar, and web pages extend all the way to the top edge with zero black bar or gap, and hides the minimal-ui top bar on Brave Home Screen shortcuts. Swipe down from the top edge anytime to temporarily reveal the status bar.",
       "default": true,
       "category": null,
       "compatiblePackages": [
@@ -203,7 +203,7 @@
         {
           "key": "hideStatusBarEnabled",
           "title": "Hide status bar",
-          "description": "Hides the Android status bar across Brave Browser. Set to Disabled to leave Brave unmodified.",
+          "description": "Hides the Android status bar across Brave Browser. Set to Disabled to leave status bar visibility unmodified.",
           "required": false,
           "type": "java.lang.String (Kotlin reflection is not available)",
           "default": "true",
@@ -229,6 +229,18 @@
           "key": "reclaimTopSpace",
           "title": "Reclaim top status bar space",
           "description": "Strips top status-bar, cutout, and tablet caption insets from Chromium's Edge-to-Edge layout and root containers so zero black bar or blank gap remains at the top.",
+          "required": false,
+          "type": "java.lang.String (Kotlin reflection is not available)",
+          "default": "true",
+          "values": {
+            "Enabled": "true",
+            "Disabled": "false"
+          }
+        },
+        {
+          "key": "hideShortcutTopBar",
+          "title": "Hide top bar on shortcuts",
+          "description": "Hides the top title/URL/Shields bar on Brave Home Screen shortcuts (web apps) by launching them in true standalone mode with zero top gap.",
           "required": false,
           "type": "java.lang.String (Kotlin reflection is not available)",
           "default": "true",
