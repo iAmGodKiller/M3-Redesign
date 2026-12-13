@@ -2,20 +2,13 @@ package app.morphe.patches.youtube.layout.fullscreen
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.InstructionLocation.MatchAfterImmediately
-import app.morphe.patcher.InstructionLocation.MatchAfterWithin
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.opcode
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.string
-import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
-import app.morphe.patcher.util.addMethod
-import app.morphe.patcher.util.cloneParameters
 import app.morphe.patcher.util.getReference
-import app.morphe.util.findInstructionIndicesReversedOrThrow
-import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
@@ -24,13 +17,14 @@ import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 private const val TABLET_ACTION_BAR_EXTENSION_CLASS =
     "Lapp/morphe/extension/youtube/patches/fullscreen/YouTubeTabletActionBarHelper;"
 
-private const val TABLET_ACTION_BAR_CLIENT_INFO_CLASS =
-    "Lcom/google/protos/youtube/api/innertube/InnertubeContext\$ClientInfo;"
+private const val RESTORE_ACTION_BAR_CLASS =
+    "Lapp/morphe/extension/youtube/patches/RestoreOldVideoActionBarPatch;"
 
-private const val TABLET_ACTION_BAR_HELPER_METHOD = "patch_setTabletActionBarFormFactor"
+private const val RESTORE_ACTION_BAR_LAYOUT_ENUM =
+    "Lapp/morphe/extension/youtube/patches/RestoreOldVideoActionBarPatch\$VideoActionBarLayout;"
 
 private object YtTabActionBarRestoreOldActionBarClinitFingerprint : Fingerprint(
-    definingClass = "Lapp/morphe/extension/youtube/patches/RestoreOldVideoActionBarPatch;",
+    definingClass = RESTORE_ACTION_BAR_CLASS,
     name = "<clinit>",
     returnType = "V",
     parameters = listOf(),
@@ -40,103 +34,38 @@ private object YtTabActionBarRestoreOldActionBarClinitFingerprint : Fingerprint(
     )
 )
 
-private object YtTabActionBarBuildDummyClientContextBodyFingerprint : Fingerprint(
+private object YtTabActionBarFixFlagClinitFingerprint : Fingerprint(
+    definingClass = RESTORE_ACTION_BAR_CLASS,
+    name = "<clinit>",
+    returnType = "V",
+    parameters = listOf(),
     filters = listOf(
-        fieldAccess(opcode = Opcode.IGET_OBJECT, name = "instance"),
-        string("10.29", location = MatchAfterWithin(10)),
         fieldAccess(
-            opcode = Opcode.IPUT_OBJECT,
-            definingClass = TABLET_ACTION_BAR_CLIENT_INFO_CLASS,
-            type = "Ljava/lang/String;",
-            location = MatchAfterImmediately()
-        ),
+            opcode = Opcode.SPUT_BOOLEAN,
+            definingClass = RESTORE_ACTION_BAR_CLASS,
+            name = "FIX_VIDEO_ACTION_BAR"
+        )
+    )
+)
+
+private object YtTabActionBarGetTwoRowsSectionFingerprint : Fingerprint(
+    definingClass = RESTORE_ACTION_BAR_CLASS,
+    name = "getTwoRowsSection",
+    returnType = "[B",
+    parameters = listOf("Lcom/google/protobuf/MessageLite;"),
+    filters = listOf(
         fieldAccess(
-            opcode = Opcode.IPUT_OBJECT,
-            type = TABLET_ACTION_BAR_CLIENT_INFO_CLASS
+            opcode = Opcode.SGET_OBJECT,
+            definingClass = RESTORE_ACTION_BAR_CLASS,
+            type = RESTORE_ACTION_BAR_LAYOUT_ENUM
         )
     )
-)
-
-// 21.20+
-private object YtTabActionBarAuthChangeListenerFingerprint : Fingerprint(
-    classFingerprint = Fingerprint(
-        returnType = "Ljava/util/List;",
-        parameters = listOf(
-            "Ljava/util/concurrent/Executor;",
-            "Lcom/google/protobuf/MessageLite;",
-            "L"
-        ),
-        filters = listOf(
-            string("processFutAsync")
-        )
-    ),
-    accessFlags = listOf(AccessFlags.PRIVATE, AccessFlags.FINAL),
-    parameters = listOf("L"),
-    returnType = "V",
-    filters = listOf(
-        methodCall(
-            opcode = Opcode.INVOKE_VIRTUAL,
-            returnType = "L",
-            parameters = emptyList()
-        )
-    )
-)
-
-// 21.19 and older
-private object YtTabActionBarAuthChangeListenerLegacyFingerprint : Fingerprint(
-    accessFlags = listOf(AccessFlags.PRIVATE, AccessFlags.FINAL),
-    returnType = "V",
-    strings = listOf("Authentication changed while request was being made"),
-    filters = listOf(
-        methodCall(opcode = Opcode.INVOKE_VIRTUAL, parameters = emptyList(), returnType = "L")
-    )
-)
-
-private object YtTabActionBarClientFormFactorEnumConstructorFingerprint : Fingerprint(
-    accessFlags = listOf(AccessFlags.STATIC, AccessFlags.CONSTRUCTOR),
-    strings = listOf(
-        "UNKNOWN_FORM_FACTOR",
-        "SMALL_FORM_FACTOR",
-        "LARGE_FORM_FACTOR",
-        "AUTOMOTIVE_FORM_FACTOR",
-        "WEARABLE_FORM_FACTOR"
-    )
-)
-
-private object YtTabActionBarClientFormFactorEnumOrdinalFingerprint : Fingerprint(
-    classFingerprint = YtTabActionBarClientFormFactorEnumConstructorFingerprint,
-    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.STATIC),
-    returnType = "L",
-    parameters = listOf("I")
-)
-
-private object YtTabActionBarGetWatchPrimaryFingerprint : Fingerprint(
-    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.CONSTRUCTOR),
-    returnType = "V",
-    strings = listOf("get_watch"),
-    custom = { _, classDef ->
-        classDef.fields.find { it.type == "Ljava/util/function/Consumer;" } != null
-    }
-)
-
-private object YtTabActionBarGetWatchSecondaryFingerprint : Fingerprint(
-    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.CONSTRUCTOR),
-    returnType = "V",
-    strings = listOf("get_watch"),
-    custom = { _, classDef ->
-        classDef.fields.find { it.type == "Ljava/util/function/Consumer;" } == null
-    }
-)
-
-private object YtTabActionBarNextEndpointFingerprint : Fingerprint(
-    returnType = "Ljava/lang/String;",
-    strings = listOf("watchNextType")
 )
 
 @Suppress("unused")
 val tabletVideoActionBarPatch = patch(
     name = "Tablet video action bar layout",
-    description = "Allows Morphe's Video action bar layout setting (including the single-row Minimal icon style) to work on tablets instead of staying locked to the two-row tablet action bar.",
+    description = "Allows Morphe's Video action bar layout setting (including the single-row Minimal icon style and Classic one-row) to work on tablets natively without altering the tablet Up Next / More videos layout.",
     default = false
 ) {
     compatibleWith(COMPATIBILITY_YOUTUBE_ANY)
@@ -151,7 +80,7 @@ val tabletVideoActionBarPatch = patch(
             appendSwitch(
                 key = "morphe_yt_tablet_action_bar_enabled",
                 title = "Apply video action bar layout on tablets",
-                summary = "Use the selected Video action bar layout (such as single-row Minimal icons) on tablets instead of the default two-row tablet layout"
+                summary = "Use the selected Video action bar layout (such as single-row Minimal icons) on tablets without changing Up Next"
             )
         }
     }
@@ -159,7 +88,37 @@ val tabletVideoActionBarPatch = patch(
     finalize {
         hookYouTubePreferenceFragmentIfNeeded()
 
-        // 1. Unlock Morphe's RestoreOldVideoActionBarPatch on tablets by overriding its
+        // 1. Keep FIX_VIDEO_ACTION_BAR false on tablets so Morphe never overrides
+        //    X-Youtube-Cold-Config-Data or reverts the modern 'More videos' overlay on tablets.
+        YtTabActionBarFixFlagClinitFingerprint.clearMatch()
+        runCatching { YtTabActionBarFixFlagClinitFingerprint.matchOrNull() }
+            .getOrNull()
+            ?.let { match ->
+                match.method.apply {
+                    val instrs = implementation?.instructions?.toList() ?: return@apply
+                    val alreadyHooked = instrs.any { insn ->
+                        val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>()
+                        ref != null
+                            && ref.definingClass == TABLET_ACTION_BAR_EXTENSION_CLASS
+                            && ref.name == "overrideFixVideoActionBar"
+                    }
+                    if (alreadyHooked) {
+                        return@apply
+                    }
+
+                    val sputIndex = match.instructionMatches[0].index
+                    val flagReg = getInstruction<OneRegisterInstruction>(sputIndex).registerA
+                    addInstructions(
+                        sputIndex,
+                        """
+                            invoke-static/range { v$flagReg .. v$flagReg }, $TABLET_ACTION_BAR_EXTENSION_CLASS->overrideFixVideoActionBar(Z)Z
+                            move-result v$flagReg
+                        """
+                    )
+                }
+            }
+
+        // 2. Unlock Morphe's RestoreOldVideoActionBarPatch.LAYOUT on tablets by overriding its
         //    Utils.isTablet() check in <clinit> when this setting is enabled.
         YtTabActionBarRestoreOldActionBarClinitFingerprint.clearMatch()
         runCatching { YtTabActionBarRestoreOldActionBarClinitFingerprint.matchOrNull() }
@@ -189,103 +148,43 @@ val tabletVideoActionBarPatch = patch(
                 }
             }
 
-        // 2. Request the single-row compactify_video_action_bar.e element on /get_watch and /next
-        //    endpoints by switching LARGE_FORM_FACTOR -> SMALL_FORM_FACTOR only on watch-next
-        //    requests (leaving browse, guide, search, and tablet two-column layout untouched).
-        YtTabActionBarBuildDummyClientContextBodyFingerprint.clearMatch()
-        val dummyMatches = YtTabActionBarBuildDummyClientContextBodyFingerprint.instructionMatches
-        val messageLiteBuilderField = dummyMatches.first().fieldReference
-        val clientInfoField = dummyMatches.last().fieldReference
+        // 3. Convert native tablet SlimVideoMetadataSectionRenderer rows
+        //    (compact_channel_bar.e + video_action_bar.e) into a single-row
+        //    compactify_video_action_bar.e element in place, preserving LARGE_FORM_FACTOR
+        //    so tablet Up Next / More videos stays 100% native and untouched.
+        YtTabActionBarGetTwoRowsSectionFingerprint.clearMatch()
+        runCatching { YtTabActionBarGetTwoRowsSectionFingerprint.matchOrNull() }
+            .getOrNull()
+            ?.let { match ->
+                match.method.apply {
+                    val impl = implementation ?: return@apply
+                    if (impl.registerCount < 2) {
+                        return@apply
+                    }
+                    val alreadyHooked = impl.instructions.any { insn ->
+                        val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>()
+                        ref != null
+                            && ref.definingClass == TABLET_ACTION_BAR_EXTENSION_CLASS
+                            && ref.name == "maybeConvertTabletSection"
+                    }
+                    if (alreadyHooked) {
+                        return@apply
+                    }
 
-        YtTabActionBarAuthChangeListenerFingerprint.clearMatch()
-        YtTabActionBarAuthChangeListenerLegacyFingerprint.clearMatch()
-        val authListeners = YtTabActionBarAuthChangeListenerFingerprint.matchOrNull()
-            ?.let { listOf(it.method) }
-            ?: YtTabActionBarAuthChangeListenerLegacyFingerprint.matchAll().map { it.method }
-
-        val messageLiteBuilderMethod = authListeners.mapNotNull { listener ->
-            listener.implementation?.instructions
-                ?.filter { it.opcode == Opcode.INVOKE_VIRTUAL }
-                ?.mapNotNull { (it as? ReferenceInstruction)?.getReference<MethodReference>() }
-                ?.firstOrNull {
-                    it.parameterTypes.isEmpty() && it.returnType == messageLiteBuilderField.definingClass
-                }
-        }.distinct().single()
-
-        YtTabActionBarClientFormFactorEnumConstructorFingerprint.clearMatch()
-        YtTabActionBarClientFormFactorEnumOrdinalFingerprint.clearMatch()
-        val formFactorOrdinalMethod = YtTabActionBarClientFormFactorEnumOrdinalFingerprint.originalMethod
-        val setClientFormFactorFingerprint = Fingerprint(
-            accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
-            returnType = "V",
-            parameters = listOf("L"),
-            filters = listOf(
-                fieldAccess(
-                    opcode = Opcode.IGET,
-                    definingClass = TABLET_ACTION_BAR_CLIENT_INFO_CLASS,
-                    type = "I"
-                ),
-                methodCall(
-                    definingClass = formFactorOrdinalMethod.definingClass,
-                    name = formFactorOrdinalMethod.name,
-                    returnType = formFactorOrdinalMethod.returnType,
-                    parameters = listOf("I")
-                )
-            )
-        )
-        val clientFormFactorField = setClientFormFactorFingerprint.instructionMatches.first().fieldReference
-
-        val hookedEndpointClasses = HashSet<String>()
-        listOf(
-            YtTabActionBarGetWatchPrimaryFingerprint,
-            YtTabActionBarGetWatchSecondaryFingerprint,
-            YtTabActionBarNextEndpointFingerprint
-        ).forEach { parentFingerprint ->
-            parentFingerprint.clearMatch()
-            val endpointRequestBodyFingerprint = Fingerprint(
-                classFingerprint = parentFingerprint,
-                accessFlags = listOf(AccessFlags.PROTECTED, AccessFlags.FINAL),
-                returnType = "V",
-                parameters = listOf()
-            )
-
-            endpointRequestBodyFingerprint.let { match ->
-                if (!hookedEndpointClasses.add(match.originalClassDef.type)) {
-                    return@let
-                }
-                if (match.classDef.methods.any { it.name == TABLET_ACTION_BAR_HELPER_METHOD }) {
-                    return@let
-                }
-                match.method.cloneParameters().apply {
-                    match.classDef.addMethod(
-                        name = TABLET_ACTION_BAR_HELPER_METHOD,
-                        accessFlags = listOf(AccessFlags.PRIVATE, AccessFlags.FINAL),
-                        smali = """
-                            invoke-virtual { p0 }, $messageLiteBuilderMethod
+                    val layoutField = match.instructionMatches[0].fieldReference
+                    addInstructions(
+                        0,
+                        """
+                            sget-object v0, $layoutField
+                            invoke-static { p0, v0 }, $TABLET_ACTION_BAR_EXTENSION_CLASS->maybeConvertTabletSection(Lcom/google/protobuf/MessageLite;Ljava/lang/Enum;)[B
                             move-result-object v0
-                            if-eqz v0, :ignore
-                            iget-object v0, v0, $messageLiteBuilderField
-                            if-eqz v0, :ignore
-                            check-cast v0, ${clientInfoField.definingClass}
-                            iget-object v1, v0, $clientInfoField
-                            if-eqz v1, :ignore
-                            iget v2, v1, $clientFormFactorField
-                            invoke-static { v2 }, $TABLET_ACTION_BAR_EXTENSION_CLASS->getWatchActionBarFormFactor(I)I
-                            move-result v2
-                            iput v2, v1, $clientFormFactorField
-                            :ignore
-                            return-void
+                            if-eqz v0, :continue_original
+                            return-object v0
+                            :continue_original
+                            nop
                         """
                     )
-
-                    findInstructionIndicesReversedOrThrow(Opcode.RETURN_VOID).forEach { index ->
-                        addInstructionsAtControlFlowLabel(
-                            index,
-                            "invoke-direct/range { p0 .. p0 }, $definingClass->$TABLET_ACTION_BAR_HELPER_METHOD()V"
-                        )
-                    }
                 }
             }
-        }
     }
 }
