@@ -3,6 +3,7 @@ package app.morphe.patches.brave.layout.hidestatusbar
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
+import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.ApkFileType
 import app.morphe.patcher.patch.AppTarget
 import app.morphe.patcher.patch.Compatibility
@@ -10,14 +11,21 @@ import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.classDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.stringOption
+import app.morphe.patcher.util.getReference
 import app.morphe.patcher.util.returnEarly
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 private const val EXTENSION_CLASS =
     "Lapp/morphe/extension/brave/patches/hidestatusbar/BraveHideStatusBarHelper;"
 
 private const val STRING_TYPE = "Ljava/lang/String;"
+private const val ON_APPLY_WINDOW_INSETS_LISTENER_TYPE =
+    "Landroid/view/View\$OnApplyWindowInsetsListener;"
 
 // Non-obfuscated AndroidManifest-declared entry classes across Chromium/Brave builds.
 private val BRAVE_APPLICATION_CANDIDATES = listOf(
@@ -38,8 +46,8 @@ private val FEATURE_TOGGLE_VALUES = mapOf(
 )
 
 private val CUTOUT_MODE_VALUES = mapOf(
-    "Draw into cutout (short edges)" to "short_edges",
-    "Always draw into cutout (Android 11+)" to "always",
+    "Always extend into cutout (Recommended)" to "always",
+    "Short edges only" to "short_edges",
     "Keep system cutout behavior" to "default",
 )
 
@@ -92,10 +100,78 @@ private object HideInSettingsFingerprint : Fingerprint(
     parameters = listOf(),
 )
 
+// Version-independent Android framework call-site fingerprints for Chromium Edge-to-Edge and
+// tablet top-bar inset removal (zero reliance on obfuscated Chromium internals).
+private object BraveWindowSetDecorFitsSystemWindowsFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(smali = "Landroid/view/Window;->setDecorFitsSystemWindows(Z)V"),
+    ),
+)
+
+private object BraveWindowSetAttributesFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(smali = "Landroid/view/Window;->setAttributes(Landroid/view/WindowManager\$LayoutParams;)V"),
+    ),
+)
+
+private object BraveWindowSetStatusBarColorFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(smali = "Landroid/view/Window;->setStatusBarColor(I)V"),
+    ),
+)
+
+private object BraveWindowSetStatusBarContrastEnforcedFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(smali = "Landroid/view/Window;->setStatusBarContrastEnforced(Z)V"),
+    ),
+)
+
+private object BraveWindowInsetsControllerShowFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(smali = "Landroid/view/WindowInsetsController;->show(I)V"),
+    ),
+)
+
+private object BraveViewSetSystemUiVisibilityFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(
+            name = "setSystemUiVisibility",
+            returnType = "V",
+            parameters = listOf("I"),
+        ),
+    ),
+)
+
+private object BraveViewSetOnApplyWindowInsetsListenerFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(
+            name = "setOnApplyWindowInsetsListener",
+            returnType = "V",
+            parameters = listOf(ON_APPLY_WINDOW_INSETS_LISTENER_TYPE),
+        ),
+    ),
+)
+
+private object BraveViewGetRootWindowInsetsFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(
+            name = "getRootWindowInsets",
+            returnType = "Landroid/view/WindowInsets;",
+            parameters = listOf(),
+        ),
+    ),
+)
+
+private object BraveWindowMetricsGetWindowInsetsFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(smali = "Landroid/view/WindowMetrics;->getWindowInsets()Landroid/view/WindowInsets;"),
+    ),
+)
+
 @Suppress("unused")
 val braveHideStatusBarPatch = patch(
     name = "Hide status bar",
-    description = "Hides the Android status bar in Brave Browser while keeping the navigation bar visible, reclaiming the top status-bar area and drawing cleanly around display cutouts. Swipe down from the top edge anytime to temporarily reveal the status bar.",
+    description = "Hides the Android status bar in Brave Browser on phones and tablets (portrait and landscape) while keeping the navigation bar visible, stripping top status-bar/cutout/caption insets so Brave's tab strip, toolbar, and web pages extend all the way to the top edge with zero black bar or gap. Swipe down from the top edge anytime to temporarily reveal the status bar.",
     default = true,
 ) {
     compatibleWith(COMPATIBILITY_BRAVE_ANY)
@@ -113,10 +189,10 @@ val braveHideStatusBarPatch = patch(
 
     val displayCutoutMode by stringOption(
         key = "displayCutoutMode",
-        default = "short_edges",
+        default = "always",
         values = CUTOUT_MODE_VALUES,
         title = "Display cutout mode",
-        description = "Controls how Brave extends into the camera cutout area when the status bar is hidden.",
+        description = "Controls how Brave extends into the top edge and display cutout on phones and tablets (Always is recommended for tablets in landscape).",
     ) {
         it == null || CUTOUT_MODE_VALUES.containsValue(it)
     }
@@ -126,7 +202,7 @@ val braveHideStatusBarPatch = patch(
         default = "true",
         values = FEATURE_TOGGLE_VALUES,
         title = "Reclaim top status bar space",
-        description = "Suppresses the system status-bar scrim and residual top padding so Brave's toolbar and web pages use the full screen height.",
+        description = "Strips top status-bar, cutout, and tablet caption insets from Chromium's Edge-to-Edge layout and root containers so zero black bar or blank gap remains at the top.",
     ) {
         it == null || FEATURE_TOGGLE_VALUES.containsValue(it)
     }
@@ -153,7 +229,7 @@ val braveHideStatusBarPatch = patch(
 
     finalize {
         val enabled = hideStatusBarEnabled != "false"
-        val cutout = displayCutoutMode ?: "short_edges"
+        val cutout = displayCutoutMode ?: "always"
         val reclaim = reclaimTopSpace != "false"
         val customTabs = hideInCustomTabs != "false"
         val settings = hideInSettings != "false"
@@ -200,6 +276,273 @@ val braveHideStatusBarPatch = patch(
             throw PatchException(
                 "Hide status bar: could not find onCreate() in Brave Application or Activity classes",
             )
+        }
+
+        // Redirect Android Window, WindowInsetsController, View, and WindowMetrics calls so
+        // Chromium's InsetObserver, EdgeToEdgeLayoutCoordinator, and tablet tab strip never
+        // reserve a blank/black top bar or re-show the status bar.
+        redirectBraveVirtualOneArgCall(
+            fingerprint = BraveWindowSetDecorFitsSystemWindowsFingerprint,
+            targetDefiningClass = "Landroid/view/Window;",
+            targetMethodName = "setDecorFitsSystemWindows",
+            targetParamType = "Z",
+            replacementReceiverType = "Landroid/view/Window;",
+            replacementMethodName = "setDecorFitsSystemWindows",
+            optional = true,
+        )
+
+        redirectBraveVirtualOneArgCall(
+            fingerprint = BraveWindowSetAttributesFingerprint,
+            targetDefiningClass = "Landroid/view/Window;",
+            targetMethodName = "setAttributes",
+            targetParamType = "Landroid/view/WindowManager\$LayoutParams;",
+            replacementReceiverType = "Landroid/view/Window;",
+            replacementMethodName = "setWindowAttributes",
+            optional = true,
+        )
+
+        redirectBraveVirtualOneArgCall(
+            fingerprint = BraveWindowSetStatusBarColorFingerprint,
+            targetDefiningClass = "Landroid/view/Window;",
+            targetMethodName = "setStatusBarColor",
+            targetParamType = "I",
+            replacementReceiverType = "Landroid/view/Window;",
+            replacementMethodName = "setStatusBarColor",
+            optional = true,
+        )
+
+        redirectBraveVirtualOneArgCall(
+            fingerprint = BraveWindowSetStatusBarContrastEnforcedFingerprint,
+            targetDefiningClass = "Landroid/view/Window;",
+            targetMethodName = "setStatusBarContrastEnforced",
+            targetParamType = "Z",
+            replacementReceiverType = "Landroid/view/Window;",
+            replacementMethodName = "setStatusBarContrastEnforced",
+            optional = true,
+        )
+
+        redirectBraveVirtualOneArgCall(
+            fingerprint = BraveWindowInsetsControllerShowFingerprint,
+            targetDefiningClass = "Landroid/view/WindowInsetsController;",
+            targetMethodName = "show",
+            targetParamType = "I",
+            replacementReceiverType = "Landroid/view/WindowInsetsController;",
+            replacementMethodName = "showWindowInsets",
+            allowInterface = true,
+            optional = true,
+        )
+
+        redirectBraveVirtualOneArgCall(
+            fingerprint = BraveViewSetSystemUiVisibilityFingerprint,
+            targetDefiningClass = null,
+            targetMethodName = "setSystemUiVisibility",
+            targetParamType = "I",
+            replacementReceiverType = "Landroid/view/View;",
+            replacementMethodName = "setSystemUiVisibility",
+            requireViewSubclass = true,
+            optional = true,
+        )
+
+        redirectBraveVirtualOneArgCall(
+            fingerprint = BraveViewSetOnApplyWindowInsetsListenerFingerprint,
+            targetDefiningClass = null,
+            targetMethodName = "setOnApplyWindowInsetsListener",
+            targetParamType = ON_APPLY_WINDOW_INSETS_LISTENER_TYPE,
+            replacementReceiverType = "Landroid/view/View;",
+            replacementMethodName = "setOnApplyWindowInsetsListener",
+            requireViewSubclass = true,
+            optional = true,
+        )
+
+        redirectBraveZeroArgReturnCall(
+            fingerprint = BraveViewGetRootWindowInsetsFingerprint,
+            targetDefiningClass = null,
+            targetMethodName = "getRootWindowInsets",
+            targetReturnType = "Landroid/view/WindowInsets;",
+            replacementReceiverType = "Landroid/view/View;",
+            replacementMethodName = "getRootWindowInsets",
+            requireViewSubclass = true,
+            optional = true,
+        )
+
+        redirectBraveZeroArgReturnCall(
+            fingerprint = BraveWindowMetricsGetWindowInsetsFingerprint,
+            targetDefiningClass = "Landroid/view/WindowMetrics;",
+            targetMethodName = "getWindowInsets",
+            targetReturnType = "Landroid/view/WindowInsets;",
+            replacementReceiverType = "Landroid/view/WindowMetrics;",
+            replacementMethodName = "getWindowMetricsInsets",
+            optional = true,
+        )
+    }
+}
+
+private fun isFrameworkType(type: String): Boolean =
+    type.startsWith("Landroid/") ||
+        type.startsWith("Ljava/") ||
+        type.startsWith("Ljavax/") ||
+        type.startsWith("Ldalvik/") ||
+        type.startsWith("Lcom/android/") ||
+        type.startsWith("Lkotlin/") ||
+        type.startsWith("Lkotlinx/")
+
+private fun isKnownFrameworkViewClass(type: String): Boolean =
+    type == "Landroid/view/View;" ||
+        type == "Landroid/view/ViewGroup;" ||
+        type == "Landroid/view/SurfaceView;" ||
+        type == "Landroid/view/TextureView;" ||
+        type.startsWith("Landroid/widget/") ||
+        type.startsWith("Landroid/webkit/")
+
+private fun isViewSubclass(definingClass: String, cache: HashMap<String, Boolean>): Boolean {
+    cache[definingClass]?.let { return it }
+    var current: String? = definingClass
+    var hops = 0
+    var result = false
+    while (current != null && hops < 16) {
+        cache[current]?.let {
+            result = it
+            break
+        }
+        if (isKnownFrameworkViewClass(current)) {
+            result = true
+            break
+        }
+        if (current == "Ljava/lang/Object;" || isFrameworkType(current)) {
+            result = false
+            break
+        }
+        val classDef = runCatching { classDefBy(current) }.getOrNull() ?: break
+        current = classDef.superclass
+        hops++
+    }
+    cache[definingClass] = result
+    return result
+}
+
+private fun redirectBraveVirtualOneArgCall(
+    fingerprint: Fingerprint,
+    targetDefiningClass: String?,
+    targetMethodName: String,
+    targetParamType: String,
+    replacementReceiverType: String,
+    replacementMethodName: String,
+    requireViewSubclass: Boolean = false,
+    allowInterface: Boolean = false,
+    optional: Boolean = false,
+) {
+    fingerprint.clearMatch()
+    val matches = try {
+        fingerprint.matchAll()
+    } catch (ex: PatchException) {
+        if (optional) return
+        throw ex
+    }
+    val visited = HashSet<String>(matches.size * 2)
+    val viewSubclassCache = HashMap<String, Boolean>(64)
+
+    for (match in matches) {
+        if (match.originalClassDef.type.startsWith("Lapp/morphe/")) continue
+        val method = match.method
+        val key = "${method.definingClass}->${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
+        if (!visited.add(key)) continue
+
+        val instrs = method.implementation?.instructions?.toList() ?: continue
+        for (i in instrs.indices.reversed()) {
+            val insn = instrs[i]
+            val isDirect = insn.opcode == Opcode.INVOKE_VIRTUAL ||
+                (allowInterface && insn.opcode == Opcode.INVOKE_INTERFACE)
+            val isRange = insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE ||
+                (allowInterface && insn.opcode == Opcode.INVOKE_INTERFACE_RANGE)
+            if (!isDirect && !isRange) {
+                continue
+            }
+            val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>() ?: continue
+            if (targetDefiningClass != null && ref.definingClass != targetDefiningClass) continue
+            if (requireViewSubclass && !isViewSubclass(ref.definingClass, viewSubclassCache)) continue
+            if (ref.name != targetMethodName || ref.returnType != "V") continue
+            if (ref.parameterTypes.size != 1 || ref.parameterTypes[0].toString() != targetParamType) continue
+
+            val replacementSig =
+                "$EXTENSION_CLASS->$replacementMethodName($replacementReceiverType$targetParamType)V"
+
+            when {
+                isDirect && insn is FiveRegisterInstruction && insn.registerCount == 2 -> {
+                    method.replaceInstruction(
+                        i,
+                        "invoke-static { v${insn.registerC}, v${insn.registerD} }, $replacementSig",
+                    )
+                }
+
+                isRange && insn is RegisterRangeInstruction && insn.registerCount == 2 -> {
+                    val start = insn.startRegister
+                    method.replaceInstruction(
+                        i,
+                        "invoke-static/range { v$start .. v${start + 1} }, $replacementSig",
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun redirectBraveZeroArgReturnCall(
+    fingerprint: Fingerprint,
+    targetDefiningClass: String?,
+    targetMethodName: String,
+    targetReturnType: String,
+    replacementReceiverType: String,
+    replacementMethodName: String,
+    requireViewSubclass: Boolean = false,
+    optional: Boolean = false,
+) {
+    fingerprint.clearMatch()
+    val matches = try {
+        fingerprint.matchAll()
+    } catch (ex: PatchException) {
+        if (optional) return
+        throw ex
+    }
+    val visited = HashSet<String>(matches.size * 2)
+    val viewSubclassCache = HashMap<String, Boolean>(64)
+
+    for (match in matches) {
+        if (match.originalClassDef.type.startsWith("Lapp/morphe/")) continue
+        val method = match.method
+        val key = "${method.definingClass}->${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
+        if (!visited.add(key)) continue
+
+        val instrs = method.implementation?.instructions?.toList() ?: continue
+        for (i in instrs.indices.reversed()) {
+            val insn = instrs[i]
+            if (insn.opcode != Opcode.INVOKE_VIRTUAL && insn.opcode != Opcode.INVOKE_VIRTUAL_RANGE) {
+                continue
+            }
+            val ref = (insn as? ReferenceInstruction)?.getReference<MethodReference>() ?: continue
+            if (targetDefiningClass != null && ref.definingClass != targetDefiningClass) continue
+            if (requireViewSubclass && !isViewSubclass(ref.definingClass, viewSubclassCache)) continue
+            if (ref.name != targetMethodName || ref.returnType != targetReturnType) continue
+            if (ref.parameterTypes.isNotEmpty()) continue
+
+            val replacementSig =
+                "$EXTENSION_CLASS->$replacementMethodName($replacementReceiverType)$targetReturnType"
+
+            when {
+                insn.opcode == Opcode.INVOKE_VIRTUAL && insn is FiveRegisterInstruction && insn.registerCount == 1 -> {
+                    method.replaceInstruction(
+                        i,
+                        "invoke-static { v${insn.registerC} }, $replacementSig",
+                    )
+                }
+
+                insn.opcode == Opcode.INVOKE_VIRTUAL_RANGE && insn is RegisterRangeInstruction && insn.registerCount == 1 -> {
+                    val start = insn.startRegister
+                    method.replaceInstruction(
+                        i,
+                        "invoke-static/range { v$start .. v$start }, $replacementSig",
+                    )
+                }
+            }
         }
     }
 }

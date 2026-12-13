@@ -3,19 +3,25 @@ package app.morphe.extension.brave.patches.hidestatusbar;
 import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.res.Resources;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.DisplayCutout;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
 
 import androidx.annotation.Nullable;
 
@@ -24,25 +30,54 @@ import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Hides the Android status bar across Brave Browser activities while keeping the navigation bar
- * intact, handling display cutouts cleanly, reclaiming top status-bar space, and re-applying
- * whenever Brave exits fullscreen media or regains window focus.
+ * Hides the Android status bar across Brave Browser activities (phones and tablets, portrait and
+ * landscape) while keeping the navigation bar and IME keyboard intact. Intercepts Window,
+ * WindowInsetsController, and WindowInsets (including Chromium's InsetObserver and
+ * EdgeToEdgeLayoutCoordinator) so Brave reclaims the full top area with zero black bar or gap.
  */
 @SuppressWarnings({"unused", "deprecation"})
 public final class BraveHideStatusBarHelper {
 
     private static final String LOG_TAG = "BraveHideStatusBar";
 
-    private static final String CUTOUT_SHORT_EDGES = "short_edges";
     private static final String CUTOUT_ALWAYS = "always";
+    private static final String CUTOUT_SHORT_EDGES = "short_edges";
     private static final String CUTOUT_DEFAULT = "default";
 
     private static final long ENFORCE_DEBOUNCE_MS = 120L;
-    private static final long POST_APPLY_DELAY_MS = 150L;
+    private static final long[] SETTLE_DELAYS_MS = {150L, 450L, 1000L};
+    private static final int TOP_BAND_EXTRA_DP = 8;
+    private static final int FALLBACK_TOP_BAND_DP = 40;
+    private static final int MAX_CONTEXT_HOPS = 10;
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
     private static final WeakHashMap<Window, WindowGuard> GUARDS = new WeakHashMap<>();
+    private static final WeakHashMap<Window, WeakReference<Activity>> WINDOW_TO_ACTIVITY =
+            new WeakHashMap<>();
+    private static final WeakHashMap<View, Boolean> WRAPPED_INSET_VIEWS = new WeakHashMap<>();
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+
+    private static volatile WeakReference<Activity> currentActivityRef = new WeakReference<>(null);
+    private static volatile int cachedStatusBarHeightPx = -1;
+    private static volatile InsetsCacheEntry lastStrippedInsetsCache;
+
+    private static final class InsetsCacheEntry {
+        final WindowInsets raw;
+        final WindowInsets stripped;
+        final boolean stripCutout;
+        final boolean stripCaptionBar;
+
+        InsetsCacheEntry(
+                WindowInsets raw,
+                WindowInsets stripped,
+                boolean stripCutout,
+                boolean stripCaptionBar) {
+            this.raw = raw;
+            this.stripped = stripped;
+            this.stripCutout = stripCutout;
+            this.stripCaptionBar = stripCaptionBar;
+        }
+    }
 
     private BraveHideStatusBarHelper() {
     }
@@ -54,7 +89,7 @@ public final class BraveHideStatusBarHelper {
 
     // Patched at build time by BraveHideStatusBarPatch via returnEarly(...).
     private static String cutoutMode() {
-        return CUTOUT_SHORT_EDGES;
+        return CUTOUT_ALWAYS;
     }
 
     // Patched at build time by BraveHideStatusBarPatch via returnEarly(...).
@@ -71,6 +106,10 @@ public final class BraveHideStatusBarHelper {
     private static boolean hideInSettings() {
         return true;
     }
+
+    // -------------------------------------------------------------------------
+    // Lifecycle entry points
+    // -------------------------------------------------------------------------
 
     /**
      * Injection point: called from Brave's Application.onCreate().
@@ -104,71 +143,269 @@ public final class BraveHideStatusBarHelper {
         }
         try {
             install(activity.getApplicationContext());
+            recordActivity(activity);
             scheduleAttachAndApply(activity);
         } catch (Throwable ex) {
             Log.e(LOG_TAG, "onActivityReady failure", ex);
         }
     }
 
-    private static void scheduleAttachAndApply(Activity activity) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            attachAndApply(activity);
-        } else {
-            WeakReference<Activity> ref = new WeakReference<>(activity);
-            MAIN_HANDLER.post(() -> {
-                Activity target = ref.get();
-                if (target != null) {
-                    attachAndApply(target);
-                }
-            });
+    // -------------------------------------------------------------------------
+    // Framework call-site hooks (version-independent across all Brave builds)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Redirects Window.setDecorFitsSystemWindows(boolean) so Brave cannot re-enable system top
+     * window fitting while top-space reclaiming is active.
+     */
+    public static void setDecorFitsSystemWindows(@Nullable Window window, boolean decorFits) {
+        if (window == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        try {
+            if (reclaimTopSpace() && isActiveForWindow(window)) {
+                window.setDecorFitsSystemWindows(false);
+                return;
+            }
+            window.setDecorFitsSystemWindows(decorFits);
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "setDecorFitsSystemWindows failure", ex);
+            try {
+                window.setDecorFitsSystemWindows(decorFits);
+            } catch (RuntimeException ignored) {
+            }
         }
     }
 
-    private static void attachAndApply(Activity activity) {
-        if (!shouldApplyToActivity(activity)) {
-            return;
-        }
-        Window window = activity.getWindow();
+    /**
+     * Redirects Window.setAttributes(LayoutParams) so Brave cannot reset display cutout mode
+     * back to DEFAULT or re-enable FLAG_FORCE_NOT_FULLSCREEN.
+     */
+    public static void setWindowAttributes(
+            @Nullable Window window, @Nullable WindowManager.LayoutParams lp) {
         if (window == null) {
             return;
         }
-        applyToWindow(activity, window);
-
-        WindowGuard guard = GUARDS.get(window);
-        if (guard == null) {
-            guard = new WindowGuard(activity, window);
-            GUARDS.put(window, guard);
-            guard.attach();
-        }
-
-        // Run one extra pass after Brave finishes inflating its root layout / EdgeToEdge setup.
-        View decorView = window.peekDecorView();
-        if (decorView != null) {
-            WeakReference<Activity> activityRef = new WeakReference<>(activity);
-            decorView.post(() -> {
-                Activity current = activityRef.get();
-                if (current != null && shouldApplyToActivity(current)) {
-                    Window w = current.getWindow();
-                    if (w != null) {
-                        applyToWindow(current, w);
-                    }
+        try {
+            if (lp != null && isActiveForWindow(window)) {
+                if (!CUTOUT_DEFAULT.equals(cutoutMode())) {
+                    lp.layoutInDisplayCutoutMode = resolveCutoutModeInt();
                 }
-            });
+                lp.flags &= ~WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN;
+            }
+            window.setAttributes(lp);
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "setWindowAttributes failure", ex);
+            try {
+                window.setAttributes(lp);
+            } catch (RuntimeException ignored) {
+            }
         }
     }
 
-    private static void detachWindow(Activity activity) {
-        Window window = activity.getWindow();
+    /**
+     * Redirects Window.setStatusBarColor(int) so Brave cannot paint a solid status-bar strip.
+     */
+    public static void setStatusBarColor(@Nullable Window window, int color) {
         if (window == null) {
             return;
         }
-        WindowGuard guard = GUARDS.remove(window);
-        if (guard != null) {
-            guard.detach();
+        try {
+            if (isActiveForWindow(window)) {
+                window.setStatusBarColor(Color.TRANSPARENT);
+                return;
+            }
+            window.setStatusBarColor(color);
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "setStatusBarColor failure", ex);
+            try {
+                window.setStatusBarColor(color);
+            } catch (RuntimeException ignored) {
+            }
         }
     }
 
-    private static boolean shouldApplyToActivity(Activity activity) {
+    /**
+     * Redirects Window.setStatusBarContrastEnforced(boolean) so Android does not draw a scrim.
+     */
+    public static void setStatusBarContrastEnforced(@Nullable Window window, boolean enforced) {
+        if (window == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return;
+        }
+        try {
+            if (isActiveForWindow(window)) {
+                window.setStatusBarContrastEnforced(false);
+                return;
+            }
+            window.setStatusBarContrastEnforced(enforced);
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "setStatusBarContrastEnforced failure", ex);
+            try {
+                window.setStatusBarContrastEnforced(enforced);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Redirects WindowInsetsController.show(int) so Brave/Chromium cannot re-show the status bar
+     * (e.g. when exiting HTML5 fullscreen video), while allowing navigationBars and IME normally.
+     */
+    public static void showWindowInsets(@Nullable WindowInsetsController controller, int types) {
+        if (controller == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        try {
+            if ((types & WindowInsets.Type.statusBars()) != 0 && isCurrentActivityActive()) {
+                final int remaining = types & ~WindowInsets.Type.statusBars();
+                if (remaining != 0) {
+                    controller.show(remaining);
+                }
+                return;
+            }
+            controller.show(types);
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "showWindowInsets failure", ex);
+            try {
+                controller.show(types);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Redirects View.setSystemUiVisibility(int) on legacy Android 9-10 so Brave cannot clear
+     * fullscreen status-bar flags without disturbing navigation-bar flags.
+     */
+    public static void setSystemUiVisibility(@Nullable View view, int visibility) {
+        if (view == null) {
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && isActiveForView(view)) {
+                final int enforced = visibility
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+                if (view.getSystemUiVisibility() != enforced) {
+                    view.setSystemUiVisibility(enforced);
+                }
+                return;
+            }
+            if (view.getSystemUiVisibility() != visibility) {
+                view.setSystemUiVisibility(visibility);
+            }
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "setSystemUiVisibility failure", ex);
+            try {
+                view.setSystemUiVisibility(visibility);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Redirects View.setOnApplyWindowInsetsListener(...) so Chromium's InsetObserver and
+     * EdgeToEdgeLayoutCoordinator receive stripped top status-bar / cutout / caption insets
+     * synchronously before laying out or painting top padding.
+     */
+    public static void setOnApplyWindowInsetsListener(
+            @Nullable View view, @Nullable View.OnApplyWindowInsetsListener listener) {
+        if (view == null) {
+            return;
+        }
+        try {
+            if (!defaultEnabled() || !reclaimTopSpace()) {
+                view.setOnApplyWindowInsetsListener(listener);
+                return;
+            }
+            if (listener == null) {
+                synchronized (WRAPPED_INSET_VIEWS) {
+                    WRAPPED_INSET_VIEWS.remove(view);
+                }
+                view.setOnApplyWindowInsetsListener(null);
+                return;
+            }
+            View.OnApplyWindowInsetsListener wrapped = listener instanceof StripTopInsetsListener
+                    ? listener
+                    : new StripTopInsetsListener(listener);
+            synchronized (WRAPPED_INSET_VIEWS) {
+                WRAPPED_INSET_VIEWS.put(view, Boolean.TRUE);
+            }
+            view.setOnApplyWindowInsetsListener(wrapped);
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "setOnApplyWindowInsetsListener failure", ex);
+            try {
+                view.setOnApplyWindowInsetsListener(listener);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Redirects View.getRootWindowInsets() so Chromium's InsetObserver constructor and root views
+     * see zero top status-bar / cutout / caption insets immediately on cold start.
+     */
+    @Nullable
+    public static WindowInsets getRootWindowInsets(@Nullable View view) {
+        if (view == null) {
+            return null;
+        }
+        try {
+            WindowInsets insets = view.getRootWindowInsets();
+            if (insets != null && reclaimTopSpace() && isActiveForView(view)) {
+                return stripTopWindowInsets(insets, resolveActivityForView(view));
+            }
+            return insets;
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "getRootWindowInsets failure", ex);
+            return view.getRootWindowInsets();
+        }
+    }
+
+    /**
+     * Redirects WindowMetrics.getWindowInsets() (used on Android 11+ tablets and desktop windowing)
+     * to strip top status-bar / cutout / caption insets while preserving bottom nav and IME insets.
+     */
+    @Nullable
+    public static WindowInsets getWindowMetricsInsets(@Nullable WindowMetrics metrics) {
+        if (metrics == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return null;
+        }
+        try {
+            WindowInsets insets = metrics.getWindowInsets();
+            if (insets != null && reclaimTopSpace() && isCurrentActivityActive()) {
+                return stripTopWindowInsets(insets, currentActivityRef.get());
+            }
+            return insets;
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "getWindowMetricsInsets failure", ex);
+            return metrics.getWindowInsets();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Activity / Window tracking and eligibility
+    // -------------------------------------------------------------------------
+
+    private static void recordActivity(Activity activity) {
+        currentActivityRef = new WeakReference<>(activity);
+        Window window = activity.getWindow();
+        if (window != null) {
+            synchronized (WINDOW_TO_ACTIVITY) {
+                WINDOW_TO_ACTIVITY.put(window, new WeakReference<>(activity));
+            }
+        }
+        if (cachedStatusBarHeightPx < 0) {
+            cachedStatusBarHeightPx = readStatusBarHeightPx(activity.getResources());
+        }
+    }
+
+    private static boolean shouldApplyToActivity(@Nullable Activity activity) {
+        if (!defaultEnabled() || activity == null) {
+            return false;
+        }
         if (activity.isFinishing() || activity.isDestroyed()) {
             return false;
         }
@@ -186,7 +423,151 @@ public final class BraveHideStatusBarHelper {
         return true;
     }
 
-    private static void applyToWindow(Activity activity, Window window) {
+    private static boolean isCurrentActivityActive() {
+        return shouldApplyToActivity(currentActivityRef.get());
+    }
+
+    private static boolean isActiveForWindow(@Nullable Window window) {
+        if (!defaultEnabled() || window == null) {
+            return false;
+        }
+        Activity activity = null;
+        synchronized (WINDOW_TO_ACTIVITY) {
+            WeakReference<Activity> ref = WINDOW_TO_ACTIVITY.get(window);
+            if (ref != null) {
+                activity = ref.get();
+            }
+        }
+        if (activity != null) {
+            return shouldApplyToActivity(activity);
+        }
+        Activity current = currentActivityRef.get();
+        if (current != null && current.getWindow() == window) {
+            return shouldApplyToActivity(current);
+        }
+        // Check context attached to the Window if lifecycle callback has not mapped it yet.
+        Activity fromCtx = extractActivity(window.getContext());
+        if (fromCtx != null) {
+            synchronized (WINDOW_TO_ACTIVITY) {
+                WINDOW_TO_ACTIVITY.put(window, new WeakReference<>(fromCtx));
+            }
+            return shouldApplyToActivity(fromCtx);
+        }
+        return false;
+    }
+
+    @Nullable
+    private static Activity resolveActivityForView(@Nullable View view) {
+        if (view == null) {
+            return currentActivityRef.get();
+        }
+        Activity fromCtx = extractActivity(view.getContext());
+        if (fromCtx != null) {
+            return fromCtx;
+        }
+        Activity current = currentActivityRef.get();
+        if (current != null) {
+            Window w = current.getWindow();
+            View decor = w != null ? w.peekDecorView() : null;
+            if (decor != null && view.getRootView() == decor) {
+                return current;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isActiveForView(@Nullable View view) {
+        if (!defaultEnabled() || view == null) {
+            return false;
+        }
+        Activity activity = resolveActivityForView(view);
+        if (activity != null) {
+            return shouldApplyToActivity(activity);
+        }
+        return false;
+    }
+
+    @Nullable
+    private static Activity extractActivity(@Nullable Context context) {
+        Context cur = context;
+        int hops = 0;
+        while (cur instanceof ContextWrapper && hops < MAX_CONTEXT_HOPS) {
+            if (cur instanceof Activity) {
+                return (Activity) cur;
+            }
+            cur = ((ContextWrapper) cur).getBaseContext();
+            hops++;
+        }
+        return cur instanceof Activity ? (Activity) cur : null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Window & top-inset enforcement
+    // -------------------------------------------------------------------------
+
+    private static void scheduleAttachAndApply(Activity activity) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            attachAndApply(activity);
+        } else {
+            WeakReference<Activity> ref = new WeakReference<>(activity);
+            MAIN_HANDLER.post(() -> {
+                Activity target = ref.get();
+                if (target != null) {
+                    attachAndApply(target);
+                }
+            });
+        }
+    }
+
+    private static void attachAndApply(Activity activity) {
+        recordActivity(activity);
+        if (!shouldApplyToActivity(activity)) {
+            return;
+        }
+        Window window = activity.getWindow();
+        if (window == null) {
+            return;
+        }
+        applyToWindow(activity, window, true);
+
+        WindowGuard guard = GUARDS.get(window);
+        if (guard == null) {
+            guard = new WindowGuard(activity, window);
+            GUARDS.put(window, guard);
+            guard.attach();
+        }
+
+        // Run a pass right after Brave finishes inflating its root layout and EdgeToEdgeBaseLayout.
+        View decorView = window.peekDecorView();
+        if (decorView != null) {
+            WeakReference<Activity> activityRef = new WeakReference<>(activity);
+            decorView.post(() -> {
+                Activity current = activityRef.get();
+                if (current != null && shouldApplyToActivity(current)) {
+                    Window w = current.getWindow();
+                    if (w != null) {
+                        applyToWindow(current, w, true);
+                    }
+                }
+            });
+        }
+    }
+
+    private static void detachWindow(Activity activity) {
+        Window window = activity.getWindow();
+        if (window == null) {
+            return;
+        }
+        synchronized (WINDOW_TO_ACTIVITY) {
+            WINDOW_TO_ACTIVITY.remove(window);
+        }
+        WindowGuard guard = GUARDS.remove(window);
+        if (guard != null) {
+            guard.detach();
+        }
+    }
+
+    private static void applyToWindow(Activity activity, Window window, boolean requestInsets) {
         if (!shouldApplyToActivity(activity)) {
             return;
         }
@@ -205,21 +586,33 @@ public final class BraveHideStatusBarHelper {
         }
 
         if (reclaimTopSpace()) {
-            suppressStatusBarScrimAndTopPadding(decorView);
+            ensureRootInsetStrippers(decorView);
+            cleanRootTopInsets(activity, decorView);
+            if (requestInsets) {
+                try {
+                    decorView.requestApplyInsets();
+                } catch (RuntimeException ignored) {
+                }
+            }
         }
     }
 
-    private static void applyDisplayCutoutMode(Window window) {
+    private static int resolveCutoutModeInt() {
         String mode = cutoutMode();
-        if (CUTOUT_DEFAULT.equals(mode)) {
+        if (CUTOUT_SHORT_EDGES.equals(mode)) {
+            return WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        }
+        return WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+    }
+
+    private static void applyDisplayCutoutMode(Window window) {
+        if (CUTOUT_DEFAULT.equals(cutoutMode())) {
             return;
         }
-        final int desiredCutoutMode;
-        if (CUTOUT_ALWAYS.equals(mode) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            desiredCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-        } else {
-            desiredCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-        }
+        final int desiredCutoutMode = resolveCutoutModeInt();
         WindowManager.LayoutParams lp = window.getAttributes();
         if (lp != null && lp.layoutInDisplayCutoutMode != desiredCutoutMode) {
             lp.layoutInDisplayCutoutMode = desiredCutoutMode;
@@ -243,6 +636,9 @@ public final class BraveHideStatusBarHelper {
         WindowManager.LayoutParams lp = window.getAttributes();
         if (lp != null && (lp.flags & WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN) != 0) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+        }
+        if (reclaimTopSpace()) {
+            window.setDecorFitsSystemWindows(false);
         }
         WindowInsetsController controller = window.getInsetsController();
         if (controller != null) {
@@ -273,26 +669,256 @@ public final class BraveHideStatusBarHelper {
         }
     }
 
-    private static void suppressStatusBarScrimAndTopPadding(View decorView) {
+    private static void ensureRootInsetStrippers(View decorView) {
+        attachFallbackStripperIfUnwrapped(decorView);
+        View content = decorView.findViewById(android.R.id.content);
+        if (content != null) {
+            attachFallbackStripperIfUnwrapped(content);
+        }
+    }
+
+    private static void attachFallbackStripperIfUnwrapped(View view) {
+        synchronized (WRAPPED_INSET_VIEWS) {
+            if (WRAPPED_INSET_VIEWS.containsKey(view)) {
+                return;
+            }
+            WRAPPED_INSET_VIEWS.put(view, Boolean.TRUE);
+        }
+        view.setOnApplyWindowInsetsListener(new StripTopInsetsListener(null));
+    }
+
+    private static WindowInsets stripTopWindowInsets(
+            WindowInsets insets, @Nullable Activity activity) {
+        if (insets == null) {
+            return null;
+        }
+        final boolean stripCutout = !CUTOUT_DEFAULT.equals(cutoutMode());
+        // Preserve system caption bar only if the user put Brave into split-screen / freeform mode.
+        final boolean stripCaptionBar = activity == null || !activity.isInMultiWindowMode();
+
+        InsetsCacheEntry cached = lastStrippedInsetsCache;
+        if (cached != null
+                && cached.stripCutout == stripCutout
+                && cached.stripCaptionBar == stripCaptionBar
+                && (cached.raw == insets || cached.stripped == insets)) {
+            return cached.stripped;
+        }
+
+        WindowInsets result = insets;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                final boolean hasTopOnlyCutout = stripCutout
+                        && cutout != null
+                        && cutout.getSafeInsetTop() > 0
+                        && cutout.getSafeInsetLeft() == 0
+                        && cutout.getSafeInsetRight() == 0
+                        && cutout.getSafeInsetBottom() == 0;
+
+                final boolean needsStrip = hasTopOnlyCutout
+                        || insets.isVisible(WindowInsets.Type.statusBars())
+                        || insets.getInsets(WindowInsets.Type.statusBars()).top != 0
+                        || insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top != 0
+                        || insets.getInsets(WindowInsets.Type.tappableElement()).top != 0
+                        || insets.getInsetsIgnoringVisibility(WindowInsets.Type.tappableElement()).top != 0
+                        || insets.getInsets(WindowInsets.Type.systemGestures()).top != 0
+                        || insets.getInsets(WindowInsets.Type.mandatorySystemGestures()).top != 0
+                        || (stripCutout && (
+                                insets.getInsets(WindowInsets.Type.displayCutout()).top != 0
+                                || insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout()).top != 0))
+                        || (stripCaptionBar && (
+                                insets.getInsets(WindowInsets.Type.captionBar()).top != 0
+                                || insets.getInsetsIgnoringVisibility(WindowInsets.Type.captionBar()).top != 0));
+
+                if (!needsStrip) {
+                    lastStrippedInsetsCache = new InsetsCacheEntry(
+                            insets, insets, stripCutout, stripCaptionBar);
+                    return insets;
+                }
+
+                WindowInsets.Builder builder = new WindowInsets.Builder(insets);
+                zeroTypeTop(builder, insets, WindowInsets.Type.statusBars(), true);
+                zeroTypeTop(builder, insets, WindowInsets.Type.tappableElement(), true);
+                zeroTypeTop(builder, insets, WindowInsets.Type.systemGestures(), false);
+                zeroTypeTop(builder, insets, WindowInsets.Type.mandatorySystemGestures(), false);
+                if (stripCutout) {
+                    zeroTypeTop(builder, insets, WindowInsets.Type.displayCutout(), true);
+                }
+                if (stripCaptionBar) {
+                    zeroTypeTop(builder, insets, WindowInsets.Type.captionBar(), true);
+                }
+                try {
+                    builder.setVisible(WindowInsets.Type.statusBars(), false);
+                } catch (RuntimeException ignored) {
+                }
+                if (hasTopOnlyCutout) {
+                    try {
+                        builder.setDisplayCutout(null);
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+                result = builder.build();
+                lastStrippedInsetsCache = new InsetsCacheEntry(
+                        insets, result, stripCutout, stripCaptionBar);
+                return result;
+            } catch (RuntimeException ex) {
+                Log.e(LOG_TAG, "stripTopWindowInsets API 30+ failure", ex);
+            }
+        } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            try {
+                Insets sys = insets.getSystemWindowInsets();
+                Insets stable = insets.getStableInsets();
+                Insets tappable = insets.getTappableElementInsets();
+                Insets mandatory = insets.getMandatorySystemGestureInsets();
+                DisplayCutout cutout = insets.getDisplayCutout();
+                final boolean hasTopOnlyCutout = stripCutout
+                        && cutout != null
+                        && cutout.getSafeInsetTop() > 0
+                        && cutout.getSafeInsetLeft() == 0
+                        && cutout.getSafeInsetRight() == 0
+                        && cutout.getSafeInsetBottom() == 0;
+                if (sys.top == 0 && stable.top == 0 && tappable.top == 0
+                        && mandatory.top == 0 && !hasTopOnlyCutout) {
+                    lastStrippedInsetsCache = new InsetsCacheEntry(
+                            insets, insets, stripCutout, stripCaptionBar);
+                    return insets;
+                }
+                WindowInsets.Builder builder = new WindowInsets.Builder(insets);
+                if (sys.top != 0) {
+                    builder.setSystemWindowInsets(Insets.of(sys.left, 0, sys.right, sys.bottom));
+                }
+                if (stable.top != 0) {
+                    builder.setStableInsets(Insets.of(stable.left, 0, stable.right, stable.bottom));
+                }
+                if (tappable.top != 0) {
+                    builder.setTappableElementInsets(
+                            Insets.of(tappable.left, 0, tappable.right, tappable.bottom));
+                }
+                if (mandatory.top != 0) {
+                    builder.setMandatorySystemGestureInsets(
+                            Insets.of(mandatory.left, 0, mandatory.right, mandatory.bottom));
+                }
+                if (hasTopOnlyCutout) {
+                    builder.setDisplayCutout(null);
+                }
+                result = builder.build();
+                lastStrippedInsetsCache = new InsetsCacheEntry(
+                        insets, result, stripCutout, stripCaptionBar);
+                return result;
+            } catch (RuntimeException ex) {
+                Log.e(LOG_TAG, "stripTopWindowInsets API 29 failure", ex);
+            }
+        }
+
+        if (insets.getSystemWindowInsetTop() != 0) {
+            return insets.replaceSystemWindowInsets(
+                    insets.getSystemWindowInsetLeft(),
+                    0,
+                    insets.getSystemWindowInsetRight(),
+                    insets.getSystemWindowInsetBottom());
+        }
+        return insets;
+    }
+
+    private static void zeroTypeTop(
+            WindowInsets.Builder builder,
+            WindowInsets source,
+            int type,
+            boolean alsoIgnoringVisibility) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        try {
+            Insets cur = source.getInsets(type);
+            if (cur.top != 0) {
+                builder.setInsets(type, Insets.of(cur.left, 0, cur.right, cur.bottom));
+            }
+        } catch (RuntimeException ignored) {
+        }
+        if (alsoIgnoringVisibility) {
+            try {
+                Insets curIgn = source.getInsetsIgnoringVisibility(type);
+                if (curIgn.top != 0) {
+                    builder.setInsetsIgnoringVisibility(
+                            type, Insets.of(curIgn.left, 0, curIgn.right, curIgn.bottom));
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private static void cleanRootTopInsets(Activity activity, View decorView) {
+        final int topBandPx = getTopBandPx(activity.getResources());
+
         View scrim = decorView.findViewById(android.R.id.statusBarBackground);
         if (scrim != null && scrim.getAlpha() != 0f) {
             scrim.setAlpha(0f);
         }
-        if (decorView.getPaddingTop() > 0) {
-            decorView.setPadding(
-                    decorView.getPaddingLeft(),
-                    0,
-                    decorView.getPaddingRight(),
-                    decorView.getPaddingBottom());
+
+        clearSmallTopInset(decorView, topBandPx);
+        if (decorView instanceof ViewGroup) {
+            ViewGroup decorGroup = (ViewGroup) decorView;
+            if (decorGroup.getChildCount() > 0) {
+                View firstChild = decorGroup.getChildAt(0);
+                if (firstChild != null && firstChild != scrim) {
+                    clearSmallTopInset(firstChild, topBandPx);
+                }
+            }
         }
+
         View content = decorView.findViewById(android.R.id.content);
-        if (content != null && content.getPaddingTop() > 0) {
-            content.setPadding(
-                    content.getPaddingLeft(),
-                    0,
-                    content.getPaddingRight(),
-                    content.getPaddingBottom());
+        if (content != null) {
+            clearSmallTopInset(content, topBandPx);
+            if (content instanceof ViewGroup) {
+                ViewGroup contentGroup = (ViewGroup) content;
+                for (int i = 0, c = contentGroup.getChildCount(); i < c; i++) {
+                    View child = contentGroup.getChildAt(i);
+                    if (child != null) {
+                        clearSmallTopInset(child, topBandPx);
+                    }
+                }
+            }
         }
+    }
+
+    private static void clearSmallTopInset(View view, int topBandPx) {
+        final int padTop = view.getPaddingTop();
+        if (padTop > 0 && padTop <= topBandPx) {
+            view.setPadding(
+                    view.getPaddingLeft(),
+                    0,
+                    view.getPaddingRight(),
+                    view.getPaddingBottom());
+        }
+        ViewGroup.LayoutParams lp = view.getLayoutParams();
+        if (lp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+            if (mlp.topMargin > 0 && mlp.topMargin <= topBandPx) {
+                mlp.topMargin = 0;
+                view.setLayoutParams(mlp);
+            }
+        }
+    }
+
+    private static boolean isTopRootContainer(View view) {
+        if (view.getId() == android.R.id.content) {
+            return true;
+        }
+        if (view.getParent() instanceof View) {
+            View parent = (View) view.getParent();
+            if (parent.getId() == android.R.id.content) {
+                return true;
+            }
+        }
+        Activity activity = resolveActivityForView(view);
+        if (activity != null) {
+            Window window = activity.getWindow();
+            View decor = window != null ? window.peekDecorView() : null;
+            if (decor != null && (view == decor || view.getParent() == decor)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isStatusBarCurrentlyVisible(View decorView) {
@@ -303,16 +929,119 @@ public final class BraveHideStatusBarHelper {
         return (decorView.getSystemUiVisibility() & View.SYSTEM_UI_FLAG_FULLSCREEN) == 0;
     }
 
-    private static boolean hasResidualTopScrimOrPadding(View decorView) {
-        if (decorView.getPaddingTop() > 0) {
+    private static boolean hasResidualTopGap(Activity activity, View decorView) {
+        final int topBandPx = getTopBandPx(activity.getResources());
+        if (hasSmallTopPaddingOrMargin(decorView, topBandPx)) {
             return true;
         }
+        if (decorView instanceof ViewGroup) {
+            ViewGroup dg = (ViewGroup) decorView;
+            if (dg.getChildCount() > 0 && hasSmallTopPaddingOrMargin(dg.getChildAt(0), topBandPx)) {
+                return true;
+            }
+        }
         View content = decorView.findViewById(android.R.id.content);
-        if (content != null && content.getPaddingTop() > 0) {
-            return true;
+        if (content != null) {
+            if (hasSmallTopPaddingOrMargin(content, topBandPx)) {
+                return true;
+            }
+            if (content instanceof ViewGroup) {
+                ViewGroup cg = (ViewGroup) content;
+                for (int i = 0, c = cg.getChildCount(); i < c; i++) {
+                    if (hasSmallTopPaddingOrMargin(cg.getChildAt(i), topBandPx)) {
+                        return true;
+                    }
+                }
+            }
         }
         View scrim = decorView.findViewById(android.R.id.statusBarBackground);
         return scrim != null && scrim.getVisibility() == View.VISIBLE && scrim.getAlpha() > 0f;
+    }
+
+    private static boolean hasSmallTopPaddingOrMargin(@Nullable View view, int topBandPx) {
+        if (view == null || view.getId() == android.R.id.statusBarBackground) {
+            return false;
+        }
+        final int padTop = view.getPaddingTop();
+        if (padTop > 0 && padTop <= topBandPx) {
+            return true;
+        }
+        ViewGroup.LayoutParams lp = view.getLayoutParams();
+        if (lp instanceof ViewGroup.MarginLayoutParams) {
+            final int topMargin = ((ViewGroup.MarginLayoutParams) lp).topMargin;
+            return topMargin > 0 && topMargin <= topBandPx;
+        }
+        return false;
+    }
+
+    private static int readStatusBarHeightPx(@Nullable Resources res) {
+        if (res == null) {
+            return 0;
+        }
+        try {
+            final int resId = res.getIdentifier("status_bar_height", "dimen", "android");
+            if (resId > 0) {
+                return res.getDimensionPixelSize(resId);
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return 0;
+    }
+
+    private static int getTopBandPx(@Nullable Resources res) {
+        final int sb = cachedStatusBarHeightPx >= 0
+                ? cachedStatusBarHeightPx
+                : readStatusBarHeightPx(res);
+        if (sb > 0) {
+            return sb + dpToPx(res, TOP_BAND_EXTRA_DP);
+        }
+        return dpToPx(res, FALLBACK_TOP_BAND_DP);
+    }
+
+    private static int dpToPx(@Nullable Resources res, int dp) {
+        if (res == null) {
+            return dp * 2;
+        }
+        return Math.round(dp * res.getDisplayMetrics().density);
+    }
+
+    // -------------------------------------------------------------------------
+    // Listeners and lifecycle callbacks
+    // -------------------------------------------------------------------------
+
+    private static final class StripTopInsetsListener implements View.OnApplyWindowInsetsListener {
+        @Nullable
+        private final View.OnApplyWindowInsetsListener delegate;
+
+        StripTopInsetsListener(@Nullable View.OnApplyWindowInsetsListener delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+            if (v == null) {
+                return insets;
+            }
+            if (!reclaimTopSpace() || !isActiveForView(v)) {
+                return delegate != null
+                        ? delegate.onApplyWindowInsets(v, insets)
+                        : v.onApplyWindowInsets(insets);
+            }
+            Activity activity = resolveActivityForView(v);
+            WindowInsets stripped = stripTopWindowInsets(insets, activity);
+            final boolean rootContainer = isTopRootContainer(v);
+            final int topBandPx = rootContainer ? getTopBandPx(v.getResources()) : 0;
+            if (rootContainer) {
+                clearSmallTopInset(v, topBandPx);
+            }
+            WindowInsets result = delegate != null
+                    ? delegate.onApplyWindowInsets(v, stripped)
+                    : v.onApplyWindowInsets(stripped);
+            if (rootContainer) {
+                clearSmallTopInset(v, topBandPx);
+            }
+            return result;
+        }
     }
 
     private static final class StatusBarLifecycleCallbacks
@@ -340,17 +1069,19 @@ public final class BraveHideStatusBarHelper {
         public void onActivityResumed(Activity activity) {
             try {
                 attachAndApply(activity);
-                // Delayed follow-up for Chromium post-resume layout / fullscreen transitions.
                 WeakReference<Activity> ref = new WeakReference<>(activity);
-                MAIN_HANDLER.postDelayed(() -> {
-                    Activity current = ref.get();
-                    if (current != null && shouldApplyToActivity(current)) {
-                        Window window = current.getWindow();
-                        if (window != null) {
-                            applyToWindow(current, window);
+                for (int i = 0; i < SETTLE_DELAYS_MS.length; i++) {
+                    final boolean requestInsets = (i == 0);
+                    MAIN_HANDLER.postDelayed(() -> {
+                        Activity current = ref.get();
+                        if (current != null && shouldApplyToActivity(current)) {
+                            Window window = current.getWindow();
+                            if (window != null) {
+                                applyToWindow(current, window, requestInsets);
+                            }
                         }
-                    }
-                }, POST_APPLY_DELAY_MS);
+                    }, SETTLE_DELAYS_MS[i]);
+                }
             } catch (Throwable ex) {
                 Log.e(LOG_TAG, "onActivityResumed failure", ex);
             }
@@ -380,6 +1111,7 @@ public final class BraveHideStatusBarHelper {
 
     private static final class WindowGuard
             implements View.OnAttachStateChangeListener,
+            View.OnLayoutChangeListener,
             ViewTreeObserver.OnWindowFocusChangeListener,
             ViewTreeObserver.OnGlobalLayoutListener {
 
@@ -403,6 +1135,7 @@ public final class BraveHideStatusBarHelper {
                 return;
             }
             decorView.addOnAttachStateChangeListener(this);
+            decorView.addOnLayoutChangeListener(this);
             attachTreeListeners(decorView);
         }
 
@@ -416,6 +1149,7 @@ public final class BraveHideStatusBarHelper {
                 return;
             }
             decorView.removeOnAttachStateChangeListener(this);
+            decorView.removeOnLayoutChangeListener(this);
             detachTreeListeners(decorView);
         }
 
@@ -450,7 +1184,7 @@ public final class BraveHideStatusBarHelper {
                 Activity activity = activityRef.get();
                 Window window = windowRef.get();
                 if (activity != null && window != null) {
-                    applyToWindow(activity, window);
+                    applyToWindow(activity, window, true);
                 }
             } catch (Throwable ex) {
                 Log.e(LOG_TAG, "onViewAttachedToWindow failure", ex);
@@ -467,6 +1201,29 @@ public final class BraveHideStatusBarHelper {
         }
 
         @Override
+        public void onLayoutChange(
+                View v,
+                int left, int top, int right, int bottom,
+                int oldLeft, int oldTop, int oldRight, int oldBottom) {
+            final int newW = right - left;
+            final int newH = bottom - top;
+            final int oldW = oldRight - oldLeft;
+            final int oldH = oldBottom - oldTop;
+            if (newW == oldW && newH == oldH) {
+                return;
+            }
+            try {
+                Activity activity = activityRef.get();
+                Window window = windowRef.get();
+                if (activity != null && window != null) {
+                    applyToWindow(activity, window, true);
+                }
+            } catch (Throwable ex) {
+                Log.e(LOG_TAG, "onLayoutChange failure", ex);
+            }
+        }
+
+        @Override
         public void onWindowFocusChanged(boolean hasFocus) {
             if (!hasFocus) {
                 return;
@@ -475,7 +1232,7 @@ public final class BraveHideStatusBarHelper {
                 Activity activity = activityRef.get();
                 Window window = windowRef.get();
                 if (activity != null && window != null) {
-                    applyToWindow(activity, window);
+                    applyToWindow(activity, window, true);
                 }
             } catch (Throwable ex) {
                 Log.e(LOG_TAG, "onWindowFocusChanged failure", ex);
@@ -496,7 +1253,7 @@ public final class BraveHideStatusBarHelper {
                 }
                 final boolean needsHide = isStatusBarCurrentlyVisible(decorView);
                 final boolean needsReclaim =
-                        reclaimTopSpace() && hasResidualTopScrimOrPadding(decorView);
+                        reclaimTopSpace() && hasResidualTopGap(activity, decorView);
                 if (!needsHide && !needsReclaim) {
                     return;
                 }
@@ -505,7 +1262,7 @@ public final class BraveHideStatusBarHelper {
                     return;
                 }
                 lastEnforceUptimeMs = now;
-                applyToWindow(activity, window);
+                applyToWindow(activity, window, false);
             } catch (Throwable ex) {
                 Log.e(LOG_TAG, "onGlobalLayout failure", ex);
             }

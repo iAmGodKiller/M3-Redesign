@@ -139,8 +139,8 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, **Insta
 
 ### Brave (Morphe Manager patch options)
 - **Hide status bar**: Enable or disable status bar hiding at patch time
-- **Display cutout mode**: `Draw into cutout (short edges)` (default), `Always draw into cutout (Android 11+)`, or `Keep system cutout behavior`
-- **Reclaim top status bar space**: Suppress the system status-bar scrim and residual top padding
+- **Display cutout mode**: `Always extend into cutout (Recommended)` (default, covers tablet landscape long edges), `Short edges only`, or `Keep system cutout behavior`
+- **Reclaim top status bar space**: Strip top status-bar, cutout, and tablet caption insets from Chromium's Edge-to-Edge layout and root containers
 - **Hide in Custom Tabs**: Also hide the status bar inside Brave Custom Tabs
 - **Hide in Brave Settings**: Also hide the status bar inside Brave Settings screens
 
