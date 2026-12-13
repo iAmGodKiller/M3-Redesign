@@ -2,6 +2,7 @@ package app.morphe.patches.brave.layout.hidestatusbar
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.ApkFileType
@@ -11,8 +12,10 @@ import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.classDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.stringOption
+import app.morphe.patcher.string
 import app.morphe.patcher.util.getReference
 import app.morphe.patcher.util.returnEarly
+import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
@@ -38,6 +41,12 @@ private val BRAVE_ACTIVITY_CANDIDATES = listOf(
     "Lorg/chromium/chrome/browser/ChromeTabbedActivity;",
     "Lorg/chromium/chrome/browser/app/BraveActivity;",
     "Lorg/chromium/chrome/browser/app/ChromeActivity;",
+)
+
+private val BRAVE_SHORTCUT_ACTIVITY_CANDIDATES = listOf(
+    "Lorg/chromium/chrome/browser/webapps/WebappActivity;",
+    "Lorg/chromium/chrome/browser/webapps/WebappLauncherActivity;",
+    "Lorg/chromium/chrome/browser/customtabs/BaseCustomTabActivity;",
 )
 
 private val FEATURE_TOGGLE_VALUES = mapOf(
@@ -98,6 +107,35 @@ private object HideInSettingsFingerprint : Fingerprint(
     name = "hideInSettings",
     returnType = "Z",
     parameters = listOf(),
+)
+
+private object HideShortcutTopBarFingerprint : Fingerprint(
+    definingClass = EXTENSION_CLASS,
+    name = "hideShortcutTopBar",
+    returnType = "Z",
+    parameters = listOf(),
+)
+
+// Home screen shortcut / Webapp Intent display-mode factory (WebappIntentDataProviderFactory.create).
+private object WebappIntentDataProviderCreateFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.STATIC),
+    parameters = listOf("Landroid/content/Intent;"),
+    filters = listOf(
+        string("org.chromium.chrome.browser.webapp_display_mode"),
+    ),
+)
+
+// WebAPK manifest display-mode parser (WebApkIntentDataProviderFactory.displayModeFromString).
+private object WebApkDisplayModeFromStringFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.STATIC),
+    returnType = "I",
+    parameters = listOf(STRING_TYPE),
+    filters = listOf(
+        string("fullscreen"),
+        string("standalone"),
+        string("minimal-ui"),
+        string("browser"),
+    ),
 )
 
 // Version-independent Android framework call-site fingerprints for Chromium Edge-to-Edge and
@@ -171,7 +209,7 @@ private object BraveWindowMetricsGetWindowInsetsFingerprint : Fingerprint(
 @Suppress("unused")
 val braveHideStatusBarPatch = patch(
     name = "Hide status bar",
-    description = "Hides the Android status bar in Brave Browser on phones and tablets (portrait and landscape) while keeping the navigation bar visible, stripping top status-bar/cutout/caption insets so Brave's tab strip, toolbar, and web pages extend all the way to the top edge with zero black bar or gap. Swipe down from the top edge anytime to temporarily reveal the status bar.",
+    description = "Hides the Android status bar in Brave Browser on phones and tablets (portrait and landscape) while keeping the navigation bar visible, stripping top status-bar/cutout/caption insets so Brave's tab strip, toolbar, and web pages extend all the way to the top edge with zero black bar or gap, and hides the minimal-ui top bar on Brave Home Screen shortcuts. Swipe down from the top edge anytime to temporarily reveal the status bar.",
     default = true,
 ) {
     compatibleWith(COMPATIBILITY_BRAVE_ANY)
@@ -182,7 +220,7 @@ val braveHideStatusBarPatch = patch(
         default = "true",
         values = FEATURE_TOGGLE_VALUES,
         title = "Hide status bar",
-        description = "Hides the Android status bar across Brave Browser. Set to Disabled to leave Brave unmodified.",
+        description = "Hides the Android status bar across Brave Browser. Set to Disabled to leave status bar visibility unmodified.",
     ) {
         it == null || FEATURE_TOGGLE_VALUES.containsValue(it)
     }
@@ -203,6 +241,16 @@ val braveHideStatusBarPatch = patch(
         values = FEATURE_TOGGLE_VALUES,
         title = "Reclaim top status bar space",
         description = "Strips top status-bar, cutout, and tablet caption insets from Chromium's Edge-to-Edge layout and root containers so zero black bar or blank gap remains at the top.",
+    ) {
+        it == null || FEATURE_TOGGLE_VALUES.containsValue(it)
+    }
+
+    val hideShortcutTopBar by stringOption(
+        key = "hideShortcutTopBar",
+        default = "true",
+        values = FEATURE_TOGGLE_VALUES,
+        title = "Hide top bar on shortcuts",
+        description = "Hides the top title/URL/Shields bar on Brave Home Screen shortcuts (web apps) by launching them in true standalone mode with zero top gap.",
     ) {
         it == null || FEATURE_TOGGLE_VALUES.containsValue(it)
     }
@@ -231,6 +279,7 @@ val braveHideStatusBarPatch = patch(
         val enabled = hideStatusBarEnabled != "false"
         val cutout = displayCutoutMode ?: "always"
         val reclaim = reclaimTopSpace != "false"
+        val shortcutTopBar = hideShortcutTopBar != "false"
         val customTabs = hideInCustomTabs != "false"
         val settings = hideInSettings != "false"
 
@@ -249,8 +298,11 @@ val braveHideStatusBarPatch = patch(
         HideInSettingsFingerprint.clearMatch()
         HideInSettingsFingerprint.method.returnEarly(settings)
 
-        // When disabled via patch options, perform zero modifications to Brave classes.
-        if (!enabled) {
+        HideShortcutTopBarFingerprint.clearMatch()
+        HideShortcutTopBarFingerprint.method.returnEarly(shortcutTopBar)
+
+        // When all features are disabled via patch options, perform zero modifications to Brave classes.
+        if (!enabled && !shortcutTopBar) {
             return@finalize
         }
 
@@ -276,6 +328,14 @@ val braveHideStatusBarPatch = patch(
             throw PatchException(
                 "Hide status bar: could not find onCreate() in Brave Application or Activity classes",
             )
+        }
+
+        if (shortcutTopBar) {
+            hookShortcutStandaloneMode()
+        }
+
+        if (!enabled) {
+            return@finalize
         }
 
         // Redirect Android Window, WindowInsetsController, View, and WindowMetrics calls so
@@ -545,6 +605,104 @@ private fun redirectBraveZeroArgReturnCall(
             }
         }
     }
+}
+
+private fun hookShortcutStandaloneMode() {
+    // 1. Normalize Intent displayMode at entry to WebappIntentDataProviderFactory.create(Intent).
+    WebappIntentDataProviderCreateFingerprint.clearMatch()
+    val factoryMatches = runCatching { WebappIntentDataProviderCreateFingerprint.matchAll() }
+        .getOrElse { emptyList() }
+    val hookedMethods = HashSet<String>()
+    for (match in factoryMatches) {
+        if (match.originalClassDef.type.startsWith("Lapp/morphe/")) continue
+        val method = match.method
+        val key = "${method.definingClass}->${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
+        if (!hookedMethods.add(key)) continue
+        method.addInstruction(
+            0,
+            "invoke-static/range { p0 .. p0 }, $EXTENSION_CLASS->prepareShortcutIntent(Landroid/content/Intent;)V",
+        )
+    }
+
+    // 2. Normalize WebAPK manifest display modes (minimal-ui / browser -> standalone).
+    WebApkDisplayModeFromStringFingerprint.clearMatch()
+    val webApkMatches = runCatching { WebApkDisplayModeFromStringFingerprint.matchAll() }
+        .getOrElse { emptyList() }
+    for (match in webApkMatches) {
+        if (match.originalClassDef.type.startsWith("Lapp/morphe/")) continue
+        val method = match.method
+        val key = "${method.definingClass}->${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
+        if (!hookedMethods.add(key)) continue
+        val instrs = method.implementation?.instructions?.toList() ?: continue
+        for (i in instrs.indices.reversed()) {
+            val insn = instrs[i]
+            if (insn.opcode == Opcode.RETURN && insn is OneRegisterInstruction) {
+                val retReg = insn.registerA
+                method.replaceInstruction(
+                    i,
+                    "invoke-static/range { v$retReg .. v$retReg }, $EXTENSION_CLASS->normalizeWebappDisplayMode(I)I",
+                )
+                method.addInstructions(
+                    i + 1,
+                    """
+                        move-result v$retReg
+                        return v$retReg
+                    """.trimIndent(),
+                )
+            }
+        }
+    }
+
+    // 3. Belt-and-suspenders: normalize shortcut Intent at index 0 of WebappActivity /
+    // WebappLauncherActivity onCreate(Bundle) and onNewIntent(Intent) (covers API 28 as well).
+    val hookedLifecycle = HashSet<String>()
+    for (candidate in BRAVE_SHORTCUT_ACTIVITY_CANDIDATES) {
+        hookAtEntryInHierarchy(
+            startClassType = candidate,
+            methodName = "onCreate",
+            parameters = listOf("Landroid/os/Bundle;"),
+            instruction = "invoke-static/range { p0 .. p0 }, $EXTENSION_CLASS->onActivityBeforeCreate(Landroid/app/Activity;)V",
+            hookedKeys = hookedLifecycle,
+        )
+        hookAtEntryInHierarchy(
+            startClassType = candidate,
+            methodName = "onNewIntent",
+            parameters = listOf("Landroid/content/Intent;"),
+            instruction = "invoke-static/range { p0 .. p1 }, $EXTENSION_CLASS->onActivityNewIntent(Landroid/app/Activity;Landroid/content/Intent;)V",
+            hookedKeys = hookedLifecycle,
+        )
+    }
+}
+
+private fun hookAtEntryInHierarchy(
+    startClassType: String,
+    methodName: String,
+    parameters: List<String>,
+    instruction: String,
+    hookedKeys: MutableSet<String>,
+): Boolean {
+    var currentType: String? = startClassType
+    val visited = HashSet<String>()
+    while (currentType != null && visited.add(currentType)) {
+        val fp = Fingerprint(
+            definingClass = currentType,
+            name = methodName,
+            returnType = "V",
+            parameters = parameters,
+        )
+        val match = fp.matchOrNull()
+        if (match != null) {
+            val method = match.method
+            val key = "${method.definingClass}->${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
+            if (hookedKeys.add(key)) {
+                method.addInstruction(0, instruction)
+            }
+            return true
+        }
+        val classDef = runCatching { classDefBy(currentType) }.getOrNull() ?: break
+        currentType = classDef.superclass
+    }
+    return false
 }
 
 private fun hookBeforeReturnVoidInHierarchy(

@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.Intent;
 import android.content.res.Resources;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -43,6 +44,23 @@ public final class BraveHideStatusBarHelper {
     private static final String CUTOUT_ALWAYS = "always";
     private static final String CUTOUT_SHORT_EDGES = "short_edges";
     private static final String CUTOUT_DEFAULT = "default";
+
+    private static final String EXTRA_WEBAPP_DISPLAY_MODE =
+            "org.chromium.chrome.browser.webapp_display_mode";
+    private static final String EXTRA_WEBAPP_URL =
+            "org.chromium.chrome.browser.webapp_url";
+    private static final String EXTRA_WEBAPP_ID =
+            "org.chromium.chrome.browser.webapp_id";
+    private static final String ACTION_START_WEBAPP =
+            "com.google.android.apps.chrome.webapps.WebappManager.ACTION_START_WEBAPP";
+    private static final String ACTION_START_SECURE_WEBAPP =
+            "org.chromium.chrome.browser.webapps.WebappManager.ACTION_START_SECURE_WEBAPP";
+
+    private static final int DISPLAY_MODE_UNDEFINED = 0;
+    private static final int DISPLAY_MODE_BROWSER = 1;
+    private static final int DISPLAY_MODE_MINIMAL_UI = 2;
+    private static final int DISPLAY_MODE_STANDALONE = 3;
+    private static final int DISPLAY_MODE_FULLSCREEN = 4;
 
     private static final long ENFORCE_DEBOUNCE_MS = 120L;
     private static final long[] SETTLE_DELAYS_MS = {150L, 450L, 1000L};
@@ -107,6 +125,11 @@ public final class BraveHideStatusBarHelper {
         return true;
     }
 
+    // Patched at build time by BraveHideStatusBarPatch via returnEarly(...).
+    private static boolean hideShortcutTopBar() {
+        return true;
+    }
+
     // -------------------------------------------------------------------------
     // Lifecycle entry points
     // -------------------------------------------------------------------------
@@ -115,7 +138,7 @@ public final class BraveHideStatusBarHelper {
      * Injection point: called from Brave's Application.onCreate().
      */
     public static void install(@Nullable Context context) {
-        if (!defaultEnabled() || context == null) {
+        if ((!defaultEnabled() && !hideShortcutTopBar()) || context == null) {
             return;
         }
         try {
@@ -134,17 +157,110 @@ public final class BraveHideStatusBarHelper {
     }
 
     /**
+     * Injection point: called at the start of Webapp / Activity onCreate(Bundle) (before
+     * Chromium reads the shortcut Intent extras) to force standalone display mode on shortcuts.
+     */
+    public static void onActivityBeforeCreate(@Nullable Activity activity) {
+        if (!hideShortcutTopBar() || activity == null) {
+            return;
+        }
+        try {
+            Intent intent = activity.getIntent();
+            if (isWebappShortcutActivity(activity, intent)) {
+                prepareShortcutIntent(intent);
+            }
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "onActivityBeforeCreate failure", ex);
+        }
+    }
+
+    /**
+     * Injection point: called at the start of Webapp / Activity onNewIntent(Intent) to keep
+     * relaunched shortcuts in standalone display mode.
+     */
+    public static void onActivityNewIntent(@Nullable Activity activity, @Nullable Intent intent) {
+        if (!hideShortcutTopBar() || activity == null || intent == null) {
+            return;
+        }
+        try {
+            if (isWebappShortcutActivity(activity, intent)) {
+                prepareShortcutIntent(intent);
+            }
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "onActivityNewIntent failure", ex);
+        }
+    }
+
+    /**
+     * Injection point: called from WebappIntentDataProviderFactory.create(Intent),
+     * onActivityNewIntent(Activity, Intent), and onActivityBeforeCreate(Activity).
+     * Forces DisplayMode.STANDALONE (3) so Chromium hides the minimal-ui shortcut top bar natively
+     * with zero blank space or touch offset.
+     */
+    public static void prepareShortcutIntent(@Nullable Intent intent) {
+        if (!hideShortcutTopBar() || intent == null) {
+            return;
+        }
+        try {
+            final int currentMode = intent.getIntExtra(
+                    EXTRA_WEBAPP_DISPLAY_MODE, DISPLAY_MODE_UNDEFINED);
+            if (currentMode != DISPLAY_MODE_FULLSCREEN) {
+                intent.putExtra(EXTRA_WEBAPP_DISPLAY_MODE, DISPLAY_MODE_STANDALONE);
+            }
+        } catch (Throwable ex) {
+            Log.e(LOG_TAG, "prepareShortcutIntent failure", ex);
+        }
+    }
+
+    /**
+     * Injection point: normalizes WebAPK manifest display modes (minimal-ui / browser -> standalone)
+     * so installed shortcut WebAPKs also hide the top bar natively.
+     */
+    public static int normalizeWebappDisplayMode(int displayMode) {
+        if (!hideShortcutTopBar()) {
+            return displayMode;
+        }
+        if (displayMode == DISPLAY_MODE_BROWSER || displayMode == DISPLAY_MODE_MINIMAL_UI) {
+            return DISPLAY_MODE_STANDALONE;
+        }
+        return displayMode;
+    }
+
+    private static boolean isWebappShortcutActivity(Activity activity, @Nullable Intent intent) {
+        String className = activity.getClass().getName();
+        if (className.contains("Webapp") || className.contains("WebApk")) {
+            return true;
+        }
+        if (intent == null) {
+            return false;
+        }
+        String action = intent.getAction();
+        if (ACTION_START_WEBAPP.equals(action) || ACTION_START_SECURE_WEBAPP.equals(action)) {
+            return true;
+        }
+        try {
+            return intent.hasExtra(EXTRA_WEBAPP_DISPLAY_MODE)
+                    || intent.hasExtra(EXTRA_WEBAPP_URL)
+                    || intent.hasExtra(EXTRA_WEBAPP_ID);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /**
      * Injection point: called from Brave's ChromeTabbedActivity / BraveActivity / ChromeActivity
      * onCreate(Bundle) as a belt-and-suspenders entry point.
      */
     public static void onActivityReady(@Nullable Activity activity) {
-        if (!defaultEnabled() || activity == null) {
+        if ((!defaultEnabled() && !hideShortcutTopBar()) || activity == null) {
             return;
         }
         try {
             install(activity.getApplicationContext());
-            recordActivity(activity);
-            scheduleAttachAndApply(activity);
+            if (defaultEnabled()) {
+                recordActivity(activity);
+                scheduleAttachAndApply(activity);
+            }
         } catch (Throwable ex) {
             Log.e(LOG_TAG, "onActivityReady failure", ex);
         }
@@ -1048,9 +1164,21 @@ public final class BraveHideStatusBarHelper {
             implements Application.ActivityLifecycleCallbacks {
 
         @Override
+        public void onActivityPreCreated(Activity activity, @Nullable Bundle savedInstanceState) {
+            try {
+                onActivityBeforeCreate(activity);
+            } catch (Throwable ex) {
+                Log.e(LOG_TAG, "onActivityPreCreated failure", ex);
+            }
+        }
+
+        @Override
         public void onActivityCreated(Activity activity, @Nullable Bundle savedInstanceState) {
             try {
-                attachAndApply(activity);
+                onActivityBeforeCreate(activity);
+                if (defaultEnabled()) {
+                    attachAndApply(activity);
+                }
             } catch (Throwable ex) {
                 Log.e(LOG_TAG, "onActivityCreated failure", ex);
             }
@@ -1059,7 +1187,9 @@ public final class BraveHideStatusBarHelper {
         @Override
         public void onActivityStarted(Activity activity) {
             try {
-                attachAndApply(activity);
+                if (defaultEnabled()) {
+                    attachAndApply(activity);
+                }
             } catch (Throwable ex) {
                 Log.e(LOG_TAG, "onActivityStarted failure", ex);
             }
@@ -1068,6 +1198,9 @@ public final class BraveHideStatusBarHelper {
         @Override
         public void onActivityResumed(Activity activity) {
             try {
+                if (!defaultEnabled()) {
+                    return;
+                }
                 attachAndApply(activity);
                 WeakReference<Activity> ref = new WeakReference<>(activity);
                 for (int i = 0; i < SETTLE_DELAYS_MS.length; i++) {

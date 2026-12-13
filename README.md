@@ -78,7 +78,7 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, **Insta
 
 ### Brave (`com.brave.browser`)
 - **`Hide status bar`** *(standalone — `minSdk = 28`, configurable via Morphe Manager patch options)*  
-  Hides the Android status bar across Brave Browser while keeping the navigation bar visible, drawing cleanly around display cutouts and reclaiming the top status-bar area so Brave's toolbar and web pages use the full screen height. Automatically re-hides after dialogs, focus changes, or exiting fullscreen video, while still allowing a swipe down from the top edge to temporarily reveal the status bar.
+  Hides the Android status bar across Brave Browser on phones and tablets while keeping the navigation bar visible, drawing cleanly around display cutouts and reclaiming the top status-bar area so Brave's tab strip, toolbar, and web pages use the full screen height, and hides the minimal-ui top bar on Brave Home Screen shortcuts (web apps). Automatically re-hides after dialogs, focus changes, or exiting fullscreen video, while still allowing a swipe down from the top edge to temporarily reveal the status bar.
 
 ---
 
@@ -141,6 +141,7 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, **Insta
 - **Hide status bar**: Enable or disable status bar hiding at patch time
 - **Display cutout mode**: `Always extend into cutout (Recommended)` (default, covers tablet landscape long edges), `Short edges only`, or `Keep system cutout behavior`
 - **Reclaim top status bar space**: Strip top status-bar, cutout, and tablet caption insets from Chromium's Edge-to-Edge layout and root containers
+- **Hide top bar on shortcuts**: Hide the title/URL/Shields top bar on Brave Home Screen shortcuts by forcing true standalone mode
 - **Hide in Custom Tabs**: Also hide the status bar inside Brave Custom Tabs
 - **Hide in Brave Settings**: Also hide the status bar inside Brave Settings screens
 
