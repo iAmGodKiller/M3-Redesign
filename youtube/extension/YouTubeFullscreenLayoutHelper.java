@@ -51,8 +51,8 @@ import java.util.WeakHashMap;
 @SuppressWarnings({"unused", "deprecation"})
 public final class YouTubeFullscreenLayoutHelper {
 
-    private static final float FULLSCREEN_WIDTH_THRESHOLD = 0.85f;
-    private static final float FULLSCREEN_HEIGHT_THRESHOLD = 0.78f;
+    private static final float FULLSCREEN_WIDTH_THRESHOLD = 0.72f;
+    private static final float FULLSCREEN_HEIGHT_THRESHOLD = 0.70f;
     private static final float HIDDEN_Y_OFFSET = -12000f;
     private static final int MIN_BAR_TARGET_DP = 40;
     private static final int MIN_TOUCH_PROXY_DP = 42;
@@ -72,6 +72,7 @@ public final class YouTubeFullscreenLayoutHelper {
     private static volatile boolean lifecycleRegistered;
     private static volatile WeakReference<Activity> activeActivityRef = new WeakReference<>(null);
     private static volatile YouTubeFullscreenLayoutModel activeModel = YouTubeFullscreenLayoutModel.load();
+    private static volatile String lastDebugSignature = "";
 
     private static volatile boolean idsResolved;
     private static int idControlsLayout;
@@ -217,6 +218,13 @@ public final class YouTubeFullscreenLayoutHelper {
         return patchIncluded && YouTubeAddonSettings.FULLSCREEN_LAYOUT_ENABLED.get();
     }
 
+    private static void logDebugOnce(String sig, String msg) {
+        if (!sig.equals(lastDebugSignature)) {
+            lastDebugSignature = sig;
+            Logger.printDebug(() -> "[FullscreenLayout] " + msg);
+        }
+    }
+
     /**
      * Hooked at index 0 of YouTube's MainActivity.onCreate(Bundle) by "Fullscreen player layout".
      * Performs zero background or view work when the feature toggle is off.
@@ -230,6 +238,9 @@ public final class YouTubeFullscreenLayoutHelper {
             activeActivityRef = new WeakReference<>(activity);
             activeModel = YouTubeFullscreenLayoutModel.load();
             ensureLifecycleCallbacks(activity);
+            Logger.printDebug(() -> "[FullscreenLayout] Hooked MainActivity.onCreate enabled="
+                    + YouTubeAddonSettings.FULLSCREEN_LAYOUT_ENABLED.get()
+                    + " customized=" + activeModel.countCustomizedItems());
             if (!YouTubeAddonSettings.FULLSCREEN_LAYOUT_ENABLED.get()) {
                 return;
             }
@@ -248,6 +259,7 @@ public final class YouTubeFullscreenLayoutHelper {
     public static void refreshFromSettings() {
         MAIN_HANDLER.post(() -> {
             try {
+                lastDebugSignature = "";
                 activeModel = YouTubeFullscreenLayoutModel.load();
                 if (!isEnabled()) {
                     teardownAllActivities();
@@ -519,12 +531,17 @@ public final class YouTubeFullscreenLayoutHelper {
         ViewGroup controlsRoot = resolveControlsRoot(decor, state);
         if (controlsRoot == null || !controlsRoot.isShown()
                 || controlsRoot.getWidth() <= 0 || controlsRoot.getHeight() <= 0) {
+            logDebugOnce("skip_no_root", "No controlsRoot found in decor="
+                    + decor.getWidth() + "x" + decor.getHeight());
             restoreModifiedViews(state);
             state.controlsWereShown = false;
             return;
         }
 
         if (!isFullscreenPlayerActive(decor, controlsRoot)) {
+            logDebugOnce("skip_not_fs_" + controlsRoot.getWidth() + "x" + controlsRoot.getHeight(),
+                    "Skipped controlsRoot=" + describeView(controlsRoot)
+                            + " decor=" + decor.getWidth() + "x" + decor.getHeight());
             restoreModifiedViews(state);
             state.controlsWereShown = false;
             return;
@@ -538,6 +555,7 @@ public final class YouTubeFullscreenLayoutHelper {
 
         YouTubeFullscreenLayoutModel model = activeModel;
         if (model.isDefaultLayout() && !YouTubeAddonSettings.FULLSCREEN_LAYOUT_HIDE_CHANNEL.get()) {
+            logDebugOnce("skip_default", "Layout is default & hide_channel=false; untouched");
             restoreModifiedViews(state);
             return;
         }
@@ -546,9 +564,17 @@ public final class YouTubeFullscreenLayoutHelper {
 
         // If no controls are currently visible (user hid HUD), hide proxies and avoid needless work.
         if (!areAnyOverlayControlsVisible(state)) {
+            logDebugOnce("hud_hidden_" + describeResolvedSummary(state),
+                    "Overlay controls currently hidden/faded; resolved=" + describeResolvedSummary(state)
+                            + " root=" + describeView(controlsRoot));
             hideUnusedProxies(state, 0);
             return;
         }
+
+        logDebugOnce("applying_" + describeResolvedSummary(state),
+                "Applying fullscreen layout root=" + describeView(controlsRoot)
+                        + " resolved=" + describeResolvedSummary(state)
+                        + " tree=" + dumpCompactTree(controlsRoot, 0, 2));
 
         applyFullscreenLayout(decor, controlsRoot, state, model);
     }
@@ -570,13 +596,18 @@ public final class YouTubeFullscreenLayoutHelper {
                 return true;
             }
         }
+        // Native YouTube renders quick actions / related videos inside the overlay only in fullscreen.
+        if (findFirstShown(controlsRoot, idQuickActionsContainer, idRelatedVideos) != null) {
+            return true;
+        }
         return false;
     }
 
     private static boolean areAnyOverlayControlsVisible(ActivityLayoutState state) {
         ElementId[] checks = {
                 ElementId.PLAY_PAUSE, ElementId.SETTINGS, ElementId.TITLE,
-                ElementId.ACTION_BAR, ElementId.TIMESTAMP, ElementId.FULLSCREEN
+                ElementId.ACTION_BAR, ElementId.TIMESTAMP, ElementId.FULLSCREEN,
+                ElementId.MORPHE_TOP, ElementId.MORE_VIDEOS
         };
         for (int i = 0; i < checks.length; i++) {
             ElementTarget target = state.resolved.get(checks[i]);
@@ -596,16 +627,36 @@ public final class YouTubeFullscreenLayoutHelper {
         if (cached != null && cached.isAttachedToWindow() && cached.isShown()) {
             return cached;
         }
-        int[] rootIds = {idControlsLayout, idControlsOverlayAlt, idOverlayWrapper};
+        // Prefer the outermost overlay wrapper first so siblings and TouchProxies cover the full player.
+        int[] rootIds = {idOverlayWrapper, idControlsOverlayAlt, idControlsLayout};
+        ViewGroup best = null;
+        int bestArea = -1;
         for (int i = 0; i < rootIds.length; i++) {
             if (rootIds[i] == 0) continue;
             View v = findBestShownById(decor, rootIds[i]);
-            if (v instanceof ViewGroup && v.getWidth() > 0 && v.getHeight() > 0) {
-                ViewGroup vg = (ViewGroup) v;
-                state.controlsRootRef = new WeakReference<>(vg);
-                reorderPreDrawListenerToEnd(state);
-                return vg;
+            if (v instanceof ViewGroup vg && vg.getWidth() > 0 && vg.getHeight() > 0) {
+                int area = vg.getWidth() * vg.getHeight();
+                if (area > bestArea) {
+                    bestArea = area;
+                    best = vg;
+                }
             }
+        }
+        if (best != null) {
+            // If a parent wrapper still represents the player overlay, ascend for full sibling reach.
+            for (int step = 0; step < 2; step++) {
+                ViewParent p = best.getParent();
+                if (!(p instanceof ViewGroup pg)) break;
+                String pName = getIdName(pg);
+                if (pName.contains("overlay") || pName.contains("controls")) {
+                    best = pg;
+                } else {
+                    break;
+                }
+            }
+            state.controlsRootRef = new WeakReference<>(best);
+            reorderPreDrawListenerToEnd(state);
+            return best;
         }
         return null;
     }
@@ -641,7 +692,12 @@ public final class YouTubeFullscreenLayoutHelper {
         }
 
         // Collapse
-        setSingleTarget(state, ElementId.COLLAPSE, findFirstShown(controlsRoot, idCollapseButton));
+        View collapse = findFirstShown(controlsRoot, idCollapseButton);
+        if (collapse == null) {
+            collapse = findByContentDescHint(controlsRoot, controlsRoot.getWidth() * 0.35f,
+                    controlsRoot.getHeight() * 0.30f, false, "collapse", "minimize");
+        }
+        setSingleTarget(state, ElementId.COLLAPSE, collapse);
 
         // Title & Channel Name
         resolveTitleAndChannel(controlsRoot, state);
@@ -651,18 +707,43 @@ public final class YouTubeFullscreenLayoutHelper {
 
         // Top-right Native Controls
         View cast = findFirstShown(controlsRoot, idAdditionalContainer, idMediaRoute, idMdxEntry, idAdsAdditionalContainer);
+        if (cast == null) {
+            cast = findByContentDescHint(controlsRoot, controlsRoot.getWidth() * 0.45f,
+                    controlsRoot.getHeight() * 0.35f, true, "cast", "play on tv");
+        }
         if (cast != null && cast.getWidth() > 0) {
             setSingleTarget(state, ElementId.CAST, cast);
         }
-        setSingleTarget(state, ElementId.AUTOPLAY, findFirstShown(controlsRoot, idAutonavToggle));
-        setSingleTarget(state, ElementId.CAPTIONS, findFirstShown(controlsRoot, idSubtitleBtn));
-        setSingleTarget(state, ElementId.SETTINGS, findFirstShown(controlsRoot, idOverflowBtn));
+        View autoplay = findFirstShown(controlsRoot, idAutonavToggle);
+        if (autoplay == null) {
+            autoplay = findByContentDescHint(controlsRoot, controlsRoot.getWidth() * 0.45f,
+                    controlsRoot.getHeight() * 0.35f, true, "autoplay");
+        }
+        setSingleTarget(state, ElementId.AUTOPLAY, autoplay);
+
+        View captions = findFirstShown(controlsRoot, idSubtitleBtn);
+        if (captions == null) {
+            captions = findByContentDescHint(controlsRoot, controlsRoot.getWidth() * 0.45f,
+                    controlsRoot.getHeight() * 0.35f, true, "caption", "subtitle");
+        }
+        setSingleTarget(state, ElementId.CAPTIONS, captions);
+
+        View settings = findFirstShown(controlsRoot, idOverflowBtn);
+        if (settings == null) {
+            settings = findByContentDescHint(controlsRoot, controlsRoot.getWidth() * 0.45f,
+                    controlsRoot.getHeight() * 0.35f, true, "more options", "settings");
+        }
+        setSingleTarget(state, ElementId.SETTINGS, settings);
 
         // Center Controls (Play/Pause + Prev/Next)
-        View btnGroup = idButtonGroupLayout != 0 ? controlsRoot.findViewById(idButtonGroupLayout) : null;
+        View btnGroup = findBestShownById(controlsRoot, idButtonGroupLayout);
         View centerSearchRoot = btnGroup != null ? btnGroup : controlsRoot;
-        setSingleTarget(state, ElementId.PLAY_PAUSE,
-                findFirstShown(centerSearchRoot, idPlayPauseTouch, idPlayPauseBtn));
+        View playPause = findFirstShown(centerSearchRoot, idPlayPauseTouch, idPlayPauseBtn);
+        if (playPause == null) {
+            playPause = findByContentDescHint(centerSearchRoot, 0f, Float.MAX_VALUE, false,
+                    "play video", "pause video", "replay video", "play", "pause");
+        }
+        setSingleTarget(state, ElementId.PLAY_PAUSE, playPause);
 
         View prev = findFirstShown(centerSearchRoot, idPrevTouch, idPrevBtn);
         View next = findFirstShown(centerSearchRoot, idNextTouch, idNextBtn);
@@ -703,6 +784,9 @@ public final class YouTubeFullscreenLayoutHelper {
         List<TextView> headingTexts = new ArrayList<>(4);
         if (heading != null) {
             collectVisibleTextViews(heading, headingTexts);
+        } else if (explicitTitle == null) {
+            // Fallback for 21.49.x: scan top-left overlay region for visible title/channel TextViews.
+            collectTopLeftHeadingTexts(controlsRoot, headingTexts);
         }
 
         if (explicitTitle != null && explicitTitle != heading) {
@@ -1720,6 +1804,148 @@ public final class YouTubeFullscreenLayoutHelper {
             }
         }
         return (topY + aboveY) / 2f;
+    }
+
+    @Nullable
+    private static View findByContentDescHint(
+            ViewGroup controlsRoot,
+            float boundX,
+            float maxY,
+            boolean rightOfBoundX,
+            String... needles
+    ) {
+        int[] rootLoc = new int[2];
+        controlsRoot.getLocationInWindow(rootLoc);
+        return findByContentDescRec(controlsRoot, rootLoc, boundX, maxY, rightOfBoundX, 0, needles);
+    }
+
+    @Nullable
+    private static View findByContentDescRec(
+            View view,
+            int[] rootLoc,
+            float boundX,
+            float maxY,
+            boolean rightOfBoundX,
+            int depth,
+            String[] needles
+    ) {
+        if (view == null || depth > 7 || view.getVisibility() != View.VISIBLE
+                || view.getWidth() <= 0 || view.getHeight() <= 0) {
+            return null;
+        }
+        if (view instanceof TouchProxyView) {
+            return null;
+        }
+        CharSequence cd = view.getContentDescription();
+        if (cd != null && cd.length() > 0 && view.isClickable()) {
+            String lower = cd.toString().toLowerCase(Locale.ROOT);
+            for (int i = 0; i < needles.length; i++) {
+                if (lower.contains(needles[i])) {
+                    int[] vLoc = new int[2];
+                    view.getLocationInWindow(vLoc);
+                    float relX = vLoc[0] - rootLoc[0] + view.getWidth() / 2f;
+                    float relY = vLoc[1] - rootLoc[1] + view.getHeight() / 2f;
+                    boolean xOk = rightOfBoundX ? (relX >= boundX) : (boundX <= 0f || relX <= boundX);
+                    if (xOk && relY <= maxY) {
+                        return view;
+                    }
+                }
+            }
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View found = findByContentDescRec(
+                        vg.getChildAt(i), rootLoc, boundX, maxY, rightOfBoundX, depth + 1, needles);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String getIdName(View v) {
+        int id = v.getId();
+        if (id == View.NO_ID) return "NO_ID";
+        try {
+            return v.getResources().getResourceEntryName(id);
+        } catch (Resources.NotFoundException ignored) {
+            return "0x" + Integer.toHexString(id);
+        }
+    }
+
+    private static String describeView(View v) {
+        return v.getClass().getSimpleName() + "(" + getIdName(v)
+                + " " + v.getLeft() + "," + v.getTop() + "-" + v.getRight() + "," + v.getBottom()
+                + " a=" + String.format(Locale.US, "%.2f", v.getAlpha()) + ")";
+    }
+
+    private static String describeResolvedSummary(ActivityLayoutState state) {
+        StringBuilder sb = new StringBuilder();
+        for (ElementId id : ElementId.values()) {
+            ElementTarget t = state.resolved.get(id);
+            int n = t != null ? t.views.size() : 0;
+            if (n > 0) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(id.code).append('=').append(n);
+            }
+        }
+        return sb.length() == 0 ? "NONE" : sb.toString();
+    }
+
+    private static String dumpCompactTree(View v, int depth, int maxDepth) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(describeView(v));
+        if (depth < maxDepth && v instanceof ViewGroup vg) {
+            int limit = Math.min(vg.getChildCount(), 12);
+            sb.append('[');
+            for (int i = 0; i < limit; i++) {
+                View c = vg.getChildAt(i);
+                if (c == null || c.getVisibility() == View.GONE || c instanceof TouchProxyView) continue;
+                if (sb.charAt(sb.length() - 1) != '[') sb.append(',');
+                sb.append(dumpCompactTree(c, depth + 1, maxDepth));
+            }
+            sb.append(']');
+        }
+        return sb.toString();
+    }
+
+    private static void collectTopLeftHeadingTexts(ViewGroup controlsRoot, List<TextView> out) {
+        int[] rootLoc = new int[2];
+        controlsRoot.getLocationInWindow(rootLoc);
+        float maxX = controlsRoot.getWidth() * 0.65f;
+        float maxY = controlsRoot.getHeight() * 0.28f;
+        collectTopLeftTextRec(controlsRoot, rootLoc, maxX, maxY, 0, out);
+    }
+
+    private static void collectTopLeftTextRec(
+            View view,
+            int[] rootLoc,
+            float maxX,
+            float maxY,
+            int depth,
+            List<TextView> out
+    ) {
+        if (view == null || depth > 7 || view.getVisibility() != View.VISIBLE
+                || view.getWidth() <= 0 || view.getHeight() <= 0) {
+            return;
+        }
+        if (view instanceof TouchProxyView) return;
+        if (view instanceof TextView tv && tv.getText() != null && tv.getText().length() > 1) {
+            int[] loc = new int[2];
+            tv.getLocationInWindow(loc);
+            float cx = loc[0] - rootLoc[0] + tv.getWidth() / 2f;
+            float cy = loc[1] - rootLoc[1] + tv.getHeight() / 2f;
+            if (cx <= maxX && cy <= maxY) {
+                out.add(tv);
+            }
+            return;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectTopLeftTextRec(vg.getChildAt(i), rootLoc, maxX, maxY, depth + 1, out);
+            }
+        }
     }
 
     private static int dpToPx(@Nullable Resources res, int dp) {
