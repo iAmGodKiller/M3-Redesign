@@ -1808,15 +1808,15 @@ public final class YouTubeFullscreenLayoutHelper {
 
     @Nullable
     private static View findByContentDescHint(
-            ViewGroup controlsRoot,
+            View searchRoot,
             float boundX,
             float maxY,
             boolean rightOfBoundX,
             String... needles
     ) {
         int[] rootLoc = new int[2];
-        controlsRoot.getLocationInWindow(rootLoc);
-        return findByContentDescRec(controlsRoot, rootLoc, boundX, maxY, rightOfBoundX, 0, needles);
+        searchRoot.getLocationInWindow(rootLoc);
+        return findByContentDescRec(searchRoot, rootLoc, boundX, maxY, rightOfBoundX, 0, needles);
     }
 
     @Nullable
