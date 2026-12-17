@@ -1,5 +1,6 @@
 package app.morphe.extension.youtube.patches.fullscreen;
 
+import android.app.Activity;
 import android.content.Context;
 
 import androidx.annotation.Nullable;
@@ -111,8 +112,41 @@ public final class YouTubeTabletActionBarHelper {
     @Nullable
     private static volatile String bundledCompactifyUri;
     private static volatile boolean bundledCompactifySearched;
+    private static volatile String lastDebugSignature = "";
 
     private YouTubeTabletActionBarHelper() {
+    }
+
+    private static void logDebugOnce(String signature, String message) {
+        if (!signature.equals(lastDebugSignature)) {
+            lastDebugSignature = signature;
+            Logger.printDebug(() -> "[TabletActionBar] " + message);
+        }
+    }
+
+    /**
+     * Hooked at index 0 of YouTube's MainActivity.onCreate(Bundle) by "Tablet video action bar layout".
+     */
+    public static void onTabletActionBarEnabled(@Nullable Activity activity) {
+        onTabletActionBarEnabled(activity, 0);
+    }
+
+    /**
+     * Hooked at index 0 of YouTube's MainActivity.onCreate(Bundle) with bitmask of matched hooks:
+     * bit 1 = FIX_VIDEO_ACTION_BAR, bit 2 = isTablet, bit 4 = getTwoRowsSection.
+     */
+    public static void onTabletActionBarEnabled(@Nullable Activity activity, int hookFlags) {
+        try {
+            Logger.printDebug(() -> "[TabletActionBar] Hooked MainActivity.onCreate enabled="
+                    + YouTubeAddonSettings.TABLET_ACTION_BAR_ENABLED.get()
+                    + " isTablet=" + Utils.isTablet()
+                    + " hookFlags=0x" + Integer.toHexString(hookFlags)
+                    + " (fixFlag=" + ((hookFlags & 1) != 0)
+                    + ", isTabletHook=" + ((hookFlags & 2) != 0)
+                    + ", twoRowsHook=" + ((hookFlags & 4) != 0) + ")");
+        } catch (Exception ex) {
+            Logger.printException(() -> "[TabletActionBar] onTabletActionBarEnabled failure", ex);
+        }
     }
 
     /**
@@ -171,6 +205,8 @@ public final class YouTubeTabletActionBarHelper {
             }
             String layoutName = layout.name();
             if (!LAYOUT_MINIMAL.equals(layoutName) && !LAYOUT_CLASSIC.equals(layoutName)) {
+                logDebugOnce("skip_layout_" + layoutName,
+                        "Skipped tablet merge for layout=" + layoutName + " (native behavior kept)");
                 return null;
             }
 
@@ -178,21 +214,27 @@ public final class YouTubeTabletActionBarHelper {
             try {
                 sectionBytes = section.toByteArray();
             } catch (RuntimeException ex) {
-                Logger.printDebug(() -> "TabletActionBar: section cannot be serialized", ex);
+                Logger.printDebug(() -> "[TabletActionBar] section cannot be serialized", ex);
                 return null;
             }
             if (sectionBytes == null || sectionBytes.length == 0) {
+                logDebugOnce("skip_empty_section", "Skipped empty section bytes for layout=" + layoutName);
                 return null;
             }
 
             byte[] slimSectionBytes = findLengthDelimitedField(sectionBytes, FIELD_SLIM_VIDEO_METADATA_SECTION);
             if (slimSectionBytes == null) {
+                logDebugOnce("skip_no_slim_" + layoutName + "_" + sectionBytes.length,
+                        "No SlimVideoMetadataSectionRenderer (" + FIELD_SLIM_VIDEO_METADATA_SECTION
+                                + ") in section bytesLen=" + sectionBytes.length
+                                + " topFields=" + describeFieldNumbers(sectionBytes));
                 return null;
             }
 
             String compactifyUri = resolveCompactifyTemplateUri();
             if (compactifyUri == null) {
-                Logger.printDebug(() -> "TabletActionBar: compactify_video_action_bar template URI unavailable; keeping native tablet rows");
+                logDebugOnce("skip_no_uri_" + layoutName,
+                        "compactify_video_action_bar template URI unavailable; keeping native tablet rows");
                 return null;
             }
 
@@ -201,8 +243,8 @@ public final class YouTubeTabletActionBarHelper {
                 return null;
             }
 
-            Logger.printDebug(() -> "TabletActionBar: merged tablet rows into " + compactifyUri
-                    + " for layout=" + layoutName);
+            logDebugOnce("merged_" + compactifyUri + "_" + layoutName,
+                    "Merged tablet rows into " + compactifyUri + " for layout=" + layoutName);
             return replaceLengthDelimitedField(sectionBytes, FIELD_SLIM_VIDEO_METADATA_SECTION, mergedSlimBytes);
         } catch (Exception ex) {
             Logger.printException(() -> "maybeConvertTabletSection failure", ex);
@@ -225,6 +267,7 @@ public final class YouTubeTabletActionBarHelper {
         byte[] actionBarSubscriptionConfigBytes = null;
         List<byte[]> actionItems = null;
 
+        StringBuilder seenElements = new StringBuilder();
         for (int i = 0; i < fields.size(); i++) {
             RawField field = fields.get(i);
             if (field.number != FIELD_TERTIARY_CONTENTS || field.wireType != WireFormat.WIRETYPE_LENGTH_DELIMITED) {
@@ -251,10 +294,17 @@ public final class YouTubeTabletActionBarHelper {
                 continue;
             }
 
+            String elementUri = extractTemplateUri(componentTypeBytes);
+            if (seenElements.length() > 0) seenElements.append(", ");
+            seenElements.append(i).append(':')
+                    .append(elementUri != null ? elementUri : "no-uri")
+                    .append('{').append(describeFieldNumbers(modelBytes)).append('}');
+
             if (findLengthDelimitedField(modelBytes, FIELD_MODEL_LOCKUP) != null) {
-                String uri = extractTemplateUri(componentTypeBytes);
-                if (uri != null && uri.contains(COMPACTIFY_TEMPLATE_PREFIX)) {
+                if (elementUri != null && elementUri.contains(COMPACTIFY_TEMPLATE_PREFIX)) {
                     // Already a single-row compactify_video_action_bar.e element.
+                    logDebugOnce("already_compactify_" + elementUri,
+                            "Section already uses " + elementUri + "; no tablet merge needed");
                     return null;
                 }
             }
@@ -270,6 +320,11 @@ public final class YouTubeTabletActionBarHelper {
                     channelViewModelBytes = vmBytes;
                     channelContextBytes = findLengthDelimitedField(compactChannelModelBytes, FIELD_CHANNEL_BAR_CONTEXT);
                     channelSubscriptionConfigBytes = findLengthDelimitedField(componentTypeBytes, FIELD_SUBSCRIPTION_CONFIG);
+                } else {
+                    logDebugOnce("bad_channel_model_" + i,
+                            "compact_channel_bar matched at idx=" + i
+                                    + " but missing vmBytes channelFields=" + describeFieldNumbers(compactChannelModelBytes)
+                                    + " holderFields=" + (holderBytes != null ? describeFieldNumbers(holderBytes) : "null"));
                 }
                 continue;
             }
@@ -285,7 +340,16 @@ public final class YouTubeTabletActionBarHelper {
                         actionBarElementBytes = elementBytes;
                         actionBarElementRendererBytes = elementRendererBytes;
                         actionBarSubscriptionConfigBytes = findLengthDelimitedField(componentTypeBytes, FIELD_SUBSCRIPTION_CONFIG);
+                    } else {
+                        logDebugOnce("empty_action_items_" + i,
+                                "video_action_bar matched at idx=" + i
+                                        + " but empty items dataFields=" + describeFieldNumbers(dataBytes));
                     }
+                } else {
+                    logDebugOnce("bad_action_model_" + i,
+                            "video_action_bar matched at idx=" + i
+                                    + " but missing data field=" + FIELD_ACTION_BAR_DATA
+                                    + " modelFields=" + describeFieldNumbers(videoActionBarModelBytes));
                 }
             }
         }
@@ -293,6 +357,12 @@ public final class YouTubeTabletActionBarHelper {
         if (channelFieldIndex < 0 || actionBarFieldIndex < 0
                 || channelViewModelBytes == null || actionItems == null
                 || actionBarElementBytes == null || actionBarElementRendererBytes == null) {
+            final String summary = seenElements.toString();
+            logDebugOnce("missing_rows_" + channelFieldIndex + "_" + actionBarFieldIndex + "_" + fields.size(),
+                    "Unable to merge tablet rows channelIdx=" + channelFieldIndex
+                            + " actionBarIdx=" + actionBarFieldIndex
+                            + " slimFieldCount=" + fields.size()
+                            + " elements=[" + summary + "]");
             return null;
         }
 
@@ -499,7 +569,11 @@ public final class YouTubeTabletActionBarHelper {
         if (uri != null) {
             return uri;
         }
-        return getBundledCompactifyUri();
+        String bundled = getBundledCompactifyUri();
+        if (bundled == null) {
+            logDebugOnce("no_bundled_uri", "No compactify_video_action_bar template found in cache or bundled assets");
+        }
+        return bundled;
     }
 
     @Nullable
@@ -601,6 +675,24 @@ public final class YouTubeTabletActionBarHelper {
         }
         bundledCompactifySearched = true;
         return bundledCompactifyUri;
+    }
+
+    private static String describeFieldNumbers(byte[] data) {
+        try {
+            List<RawField> raw = readFields(data);
+            StringBuilder sb = new StringBuilder();
+            int limit = Math.min(raw.size(), 12);
+            for (int i = 0; i < limit; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(raw.get(i).number).append(':').append(raw.get(i).wireType);
+            }
+            if (raw.size() > limit) {
+                sb.append(",+").append(raw.size() - limit);
+            }
+            return sb.toString();
+        } catch (IOException ex) {
+            return "parse-err";
+        }
     }
 
     // -------------------------------------------------------------------------

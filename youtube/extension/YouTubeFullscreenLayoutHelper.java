@@ -78,6 +78,8 @@ public final class YouTubeFullscreenLayoutHelper {
     private static int idControlsLayout;
     private static int idControlsOverlayAlt;
     private static int idOverlayWrapper;
+    private static int idPlayerOverlays;
+    private static int idControlsOverlayAlt2;
     private static int idButtonGroupLayout;
     private static int idCollapseButton;
     private static int idVideoHeading;
@@ -386,6 +388,8 @@ public final class YouTubeFullscreenLayoutHelper {
             idControlsLayout = res.getIdentifier("controls_layout", "id", pkg);
             idControlsOverlayAlt = res.getIdentifier("youtube_controls_overlay", "id", pkg);
             idOverlayWrapper = res.getIdentifier("inset_controls_overlay_wrapper", "id", pkg);
+            idPlayerOverlays = res.getIdentifier("player_overlays", "id", pkg);
+            idControlsOverlayAlt2 = res.getIdentifier("controls_overlay", "id", pkg);
             idButtonGroupLayout = res.getIdentifier("controls_button_group_layout", "id", pkg);
             idCollapseButton = res.getIdentifier("player_collapse_button", "id", pkg);
             idVideoHeading = res.getIdentifier("player_video_heading", "id", pkg);
@@ -423,6 +427,16 @@ public final class YouTubeFullscreenLayoutHelper {
             idTimeBarAlt = res.getIdentifier("time_bar_view", "id", pkg);
             idScrubBar = res.getIdentifier("time_bar_scrub_bar", "id", pkg);
             idsResolved = true;
+            Logger.printDebug(() -> "[FullscreenLayout] Resolved IDs pkg=" + pkg
+                    + " controlsLayout=0x" + Integer.toHexString(idControlsLayout)
+                    + " overlayAlt=0x" + Integer.toHexString(idControlsOverlayAlt)
+                    + " overlayWrapper=0x" + Integer.toHexString(idOverlayWrapper)
+                    + " playerOverlays=0x" + Integer.toHexString(idPlayerOverlays)
+                    + " playPauseTouch=0x" + Integer.toHexString(idPlayPauseTouch)
+                    + " playPauseBtn=0x" + Integer.toHexString(idPlayPauseBtn)
+                    + " fsBtn=0x" + Integer.toHexString(idFullscreenBtn)
+                    + " timeBar=0x" + Integer.toHexString(idTimeBar)
+                    + " quickActions=0x" + Integer.toHexString(idQuickActionsContainer));
         }
     }
 
@@ -531,8 +545,10 @@ public final class YouTubeFullscreenLayoutHelper {
         ViewGroup controlsRoot = resolveControlsRoot(decor, state);
         if (controlsRoot == null || !controlsRoot.isShown()
                 || controlsRoot.getWidth() <= 0 || controlsRoot.getHeight() <= 0) {
-            logDebugOnce("skip_no_root", "No controlsRoot found in decor="
-                    + decor.getWidth() + "x" + decor.getHeight());
+            logDebugOnce("skip_no_root_" + decor.getWidth() + "x" + decor.getHeight(),
+                    "No controlsRoot found in decor="
+                            + decor.getWidth() + "x" + decor.getHeight()
+                            + " tree=" + dumpCompactTree(decor, 0, 2));
             restoreModifiedViews(state);
             state.controlsWereShown = false;
             return;
@@ -628,7 +644,13 @@ public final class YouTubeFullscreenLayoutHelper {
             return cached;
         }
         // Prefer the outermost overlay wrapper first so siblings and TouchProxies cover the full player.
-        int[] rootIds = {idOverlayWrapper, idControlsOverlayAlt, idControlsLayout};
+        int[] rootIds = {
+                idOverlayWrapper,
+                idControlsOverlayAlt,
+                idControlsLayout,
+                idPlayerOverlays,
+                idControlsOverlayAlt2
+        };
         ViewGroup best = null;
         int bestArea = -1;
         for (int i = 0; i < rootIds.length; i++) {
@@ -641,6 +663,9 @@ public final class YouTubeFullscreenLayoutHelper {
                     best = vg;
                 }
             }
+        }
+        if (best == null) {
+            best = resolveStructuralControlsRoot(decor);
         }
         if (best != null) {
             // If a parent wrapper still represents the player overlay, ascend for full sibling reach.
@@ -657,6 +682,48 @@ public final class YouTubeFullscreenLayoutHelper {
             state.controlsRootRef = new WeakReference<>(best);
             reorderPreDrawListenerToEnd(state);
             return best;
+        }
+        return null;
+    }
+
+    @Nullable
+    private static ViewGroup resolveStructuralControlsRoot(View decor) {
+        int dw = decor.getWidth();
+        int dh = decor.getHeight();
+        if (dw <= 0 || dh <= 0) {
+            return null;
+        }
+        View anchor = findFirstShown(decor,
+                idPlayPauseTouch, idPlayPauseBtn, idFullscreenBtn,
+                idTimeBar, idTimeBarAlt, idOverflowBtn, idButtonGroupLayout);
+        if (anchor == null) {
+            anchor = findByClassPrefix(decor, "app.morphe.extension.youtube.videoplayer.PlayerTopButtons", 0, 16);
+        }
+        if (anchor == null) {
+            anchor = findByContentDescWithDepth(decor, 0f, Float.MAX_VALUE, false, 16,
+                    "exit fullscreen", "pause video", "play video");
+        }
+        if (anchor == null) {
+            return null;
+        }
+        int minW = Math.round(dw * FULLSCREEN_WIDTH_THRESHOLD);
+        int minH = Math.round(dh * FULLSCREEN_HEIGHT_THRESHOLD);
+        View cur = anchor;
+        for (int hop = 0; hop < 8; hop++) {
+            ViewParent p = cur.getParent();
+            if (!(p instanceof ViewGroup parent)) {
+                break;
+            }
+            if (parent == decor || parent.getId() == android.R.id.content) {
+                break;
+            }
+            if (parent.getWidth() >= minW && parent.getHeight() >= minH) {
+                logDebugOnce("structural_root_" + getIdName(parent),
+                        "Resolved structural controlsRoot=" + describeView(parent)
+                                + " from anchor=" + describeView(anchor));
+                return parent;
+            }
+            cur = parent;
         }
         return null;
     }
@@ -769,6 +836,10 @@ public final class YouTubeFullscreenLayoutHelper {
 
         // Fullscreen & Morphe Bottom Overlay Buttons
         View fsBtn = findFirstShown(controlsRoot, idFullscreenBtn);
+        if (fsBtn == null) {
+            fsBtn = findByContentDescHint(controlsRoot, controlsRoot.getWidth() * 0.45f,
+                    controlsRoot.getHeight(), true, "exit fullscreen", "full screen", "fullscreen");
+        }
         setSingleTarget(state, ElementId.FULLSCREEN, fsBtn);
         resolveMorpheBottomButtons(fsBtn, state);
 
@@ -974,18 +1045,18 @@ public final class YouTubeFullscreenLayoutHelper {
 
     @Nullable
     private static View findMorpheTopRow(ViewGroup controlsRoot) {
-        return findByClassPrefix(controlsRoot, "app.morphe.extension.youtube.videoplayer.PlayerTopButtons", 0);
+        return findByClassPrefix(controlsRoot, "app.morphe.extension.youtube.videoplayer.PlayerTopButtons", 0, 5);
     }
 
     @Nullable
-    private static View findByClassPrefix(View view, String prefix, int depth) {
-        if (view == null || depth > 5) return null;
+    private static View findByClassPrefix(View view, String prefix, int depth, int maxDepth) {
+        if (view == null || depth > maxDepth) return null;
         if (view.getClass().getName().startsWith(prefix) && view.getVisibility() == View.VISIBLE) {
             return view;
         }
         if (view instanceof ViewGroup vg) {
             for (int i = 0; i < vg.getChildCount(); i++) {
-                View found = findByClassPrefix(vg.getChildAt(i), prefix, depth + 1);
+                View found = findByClassPrefix(vg.getChildAt(i), prefix, depth + 1, maxDepth);
                 if (found != null) return found;
             }
         }
@@ -1588,7 +1659,22 @@ public final class YouTubeFullscreenLayoutHelper {
             );
             proxy.layout(left, top, left + w, top + h);
         }
-        proxy.bringToFront();
+        if (needsBringToFront(controlsRoot, proxy)) {
+            proxy.bringToFront();
+        }
+    }
+
+    private static boolean needsBringToFront(ViewGroup controlsRoot, View proxy) {
+        for (int i = controlsRoot.getChildCount() - 1; i >= 0; i--) {
+            View child = controlsRoot.getChildAt(i);
+            if (child == proxy) {
+                return false;
+            }
+            if (!(child instanceof TouchProxyView)) {
+                return true;
+            }
+        }
+        return true;
     }
 
     private static void hideUnusedProxies(ActivityLayoutState state, int fromIndex) {
@@ -1814,9 +1900,21 @@ public final class YouTubeFullscreenLayoutHelper {
             boolean rightOfBoundX,
             String... needles
     ) {
+        return findByContentDescWithDepth(searchRoot, boundX, maxY, rightOfBoundX, 7, needles);
+    }
+
+    @Nullable
+    private static View findByContentDescWithDepth(
+            View searchRoot,
+            float boundX,
+            float maxY,
+            boolean rightOfBoundX,
+            int maxDepth,
+            String... needles
+    ) {
         int[] rootLoc = new int[2];
         searchRoot.getLocationInWindow(rootLoc);
-        return findByContentDescRec(searchRoot, rootLoc, boundX, maxY, rightOfBoundX, 0, needles);
+        return findByContentDescRec(searchRoot, rootLoc, boundX, maxY, rightOfBoundX, 0, maxDepth, needles);
     }
 
     @Nullable
@@ -1827,9 +1925,10 @@ public final class YouTubeFullscreenLayoutHelper {
             float maxY,
             boolean rightOfBoundX,
             int depth,
+            int maxDepth,
             String[] needles
     ) {
-        if (view == null || depth > 7 || view.getVisibility() != View.VISIBLE
+        if (view == null || depth > maxDepth || view.getVisibility() != View.VISIBLE
                 || view.getWidth() <= 0 || view.getHeight() <= 0) {
             return null;
         }
@@ -1837,17 +1936,25 @@ public final class YouTubeFullscreenLayoutHelper {
             return null;
         }
         CharSequence cd = view.getContentDescription();
-        if (cd != null && cd.length() > 0 && view.isClickable()) {
-            String lower = cd.toString().toLowerCase(Locale.ROOT);
-            for (int i = 0; i < needles.length; i++) {
-                if (lower.contains(needles[i])) {
-                    int[] vLoc = new int[2];
-                    view.getLocationInWindow(vLoc);
-                    float relX = vLoc[0] - rootLoc[0] + view.getWidth() / 2f;
-                    float relY = vLoc[1] - rootLoc[1] + view.getHeight() / 2f;
-                    boolean xOk = rightOfBoundX ? (relX >= boundX) : (boundX <= 0f || relX <= boundX);
-                    if (xOk && relY <= maxY) {
-                        return view;
+        if (cd != null && cd.length() > 0) {
+            View clickableTarget = null;
+            if (view.isClickable()) {
+                clickableTarget = view;
+            } else if (view.getParent() instanceof View vp && vp.isClickable()) {
+                clickableTarget = vp;
+            }
+            if (clickableTarget != null) {
+                String lower = cd.toString().toLowerCase(Locale.ROOT);
+                for (int i = 0; i < needles.length; i++) {
+                    if (lower.contains(needles[i])) {
+                        int[] vLoc = new int[2];
+                        clickableTarget.getLocationInWindow(vLoc);
+                        float relX = vLoc[0] - rootLoc[0] + clickableTarget.getWidth() / 2f;
+                        float relY = vLoc[1] - rootLoc[1] + clickableTarget.getHeight() / 2f;
+                        boolean xOk = rightOfBoundX ? (relX >= boundX) : (boundX <= 0f || relX <= boundX);
+                        if (xOk && relY <= maxY) {
+                            return clickableTarget;
+                        }
                     }
                 }
             }
@@ -1855,7 +1962,7 @@ public final class YouTubeFullscreenLayoutHelper {
         if (view instanceof ViewGroup vg) {
             for (int i = 0; i < vg.getChildCount(); i++) {
                 View found = findByContentDescRec(
-                        vg.getChildAt(i), rootLoc, boundX, maxY, rightOfBoundX, depth + 1, needles);
+                        vg.getChildAt(i), rootLoc, boundX, maxY, rightOfBoundX, depth + 1, maxDepth, needles);
                 if (found != null) {
                     return found;
                 }
