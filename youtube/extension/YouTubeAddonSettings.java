@@ -10,6 +10,7 @@ import android.preference.PreferenceScreen;
 
 import androidx.annotation.Nullable;
 
+import java.lang.ref.WeakReference;
 import java.util.Locale;
 
 import app.morphe.extension.shared.Logger;
@@ -55,6 +56,7 @@ public final class YouTubeAddonSettings {
 
     private static boolean seekBarsRegistered;
     private static boolean prefListenerRegistered;
+    private static WeakReference<PreferenceFragment> initializingFragmentRef = new WeakReference<>(null);
 
     private YouTubeAddonSettings() {
     }
@@ -334,6 +336,7 @@ public final class YouTubeAddonSettings {
     public static void onPreferenceFragmentInitialize(@Nullable PreferenceFragment fragment) {
         try {
             ensureRegisteredAndListening();
+            initializingFragmentRef = new WeakReference<>(fragment);
             if (fragment == null) {
                 return;
             }
@@ -353,6 +356,16 @@ public final class YouTubeAddonSettings {
         } catch (Exception ex) {
             Logger.printException(() -> "onPreferenceFragmentInitialize failure", ex);
         }
+    }
+
+    /**
+     * Zero-arg entry point hooked before sortPreferenceGroups() so bytecode verification never
+     * depends on R8-reused p0 registers.
+     */
+    public static void onPreferenceFragmentInflated() {
+        PreferenceFragment fragment = initializingFragmentRef.get();
+        initializingFragmentRef = new WeakReference<>(null);
+        onPreferenceFragmentInflated(fragment);
     }
 
     /**

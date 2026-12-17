@@ -10,6 +10,7 @@ import app.morphe.patcher.patch.Compatibility
 import app.morphe.patcher.patch.resourceFile
 import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.string
+import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
 import app.morphe.patcher.util.getReference
 import app.morphe.patcher.xml.XmlElement
 import app.morphe.patches.youtube.shared.Constants.COMPATIBILITY_YOUTUBE
@@ -309,10 +310,12 @@ internal fun hookYouTubePreferenceFragmentIfNeeded() {
             if (withSortInflatedHook && match.instructionMatches.isNotEmpty()) {
                 val sortIndex = match.instructionMatches.first().index
                 // Insert higher index first so index 0 does not shift sortIndex.
-                addInstruction(
+                // Use zero-arg call at sortIndex because R8/D8 can overwrite p0 (e.g. with Resources)
+                // before sortPreferenceGroups(), which fails ART bytecode verification if p0 is passed.
+                addInstructionsAtControlFlowLabel(
                     sortIndex,
-                    "invoke-static/range { p0 .. p0 }, " +
-                        "$YOUTUBE_ADDON_SETTINGS_CLASS->onPreferenceFragmentInflated(Landroid/preference/PreferenceFragment;)V"
+                    "invoke-static { }, " +
+                        "$YOUTUBE_ADDON_SETTINGS_CLASS->onPreferenceFragmentInflated()V"
                 )
             }
             addInstruction(
