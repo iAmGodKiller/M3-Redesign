@@ -166,10 +166,18 @@ public final class YouTubeFullscreenLayoutHelper {
 
     private static final class ElementTarget {
         final List<View> views = new ArrayList<>(4);
-        final int[] origBaseLeft = new int[4];
-        final int[] origBaseTop = new int[4];
+        int[] origBaseLeft = new int[8];
+        int[] origBaseTop = new int[8];
         int groupW;
         int groupH;
+
+        void ensureCapacity(int needed) {
+            if (needed > origBaseLeft.length) {
+                int newCap = Math.max(8, needed);
+                origBaseLeft = new int[newCap];
+                origBaseTop = new int[newCap];
+            }
+        }
 
         void reset() {
             views.clear();
@@ -234,6 +242,7 @@ public final class YouTubeFullscreenLayoutHelper {
     public static void onFullscreenLayoutEnabled(@Nullable Activity activity) {
         try {
             patchIncluded = true;
+            YouTubeAddonSettings.ensureRegisteredAndListening();
             if (activity == null) {
                 return;
             }
@@ -1117,7 +1126,11 @@ public final class YouTubeFullscreenLayoutHelper {
         int leftBound = safeInsets.left + sidePadPx;
         int rightBound = cw - safeInsets.right - sidePadPx;
 
-        View seekbar = findSeekbarView(controlsRoot, cw, ch, res);
+        state.activeProxyCount = 0;
+        int[] rootLoc = new int[2];
+        controlsRoot.getLocationInWindow(rootLoc);
+
+        View seekbar = findSeekbarView(controlsRoot, cw, ch, rootLoc, res);
         float topCenterY = resolveTopBandCenterY(state, safeInsets.top, res);
         float aboveCenterY = resolveAboveSeekbarCenterY(state, seekbar, ch, res);
         float bottomCenterY = resolveBottomBandCenterY(state, seekbar, safeInsets.bottom, ch, res);
@@ -1125,10 +1138,6 @@ public final class YouTubeFullscreenLayoutHelper {
 
         boolean hideChannelShortcut = YouTubeAddonSettings.FULLSCREEN_LAYOUT_HIDE_CHANNEL.get();
         boolean compactBars = YouTubeAddonSettings.FULLSCREEN_LAYOUT_COMPACT_BAR_ICONS.get();
-
-        state.activeProxyCount = 0;
-        int[] rootLoc = new int[2];
-        controlsRoot.getLocationInWindow(rootLoc);
 
         // Compute base root-relative positions + unscaled bounds for every resolved target.
         for (ElementId id : ElementId.values()) {
@@ -1412,12 +1421,16 @@ public final class YouTubeFullscreenLayoutHelper {
             int[] rootLoc,
             Resources res
     ) {
-        if (target.views.isEmpty()) return;
+        final int count = Math.min(
+                target.views.size(),
+                Math.min(target.origBaseLeft.length, target.origBaseTop.length)
+        );
+        if (count == 0) return;
 
         int minLeft = Integer.MAX_VALUE;
         int minTop = Integer.MAX_VALUE;
         int maxBottom = Integer.MIN_VALUE;
-        for (int i = 0; i < target.views.size(); i++) {
+        for (int i = 0; i < count; i++) {
             minLeft = Math.min(minLeft, target.origBaseLeft[i]);
             minTop = Math.min(minTop, target.origBaseTop[i]);
             maxBottom = Math.max(maxBottom, target.origBaseTop[i] + target.views.get(i).getHeight());
@@ -1432,7 +1445,7 @@ public final class YouTubeFullscreenLayoutHelper {
 
         int minTouchPx = dpToPx(res, MIN_TOUCH_PROXY_DP);
 
-        for (int i = 0; i < target.views.size(); i++) {
+        for (int i = 0; i < count; i++) {
             View v = target.views.get(i);
             saveViewStateIfNeeded(state, v);
             ensureAncestorsUnclipped(controlsRoot, v, state);
@@ -1446,7 +1459,7 @@ public final class YouTubeFullscreenLayoutHelper {
             if (v.getScaleY() != scale) v.setScaleY(scale);
 
             float vShiftX = groupShiftX;
-            if (target.views.size() > 1 && scale != 1.0f) {
+            if (count > 1 && scale != 1.0f) {
                 float vw = v.getWidth();
                 float relCenter = (target.origBaseLeft[i] + vw / 2f) - groupOrigCenterX;
                 vShiftX += relCenter * (scale - 1.0f);
@@ -1522,7 +1535,9 @@ public final class YouTubeFullscreenLayoutHelper {
         int maxB = Integer.MIN_VALUE;
         int[] vLoc = new int[2];
 
-        for (int i = 0; i < target.views.size() && i < 4; i++) {
+        final int n = target.views.size();
+        target.ensureCapacity(n);
+        for (int i = 0; i < n; i++) {
             View v = target.views.get(i);
             if (v == null || !v.isAttachedToWindow()) continue;
             v.getLocationInWindow(vLoc);
@@ -1774,25 +1789,48 @@ public final class YouTubeFullscreenLayoutHelper {
     }
 
     @Nullable
-    private static View findSeekbarView(ViewGroup controlsRoot, int cw, int ch, Resources res) {
+    private static View findSeekbarView(
+            ViewGroup controlsRoot,
+            int cw,
+            int ch,
+            int[] rootLoc,
+            Resources res
+    ) {
         View v = findFirstShown(controlsRoot, idTimeBar, idTimeBarAlt, idScrubBar);
         if (v != null && v.getWidth() >= cw * 0.45f) {
             return v;
         }
-        // Fallback: wide short bar in lower half of controlsRoot.
-        int maxBarH = dpToPx(res, 48);
-        return findWideBarRecursive(controlsRoot, cw * 0.55f, maxBarH, ch * 0.45f, 0);
+        // Fallback: wide short bar in lower half of controlsRoot, checked via window-relative Y
+        // because seekbars wrapped in a bottom sub-container often report local getTop() == 0.
+        int maxBarH = dpToPx(res, 56);
+        View found = findWideBarRecursive(controlsRoot, cw * 0.55f, maxBarH, ch * 0.45f, rootLoc, new int[2], 0);
+        if (found == null) {
+            logDebugOnce("seekbar_missing_" + cw + "x" + ch,
+                    "Seekbar view not found in " + cw + "x" + ch + "; using static band fallback");
+        }
+        return found;
     }
 
     @Nullable
-    private static View findWideBarRecursive(View view, float minW, int maxH, float minTop, int depth) {
-        if (view == null || depth > 5 || view.getVisibility() != View.VISIBLE) return null;
-        if (view.getWidth() >= minW && view.getHeight() > 0 && view.getHeight() <= maxH && view.getTop() >= minTop) {
-            return view;
+    private static View findWideBarRecursive(
+            View view,
+            float minW,
+            int maxH,
+            float minRelTop,
+            int[] rootLoc,
+            int[] vLoc,
+            int depth
+    ) {
+        if (view == null || depth > 14 || view.getVisibility() != View.VISIBLE) return null;
+        if (view.getWidth() >= minW && view.getHeight() > 0 && view.getHeight() <= maxH) {
+            view.getLocationInWindow(vLoc);
+            if ((vLoc[1] - rootLoc[1]) >= minRelTop) {
+                return view;
+            }
         }
         if (view instanceof ViewGroup vg) {
             for (int i = 0; i < vg.getChildCount(); i++) {
-                View found = findWideBarRecursive(vg.getChildAt(i), minW, maxH, minTop, depth + 1);
+                View found = findWideBarRecursive(vg.getChildAt(i), minW, maxH, minRelTop, rootLoc, vLoc, depth + 1);
                 if (found != null) return found;
             }
         }

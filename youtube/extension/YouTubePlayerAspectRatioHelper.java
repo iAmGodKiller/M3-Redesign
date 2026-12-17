@@ -44,11 +44,13 @@ public final class YouTubePlayerAspectRatioHelper {
     private static final int MAX_TREE_DEPTH = 14;
     private static final int MIN_PLAYER_HEIGHT_DP = 120;
     private static final int MIN_BELOW_PANEL_HEIGHT_DP = 100;
-    private static final int MAX_MINIPLAYER_TOP_MARGIN_DP = 72;
+    private static final int MAX_INLINE_TOP_OFFSET_DP = 16;
+    private static final int MAX_SLIDE_TRANSLATION_DP = 4;
     private static final int SIBLING_ADJACENCY_TOLERANCE_DP = 14;
     private static final int SIDE_EDGE_MARGIN_DP = 40;
 
     private static final float ASPECT_16_9 = 16.0f / 9.0f;
+    private static final float MAX_INLINE_SCREEN_HEIGHT_RATIO = 0.72f;
     private static final float MIN_VALID_RATIO = 0.75f;
     private static final float MAX_VALID_RATIO = 2.75f;
     private static final float MAX_WIDE_RATIO_CAP = 2.85f;
@@ -56,6 +58,7 @@ public final class YouTubePlayerAspectRatioHelper {
 
     private static final String[] WATCH_ROOT_NAMES = {
             "next_gen_watch_layout",
+            "next_gen_watch_layout_no_player_fragment_container",
             "next_gen_watch_container",
             "watch_while_layout"
     };
@@ -135,6 +138,7 @@ public final class YouTubePlayerAspectRatioHelper {
     public static void onPlayerAspectRatioEnabled(@Nullable Activity activity) {
         try {
             patchIncluded = true;
+            YouTubeAddonSettings.ensureRegisteredAndListening();
             if (activity == null) {
                 return;
             }
@@ -536,11 +540,21 @@ public final class YouTubePlayerAspectRatioHelper {
                 && pTop == state.lastAppliedPlayerTop;
         boolean belowAlreadyAligned = true;
         int[] panelLoc = new int[2];
+        int[] parentLoc = new int[2];
         for (int i = 0; i < belowPanels.size(); i++) {
-            belowPanels.get(i).getLocationInWindow(panelLoc);
+            View panel = belowPanels.get(i);
+            panel.getLocationInWindow(panelLoc);
             if (Math.abs(panelLoc[1] - desiredPlayerWinBottom) > DELTA_EPSILON_PX) {
                 belowAlreadyAligned = false;
                 break;
+            }
+            if (isTranslationPositionedPanel(panel, tolPx, minPanelH)) {
+                int desiredPanelH = resolveDesiredBelowPanelHeight(
+                        panel, watchRoot, decor.getHeight(), desiredPlayerWinBottom, minPanelH, parentLoc);
+                if (desiredPanelH >= minPanelH && Math.abs(panel.getHeight() - desiredPanelH) > DELTA_EPSILON_PX) {
+                    belowAlreadyAligned = false;
+                    break;
+                }
             }
         }
         if (playerAlreadyAligned && belowAlreadyAligned) {
@@ -564,12 +578,23 @@ public final class YouTubePlayerAspectRatioHelper {
                 state.adjustedBelowPanels.add(new WeakReference<>(panel));
                 panel.getLocationInWindow(panelLoc);
                 int shiftY = desiredPlayerWinBottom - panelLoc[1];
-                if (Math.abs(shiftY) <= DELTA_EPSILON_PX) {
+                boolean needsShift = Math.abs(shiftY) > DELTA_EPSILON_PX;
+                if (isTranslationPositionedPanel(panel, tolPx, minPanelH)) {
+                    // Panel is translationY-positioned by NextGenWatchLayout: adjust BOTH translationY
+                    // and its laid-out height so it fills flush to the bottom edge without a blank gap.
+                    if (needsShift) {
+                        panel.setTranslationY(panel.getTranslationY() + shiftY);
+                    }
+                    int desiredPanelH = resolveDesiredBelowPanelHeight(
+                            panel, watchRoot, decor.getHeight(), desiredPlayerWinBottom, minPanelH, parentLoc);
+                    int sWidth = panel.getWidth();
+                    if (sWidth > 0 && desiredPanelH >= minPanelH
+                            && Math.abs(panel.getHeight() - desiredPanelH) > DELTA_EPSILON_PX) {
+                        resizePanelBounds(panel, sWidth, panel.getLeft(), panel.getTop(), panel.getRight(),
+                                panel.getTop() + desiredPanelH);
+                    }
+                } else if (!needsShift) {
                     continue;
-                }
-                if (panel.getTop() < tolPx && Math.abs(panel.getTranslationY()) > minPanelH * 0.25f) {
-                    // Panel is translationY-positioned by NextGenWatchLayout.
-                    panel.setTranslationY(panel.getTranslationY() + shiftY);
                 } else if (panel.getParent() == watchRoot) {
                     int sLeft = panel.getLeft();
                     int sRight = panel.getRight();
@@ -578,12 +603,7 @@ public final class YouTubePlayerAspectRatioHelper {
                     int targetTop = panel.getTop() + shiftY;
                     int newPanelH = Math.max(0, sBottom - targetTop);
                     if (sWidth > 0 && newPanelH > 0) {
-                        forceLayoutRecursive(panel, 0);
-                        panel.measure(
-                                View.MeasureSpec.makeMeasureSpec(sWidth, View.MeasureSpec.EXACTLY),
-                                View.MeasureSpec.makeMeasureSpec(newPanelH, View.MeasureSpec.EXACTLY)
-                        );
-                        panel.layout(sLeft, targetTop, sRight, sBottom);
+                        resizePanelBounds(panel, sWidth, sLeft, targetTop, sRight, sBottom);
                     }
                 } else {
                     panel.setTranslationY(panel.getTranslationY() + shiftY);
@@ -597,9 +617,38 @@ public final class YouTubePlayerAspectRatioHelper {
         }
     }
 
+    private static boolean isTranslationPositionedPanel(View panel, int tolPx, int minPanelH) {
+        return panel.getTop() < tolPx && Math.abs(panel.getTranslationY()) > minPanelH * 0.25f;
+    }
+
+    private static int resolveDesiredBelowPanelHeight(
+            View panel,
+            ViewGroup watchRoot,
+            int decorHeight,
+            int desiredPlayerWinBottom,
+            int minPanelH,
+            int[] parentLoc
+    ) {
+        View container = panel.getParent() instanceof View parentView ? parentView : watchRoot;
+        container.getLocationInWindow(parentLoc);
+        int containerWinBottom = Math.min(decorHeight, parentLoc[1] + container.getHeight());
+        int desired = containerWinBottom - desiredPlayerWinBottom;
+        return desired >= minPanelH ? desired : -1;
+    }
+
+    private static void resizePanelBounds(View panel, int width, int left, int top, int right, int bottom) {
+        int height = Math.max(1, bottom - top);
+        forceLayoutRecursive(panel, 0);
+        panel.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+        );
+        panel.layout(left, top, right, top + height);
+    }
+
     private static void forceLayoutRecursive(View v, int depth) {
         v.forceLayout();
-        if (depth >= 5 || !(v instanceof ViewGroup vg)) {
+        if (depth >= 10 || !(v instanceof ViewGroup vg)) {
             return;
         }
         for (int i = 0; i < vg.getChildCount(); i++) {
@@ -613,8 +662,14 @@ public final class YouTubePlayerAspectRatioHelper {
     private static void restoreBelowPanelTranslations(ActivityAspectState state) {
         for (int i = 0; i < state.adjustedBelowPanels.size(); i++) {
             View p = state.adjustedBelowPanels.get(i).get();
-            if (p != null && p.getTranslationY() != 0f) {
-                p.setTranslationY(0f);
+            if (p != null) {
+                if (p.getTranslationY() != 0f) {
+                    p.setTranslationY(0f);
+                }
+                if (p.isAttachedToWindow()) {
+                    forceLayoutRecursive(p, 0);
+                    p.requestLayout();
+                }
             }
         }
     }
@@ -676,9 +731,11 @@ public final class YouTubePlayerAspectRatioHelper {
             return false;
         }
 
-        if (ph >= decor.getHeight() * 0.80f) {
+        if (ph >= decor.getHeight() * MAX_INLINE_SCREEN_HEIGHT_RATIO
+                || (decor.getHeight() > decor.getWidth() && ph > pw * 1.15f)) {
             logDebugOnce("reject_fullscreen_h_" + ph + "_" + decor.getHeight(),
-                    "Rejected playerChild height >= 80% decor: ph=" + ph + " decorH=" + decor.getHeight()
+                    "Rejected playerChild height for inline mode: ph=" + ph + " pw=" + pw
+                            + " decorH=" + decor.getHeight()
                             + " player=" + describeView(playerChild) + " watchRoot=" + describeView(watchRoot));
             return false;
         }
@@ -698,15 +755,24 @@ public final class YouTubePlayerAspectRatioHelper {
                             + " player=" + describeView(playerChild));
             return false;
         }
+        int maxSlidePx = dpToPx(res, MAX_SLIDE_TRANSLATION_DP);
+        if (Math.abs(watchRoot.getTranslationY()) > maxSlidePx
+                || Math.abs(playerChild.getTranslationY()) > maxSlidePx) {
+            logDebugOnce("reject_slide_ty_" + Math.round(watchRoot.getTranslationY())
+                            + "_" + Math.round(playerChild.getTranslationY()),
+                    "Rejected sliding watch transition: rootTy=" + watchRoot.getTranslationY()
+                            + " playerTy=" + playerChild.getTranslationY());
+            return false;
+        }
         int topInset = decor.getRootWindowInsets() != null
                 ? decor.getRootWindowInsets().getSystemWindowInsetTop()
                 : 0;
         int[] pLoc = new int[2];
         playerChild.getLocationInWindow(pLoc);
-        int maxTop = topInset + dpToPx(res, MAX_MINIPLAYER_TOP_MARGIN_DP);
+        int maxTop = topInset + dpToPx(res, MAX_INLINE_TOP_OFFSET_DP);
         if (pLoc[1] > maxTop) {
             logDebugOnce("reject_miniplayer_y_" + pLoc[1] + "_" + maxTop,
-                    "Rejected miniplayer top: y=" + pLoc[1] + " maxTop=" + maxTop
+                    "Rejected miniplayer/sliding top: y=" + pLoc[1] + " maxTop=" + maxTop
                             + " topInset=" + topInset + " player=" + describeView(playerChild));
             return false;
         }
@@ -922,7 +988,7 @@ public final class YouTubePlayerAspectRatioHelper {
         ViewGroup watchRoot = resolveWatchRoot(decor, state);
         if (watchRoot != null && watchRoot.isShown() && watchRoot.getWidth() > 0 && watchRoot.getHeight() > 0) {
             View playerChild = resolveDirectPlayerChild(watchRoot, state);
-            if (playerChild != null && playerChild.getHeight() < decor.getHeight() * 0.80f) {
+            if (playerChild != null && playerChild.getHeight() < decor.getHeight() * MAX_INLINE_SCREEN_HEIGHT_RATIO) {
                 updateResolvedWatchPair(state, watchRoot, playerChild);
                 return true;
             }

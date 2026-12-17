@@ -153,6 +153,7 @@ final class YouTubeNavIconShadowHelper {
     }
 
     static void onNavigationTabLoaded(@Nullable final View tabView) {
+        YouTubeAddonSettings.ensureRegisteredAndListening();
         if (!YouTubeFullscreenFilter.navIconShadowEnabled || tabView == null) {
             return;
         }
@@ -182,6 +183,7 @@ final class YouTubeNavIconShadowHelper {
     }
 
     static void onPivotTabSelected(@Nullable final View tabView) {
+        YouTubeAddonSettings.ensureRegisteredAndListening();
         if (!YouTubeFullscreenFilter.navIconShadowEnabled || tabView == null) {
             return;
         }
@@ -239,7 +241,18 @@ final class YouTubeNavIconShadowHelper {
                 return;
             }
             if (v instanceof ViewGroup || (v instanceof ImageView && !(((ImageView) v).getDrawable() instanceof OutlineShadowDrawable))) {
-                applyShadowToTabTree(v);
+                // Defer wrapper swaps out of onLayoutChange so setImageDrawable never mutates
+                // the view hierarchy synchronously mid-layout pass.
+                v.post(() -> {
+                    try {
+                        View cur = ref.get();
+                        if (cur != null && cur.isAttachedToWindow() && isActive()) {
+                            applyShadowToTabTree(cur);
+                        }
+                    } catch (Throwable ex) {
+                        Logger.printException(() -> "NavIconShadow deferred layout sync failure", ex);
+                    }
+                });
             }
         });
     }
@@ -926,40 +939,44 @@ final class YouTubeNavIconShadowHelper {
                 inner.draw(canvas);
                 return;
             }
-            Rect bounds = getBounds();
-            final int w = bounds.width();
-            final int h = bounds.height();
-            if (w <= 0 || h <= 0) {
-                inner.draw(canvas);
-                return;
-            }
+            try {
+                Rect bounds = getBounds();
+                final int w = bounds.width();
+                final int h = bounds.height();
+                if (w <= 0 || h <= 0) {
+                    inner.draw(canvas);
+                    return;
+                }
 
-            ImageView host = hostRef != null ? hostRef.get() : null;
-            Context ctx = host != null ? host.getContext() : null;
-            Resources res = host != null ? host.getResources() : null;
-            final boolean darkMode = isDarkUiMode(ctx);
-            final int rev = settingsRevision;
-            final int stateHash = Arrays.hashCode(getState());
-            Drawable currentFrame = inner.getCurrent();
-            final int currentId = System.identityHashCode(currentFrame);
-            final boolean animating = (inner instanceof Animatable && ((Animatable) inner).isRunning())
-                    || (currentFrame instanceof Animatable && ((Animatable) currentFrame).isRunning());
+                ImageView host = hostRef != null ? hostRef.get() : null;
+                Context ctx = host != null ? host.getContext() : null;
+                Resources res = host != null ? host.getResources() : null;
+                final boolean darkMode = isDarkUiMode(ctx);
+                final int rev = settingsRevision;
+                final int stateHash = Arrays.hashCode(getState());
+                Drawable currentFrame = inner.getCurrent();
+                final int currentId = System.identityHashCode(currentFrame);
+                final boolean animating = (inner instanceof Animatable && ((Animatable) inner).isRunning())
+                        || (currentFrame instanceof Animatable && ((Animatable) currentFrame).isRunning());
 
-            if (cacheDirty
-                    || animating
-                    || cachedShadow == null
-                    || cachedShadow.isRecycled()
-                    || cachedWidth != w
-                    || cachedHeight != h
-                    || cachedRevision != rev
-                    || cachedStateHash != stateHash
-                    || cachedCurrentId != currentId
-                    || cachedDarkMode != darkMode) {
-                rebuildShadowCache(inner, bounds, w, h, res, ctx, rev, stateHash, currentId, darkMode);
-            }
+                if (cacheDirty
+                        || animating
+                        || cachedShadow == null
+                        || cachedShadow.isRecycled()
+                        || cachedWidth != w
+                        || cachedHeight != h
+                        || cachedRevision != rev
+                        || cachedStateHash != stateHash
+                        || cachedCurrentId != currentId
+                        || cachedDarkMode != darkMode) {
+                    rebuildShadowCache(inner, bounds, w, h, res, ctx, rev, stateHash, currentId, darkMode);
+                }
 
-            if (cachedShadow != null && !cachedShadow.isRecycled()) {
-                canvas.drawBitmap(cachedShadow, bounds.left - cachedPadPx, bounds.top - cachedPadPx, null);
+                if (cachedShadow != null && !cachedShadow.isRecycled()) {
+                    canvas.drawBitmap(cachedShadow, bounds.left - cachedPadPx, bounds.top - cachedPadPx, null);
+                }
+            } catch (Throwable t) {
+                Logger.printDebug(() -> "OutlineShadowDrawable draw skipped: " + t.getMessage());
             }
             inner.draw(canvas);
         }
