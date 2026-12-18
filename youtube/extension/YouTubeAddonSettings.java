@@ -516,6 +516,7 @@ public final class YouTubeAddonSettings {
                 if (model.isHidden(YouTubeFullscreenLayoutModel.ElementId.CHANNEL) != hideChannel) {
                     model.setHidden(YouTubeFullscreenLayoutModel.ElementId.CHANNEL, hideChannel);
                     FULLSCREEN_LAYOUT_DATA.save(model.serialize());
+                    return;
                 }
             }
             YouTubeFullscreenLayoutHelper.refreshFromSettings();
