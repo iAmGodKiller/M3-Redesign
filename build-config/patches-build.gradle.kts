@@ -59,7 +59,9 @@ dependencies {
     implementation(libs.guava)
     implementation(libs.morphe.patches.library)
     patchListGeneratorClasspath(libs.gson)
-    compileOnly(project(":patches:stub"))
+    if (rootProject.findProject(":patches:stub") != null) {
+        compileOnly(project(":patches:stub"))
+    }
 }
 
 tasks {
