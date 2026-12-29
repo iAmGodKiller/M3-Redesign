@@ -231,7 +231,7 @@ val glassNavBarSpacingAndMarginsPatch = patch(
                         """
                             invoke-static/range { p0 .. p3 }, $EXTENSION_CLASS->overrideLiquidGlassPlaceSearch(Ljava/lang/Object;Landroid/view/View;ZF)Z
                             move-result v0
-                            if-nez v0, :use_native
+                            if-eqz v0, :use_native
                             return-void
                             :use_native
                             nop
@@ -262,8 +262,7 @@ val glassNavBarSpacingAndMarginsPatch = patch(
                         """
                             invoke-static { p0 }, $EXTENSION_CLASS->overrideGlassCapsuleSpanInWindow([I)Z
                             move-result v0
-                            if-nez v0, :use_native
-                            const/4 v0, 0x1
+                            if-eqz v0, :use_native
                             return v0
                             :use_native
                             nop

@@ -42,9 +42,17 @@ final class YouTubeGlassNavLayoutHelper {
     private static final float SEARCH_MIN_BUTTONS_WIDTH_DP = 120f;
     private static final float SEARCH_MIN_BUTTONS_SCALE = 0.78f;
     private static final float SEARCH_MIN_BUTTONS_SCALE_Y = 0.88f;
+    private static final float TRANSLATION_EPSILON_PX = 0.25f;
+    private static final float RESTORE_EPSILON_PX = 0.01f;
+    private static final float DEFAULT_DENSITY = 2.0f;
+    private static final int HORIZONTAL_BAR_ASPECT_RATIO = 2;
 
     private static final String MINIMAL_MINIPLAYER_CLASS =
             "app.morphe.extension.youtube.patches.MinimalMiniplayerPatch";
+
+    private static final WeakReference<Object> EMPTY_OBJ_REF = new WeakReference<>(null);
+    private static final WeakReference<Rect> EMPTY_RECT_REF = new WeakReference<>(null);
+    private static final WeakReference<RectF> EMPTY_RECTF_REF = new WeakReference<>(null);
 
     private static volatile boolean lastBarBoundsAtTop = false;
     private static volatile boolean hasRecordedSpan = false;
@@ -56,9 +64,9 @@ final class YouTubeGlassNavLayoutHelper {
     private static WeakReference<View> lastPivotBarRef = new WeakReference<>(null);
     private static WeakReference<View> shiftedButtonsRef = new WeakReference<>(null);
     private static final Map<View, Integer> ORIGINAL_BUTTON_MIN_WIDTHS = new WeakHashMap<>();
-    private static WeakReference<Object> pendingCapsuleHostRef = new WeakReference<>(null);
-    private static WeakReference<Rect> pendingCapsuleBoundsRef = new WeakReference<>(null);
-    private static WeakReference<RectF> pendingCapsuleRectRef = new WeakReference<>(null);
+    private static WeakReference<Object> pendingCapsuleHostRef = EMPTY_OBJ_REF;
+    private static WeakReference<Rect> pendingCapsuleBoundsRef = EMPTY_RECT_REF;
+    private static WeakReference<RectF> pendingCapsuleRectRef = EMPTY_RECTF_REF;
 
     private static volatile boolean reflectionInitAttempted = false;
     private static Field capsuleHostViewField;
@@ -221,11 +229,19 @@ final class YouTubeGlassNavLayoutHelper {
     private static void restoreShiftedButtons() {
         View buttons = shiftedButtonsRef.get();
         shiftedButtonsRef = new WeakReference<>(null);
-        if (buttons != null && Math.abs(lastAppliedTx) > 0.01f) {
-            buttons.setTranslationX(0f);
-            ViewParent parent = buttons.getParent();
-            if (parent instanceof ViewGroup vg) {
-                vg.setClipToPadding(true);
+        if (buttons != null) {
+            if (Math.abs(lastAppliedTx) > RESTORE_EPSILON_PX) {
+                buttons.setTranslationX(0f);
+                ViewParent parent = buttons.getParent();
+                if (parent instanceof ViewGroup vg) {
+                    vg.setClipToPadding(true);
+                }
+            }
+            if (Math.abs(buttons.getScaleX() - 1f) > RESTORE_EPSILON_PX) {
+                buttons.setScaleX(1f);
+            }
+            if (Math.abs(buttons.getScaleY() - 1f) > RESTORE_EPSILON_PX) {
+                buttons.setScaleY(1f);
             }
         }
         lastAppliedTx = 0f;
@@ -277,7 +293,7 @@ final class YouTubeGlassNavLayoutHelper {
                     : Math.min(Math.max(minWidth, contentWidth + effectiveSpacing), maxWidth / shown);
             return new int[]{shown, Math.max(1, buttonWidth)};
         } catch (Throwable t) {
-            Logger.printDebug(() -> "overrideButtonsLayout skipped: " + t.getMessage());
+            Logger.printException(() -> "overrideButtonsLayout failure", t);
             return null;
         }
     }
@@ -296,18 +312,25 @@ final class YouTubeGlassNavLayoutHelper {
             @Nullable Rect bounds,
             @Nullable RectF capsule
     ) {
+        if (!isActive()) {
+            return;
+        }
         pendingCapsuleHostRef = new WeakReference<>(capsuleHost);
         pendingCapsuleBoundsRef = new WeakReference<>(bounds);
         pendingCapsuleRectRef = new WeakReference<>(capsule);
     }
 
     static void onGlassCapsuleComputed() {
-        final Object capsuleHost = pendingCapsuleHostRef.get();
-        final Rect bounds = pendingCapsuleBoundsRef.get();
-        final RectF capsule = pendingCapsuleRectRef.get();
-        pendingCapsuleHostRef = new WeakReference<>(null);
-        pendingCapsuleBoundsRef = new WeakReference<>(null);
-        pendingCapsuleRectRef = new WeakReference<>(null);
+        Object capsuleHost = pendingCapsuleHostRef.get();
+        Rect bounds = pendingCapsuleBoundsRef.get();
+        RectF capsule = pendingCapsuleRectRef.get();
+        pendingCapsuleHostRef = EMPTY_OBJ_REF;
+        pendingCapsuleBoundsRef = EMPTY_RECT_REF;
+        pendingCapsuleRectRef = EMPTY_RECTF_REF;
+        if (!isActive()) {
+            hasRecordedSpan = false;
+            return;
+        }
         if (capsuleHost == null || bounds == null || capsule == null) {
             return;
         }
@@ -317,12 +340,8 @@ final class YouTubeGlassNavLayoutHelper {
                 return;
             }
             lastPivotBarRef = new WeakReference<>(bar);
-            if (!isActive()) {
-                hasRecordedSpan = false;
-                return;
-            }
             final int barWidth = bar.getWidth();
-            if (barWidth <= 0 || bar.getHeight() <= 0 || barWidth <= 2 * bar.getHeight()) {
+            if (barWidth <= 0 || bar.getHeight() <= 0 || barWidth <= HORIZONTAL_BAR_ASPECT_RATIO * bar.getHeight()) {
                 hasRecordedSpan = false;
                 return;
             }
@@ -349,13 +368,13 @@ final class YouTubeGlassNavLayoutHelper {
                 if (buttons != null) {
                     final float targetCenter = targetLeft + fittedWidth / 2f;
                     final float tx = targetCenter - (buttons.getLeft() + buttons.getRight()) / 2f;
-                    if (Math.abs(buttons.getTranslationX() - tx) > 0.25f) {
+                    if (Math.abs(buttons.getTranslationX() - tx) > TRANSLATION_EPSILON_PX) {
                         buttons.setTranslationX(tx);
                     }
                     lastAppliedTx = tx;
                     shiftedButtonsRef = new WeakReference<>(buttons);
                     if (bar instanceof ViewGroup vg) {
-                        final boolean clip = Math.abs(tx) <= 0.25f;
+                        final boolean clip = Math.abs(tx) <= TRANSLATION_EPSILON_PX;
                         if (vg.getClipToPadding() != clip) {
                             vg.setClipToPadding(clip);
                         }
@@ -367,7 +386,7 @@ final class YouTubeGlassNavLayoutHelper {
                         capsule.top - bounds.top, capsule.bottom - bounds.top);
             }
         } catch (Throwable t) {
-            Logger.printDebug(() -> "onGlassCapsuleComputed skipped: " + t.getMessage());
+            Logger.printException(() -> "onGlassCapsuleComputed failure", t);
         }
     }
 
@@ -442,12 +461,12 @@ final class YouTubeGlassNavLayoutHelper {
             final float tx = capsule.centerX() - (buttons.getLeft() + buttons.getRight()) / 2f;
             lgButtonsScaleField.setFloat(liquidGlassCapsule, scale);
             if (bar instanceof ViewGroup vg) {
-                final boolean clip = Math.abs(tx) <= 0.25f;
+                final boolean clip = Math.abs(tx) <= TRANSLATION_EPSILON_PX;
                 if (vg.getClipToPadding() != clip) {
                     vg.setClipToPadding(clip);
                 }
             }
-            if (Math.abs(buttons.getTranslationX() - tx) > 0.25f) {
+            if (Math.abs(buttons.getTranslationX() - tx) > TRANSLATION_EPSILON_PX) {
                 buttons.setTranslationX(tx);
             }
             buttons.setScaleX(scale);
@@ -457,7 +476,7 @@ final class YouTubeGlassNavLayoutHelper {
             recordSpan(capsule.left, spanRight, capsule.top, capsule.bottom);
             return true;
         } catch (Throwable t) {
-            Logger.printDebug(() -> "overrideLiquidGlassPlaceSearch skipped: " + t.getMessage());
+            Logger.printException(() -> "overrideLiquidGlassPlaceSearch failure", t);
             return false;
         }
     }
@@ -470,7 +489,7 @@ final class YouTubeGlassNavLayoutHelper {
             View pivotBar = lastPivotBarRef.get();
             if (pivotBar == null || !pivotBar.isAttachedToWindow() || pivotBar.getWidth() <= 0
                     || pivotBar.getVisibility() != View.VISIBLE
-                    || pivotBar.getWidth() <= 2 * pivotBar.getHeight()) {
+                    || pivotBar.getWidth() <= HORIZONTAL_BAR_ASPECT_RATIO * pivotBar.getHeight()) {
                 return false;
             }
             if (lastSpanRightInBar <= lastSpanLeftInBar) {
@@ -481,12 +500,15 @@ final class YouTubeGlassNavLayoutHelper {
             out[1] = TMP_LOC_A[0] + Math.round(lastSpanRightInBar);
             return true;
         } catch (Throwable t) {
-            Logger.printDebug(() -> "overrideCapsuleSpanInWindow skipped: " + t.getMessage());
+            Logger.printException(() -> "overrideCapsuleSpanInWindow failure", t);
             return false;
         }
     }
 
     static void recordMinimalMiniplayerBarBoundsAtTop(boolean atTop) {
+        if (!isActive()) {
+            return;
+        }
         lastBarBoundsAtTop = atTop;
     }
 
@@ -524,7 +546,7 @@ final class YouTubeGlassNavLayoutHelper {
             }
             final int barWidth = pivotBar.getWidth();
             final int barHeight = pivotBar.getHeight();
-            if (barWidth <= 0 || barHeight <= 0 || barWidth <= 2 * barHeight) {
+            if (barWidth <= 0 || barHeight <= 0 || barWidth <= HORIZONTAL_BAR_ASPECT_RATIO * barHeight) {
                 return;
             }
 
@@ -626,7 +648,7 @@ final class YouTubeGlassNavLayoutHelper {
             }
             barBounds.set(newLeft, newTop, newRight, newBottom);
         } catch (Throwable t) {
-            Logger.printDebug(() -> "onMinimalMiniplayerBarBounds skipped: " + t.getMessage());
+            Logger.printException(() -> "onMinimalMiniplayerBarBounds failure", t);
         }
     }
 
@@ -641,7 +663,8 @@ final class YouTubeGlassNavLayoutHelper {
                     if ("bottom_bar_container".equals(name)) {
                         totalTy += parent.getTranslationY();
                     }
-                } catch (Resources.NotFoundException ignored) {
+                } catch (Resources.NotFoundException ex) {
+                    Logger.printDebug(() -> "computeRestingTranslationY missing id name: " + resId);
                 }
             }
         }
@@ -655,7 +678,7 @@ final class YouTubeGlassNavLayoutHelper {
         try {
             mmReapplyBarBoundsMethod.invoke(null);
         } catch (Throwable t) {
-            Logger.printDebug(() -> "reapplyMinimalMiniplayerBounds skipped: " + t.getMessage());
+            Logger.printException(() -> "reapplyMinimalMiniplayerBounds failure", t);
         }
     }
 
@@ -709,6 +732,7 @@ final class YouTubeGlassNavLayoutHelper {
             Object raw = capsuleHostViewField.get(capsuleHost);
             return raw instanceof View ? (View) raw : null;
         } catch (Exception ex) {
+            Logger.printException(() -> "getCapsuleHostView failure", ex);
             return null;
         }
     }
@@ -746,7 +770,7 @@ final class YouTubeGlassNavLayoutHelper {
             mmWindowBottomForMethod = findDeclaredMethod(cls, "windowBottomFor", View.class);
             mmReapplyBarBoundsMethod = findDeclaredMethod(cls, "reapplyBarBounds");
         } catch (Throwable t) {
-            Logger.printDebug(() -> "MinimalMiniplayerPatch not present: " + t.getMessage());
+            Logger.printException(() -> "ensureMinimalMiniplayerReflection failure", t);
         }
         return mmBarBoundsField != null;
     }
@@ -758,7 +782,7 @@ final class YouTubeGlassNavLayoutHelper {
             f.setAccessible(true);
             return f;
         } catch (Throwable t) {
-            Logger.printDebug(() -> "Field lookup failed " + cls.getSimpleName() + "." + name + ": " + t.getMessage());
+            Logger.printException(() -> "findDeclaredField failure: " + cls.getSimpleName() + "." + name, t);
             return null;
         }
     }
@@ -770,7 +794,7 @@ final class YouTubeGlassNavLayoutHelper {
             m.setAccessible(true);
             return m;
         } catch (Throwable t) {
-            Logger.printDebug(() -> "Method lookup failed " + cls.getSimpleName() + "." + name + ": " + t.getMessage());
+            Logger.printException(() -> "findDeclaredMethod failure: " + cls.getSimpleName() + "." + name, t);
             return null;
         }
     }
@@ -779,7 +803,7 @@ final class YouTubeGlassNavLayoutHelper {
         if (res != null && res.getDisplayMetrics() != null && res.getDisplayMetrics().density > 0f) {
             return res.getDisplayMetrics().density;
         }
-        return YouTubeFullscreenFilter.appDensity > 0f ? YouTubeFullscreenFilter.appDensity : 2.0f;
+        return YouTubeFullscreenFilter.appDensity > 0f ? YouTubeFullscreenFilter.appDensity : DEFAULT_DENSITY;
     }
 
     private static int dpToPx(float density, int dp) {

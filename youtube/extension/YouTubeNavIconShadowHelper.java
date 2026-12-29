@@ -387,7 +387,7 @@ final class YouTubeNavIconShadowHelper {
                 }
             }
         } catch (Throwable t) {
-            Logger.printDebug(() -> "NavIconShadow drawSearchIconShadow skipped: " + t.getMessage());
+            Logger.printException(() -> "drawSearchIconShadow failure", t);
         }
     }
 
