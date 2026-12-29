@@ -56,6 +56,9 @@ final class YouTubeGlassNavLayoutHelper {
     private static WeakReference<View> lastPivotBarRef = new WeakReference<>(null);
     private static WeakReference<View> shiftedButtonsRef = new WeakReference<>(null);
     private static final Map<View, Integer> ORIGINAL_BUTTON_MIN_WIDTHS = new WeakHashMap<>();
+    private static WeakReference<Object> pendingCapsuleHostRef = new WeakReference<>(null);
+    private static WeakReference<Rect> pendingCapsuleBoundsRef = new WeakReference<>(null);
+    private static WeakReference<RectF> pendingCapsuleRectRef = new WeakReference<>(null);
 
     private static volatile boolean reflectionInitAttempted = false;
     private static Field capsuleHostViewField;
@@ -288,7 +291,23 @@ final class YouTubeGlassNavLayoutHelper {
         return place < shown;
     }
 
-    static void onGlassCapsuleComputed(@Nullable Object capsuleHost, @Nullable Rect bounds, @Nullable RectF capsule) {
+    static void recordGlassCapsuleArgs(
+            @Nullable Object capsuleHost,
+            @Nullable Rect bounds,
+            @Nullable RectF capsule
+    ) {
+        pendingCapsuleHostRef = new WeakReference<>(capsuleHost);
+        pendingCapsuleBoundsRef = new WeakReference<>(bounds);
+        pendingCapsuleRectRef = new WeakReference<>(capsule);
+    }
+
+    static void onGlassCapsuleComputed() {
+        final Object capsuleHost = pendingCapsuleHostRef.get();
+        final Rect bounds = pendingCapsuleBoundsRef.get();
+        final RectF capsule = pendingCapsuleRectRef.get();
+        pendingCapsuleHostRef = new WeakReference<>(null);
+        pendingCapsuleBoundsRef = new WeakReference<>(null);
+        pendingCapsuleRectRef = new WeakReference<>(null);
         if (capsuleHost == null || bounds == null || capsule == null) {
             return;
         }

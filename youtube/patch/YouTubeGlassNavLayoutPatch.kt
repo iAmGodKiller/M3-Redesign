@@ -189,16 +189,23 @@ val glassNavBarSpacingAndMarginsPatch = patch(
                         && ref.name == "onGlassCapsuleComputed"
                 }
                 if (!alreadyHooked) {
+                    // Capture args at entry (p0..p2) and use a zero-arg call at return-void because
+                    // D8/R8 can reuse p0 as a float before return-void, causing ART VerifyError.
                     for (i in instrs.indices.reversed()) {
                         if (instrs[i].opcode == Opcode.RETURN_VOID) {
                             method.addInstructionsAtControlFlowLabel(
                                 i,
-                                "invoke-static/range { p0 .. p2 }, " +
-                                    "$EXTENSION_CLASS->onGlassCapsuleComputed(" +
-                                    "Ljava/lang/Object;Landroid/graphics/Rect;Landroid/graphics/RectF;)V"
+                                "invoke-static { }, " +
+                                    "$EXTENSION_CLASS->onGlassCapsuleComputed()V"
                             )
                         }
                     }
+                    method.addInstruction(
+                        0,
+                        "invoke-static/range { p0 .. p2 }, " +
+                            "$EXTENSION_CLASS->recordGlassCapsuleArgs(" +
+                            "Ljava/lang/Object;Landroid/graphics/Rect;Landroid/graphics/RectF;)V"
+                    )
                 }
             }
 

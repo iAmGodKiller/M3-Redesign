@@ -308,7 +308,7 @@ public final class YouTubeFullscreenFilter {
         );
     }
 
-    public static void onGlassCapsuleComputed(
+    public static void recordGlassCapsuleArgs(
             Object capsuleHost,
             android.graphics.Rect bounds,
             android.graphics.RectF capsule
@@ -316,7 +316,14 @@ public final class YouTubeFullscreenFilter {
         if (!glassNavLayoutEnabled) {
             return;
         }
-        YouTubeGlassNavLayoutHelper.onGlassCapsuleComputed(capsuleHost, bounds, capsule);
+        YouTubeGlassNavLayoutHelper.recordGlassCapsuleArgs(capsuleHost, bounds, capsule);
+    }
+
+    public static void onGlassCapsuleComputed() {
+        if (!glassNavLayoutEnabled) {
+            return;
+        }
+        YouTubeGlassNavLayoutHelper.onGlassCapsuleComputed();
     }
 
     public static boolean overrideLiquidGlassPlaceSearch(
