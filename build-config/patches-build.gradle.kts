@@ -37,7 +37,6 @@ kotlin {
             kotlin.setIncludes(
                 listOf(
                     "app/morphe/patches/music/layout/miniplayer/m3navigation/**",
-                    "app/morphe/patches/music/misc/playservice/**",
                     "app/morphe/patches/music/shared/Constants.kt",
                     "app/morphe/patches/music/misc/gms/Constants.kt",
                     "app/morphe/patches/youtube/layout/fullscreen/**",
