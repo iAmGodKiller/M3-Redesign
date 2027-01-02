@@ -1,6 +1,6 @@
 {
   "NOTE": "Do NOT manually edit this file. This file is automatically updated when semantic release (release.yml) runs. Manually editing this file can break your releases and break third party tools that use this file. If you are not using semantic release, then on every release regenerate this file by running \"./gradlew generatePatchesList\" and commit patches-list.json with patches-bundle.json",
-  "version": "1.0.271",
+  "version": "1.0.273",
   "patches": [
     {
       "name": "Audio stream info",
@@ -427,8 +427,8 @@
       ]
     },
     {
-      "name": "M3 Expressive floating navigation bar",
-      "description": "Detaches Maglev's bottom navigation bar into a floating Material You / Material 3 Expressive capsule with dynamic wallpaper colors (Android 12+), staggered elastic sliding active pill animation, tactile press squash, subtle tonal outline and shadow, and automatic hide while the keyboard is open. Works across versions and ABIs without touching Hermes bytecode.",
+      "name": "Liquid Glass & M3E navigation bar",
+      "description": "Replaces Maglev's bottom navigation bar with the full southstar21 floating bar engine: iOS 26 style Liquid Glass (live blur, edge refraction, rainbow dispersion, wobble drop), Frosted & Solid presets, and all 5 Material 3 Expressive bars (Shape toolbar, Button group, Named tab, Docked, Glow) with Material You wallpaper colors, morphing shapes, rounded Material 3 Expressive tab icons, Glass & Expressive garages, shareable look codes, and a full in-app settings menu inside Maglev's Settings header (or hold Settings/Transfers tab). Works across Maglev versions and ABIs without touching Hermes bytecode. Patch options only set initial defaults on first launch.",
       "default": true,
       "category": null,
       "compatiblePackages": [
@@ -445,7 +445,7 @@
               "version": null,
               "versionCodes": null,
               "isExperimental": false,
-              "minSdk": 24,
+              "minSdk": 26,
               "description": null
             }
           ]
@@ -454,8 +454,8 @@
       "options": [
         {
           "key": "maglevM3NavEnabled",
-          "title": "Enable floating M3E navigation bar",
-          "description": "Detaches Maglev's bottom tab bar into a floating Material 3 Expressive capsule.",
+          "title": "Enable floating bar patch",
+          "description": "Master toggle for the Liquid Glass / Solid / Material 3 Expressive navigation bar. Patch options only set where in-app settings start.",
           "required": false,
           "type": "kotlin.String",
           "default": "true",
@@ -465,93 +465,57 @@
           }
         },
         {
-          "key": "maglevM3NavStyle",
-          "title": "Capsule style",
-          "description": "Choose between Material You Tonal, bold Vibrant Accent, or Translucent Glass.",
+          "key": "maglevInitialStyle",
+          "title": "Starting bar style",
+          "description": "Sets the initial style on first launch (can be switched anytime inside Maglev's Bar settings menu).",
           "required": false,
           "type": "kotlin.String",
-          "default": "tonal",
+          "default": "expressive",
           "values": {
-            "Material You Tonal (Recommended)": "tonal",
-            "Vibrant Accent": "vibrant",
-            "Translucent Glass": "glass"
+            "Material 3 Expressive (Recommended)": "expressive",
+            "Liquid Glass": "glass",
+            "Frosted Glass": "frosted",
+            "Solid Pill": "solid"
           }
         },
         {
-          "key": "maglevM3NavDynamicColor",
-          "title": "Material You colors",
-          "description": "Uses Android 12+ dynamic wallpaper colors when enabled, or Maglev-matched tonal palettes.",
+          "key": "maglevInitialExpressiveBar",
+          "title": "Starting Expressive bar",
+          "description": "Sets which Material 3 Expressive bar layout starts selected on first launch.",
+          "required": false,
+          "type": "kotlin.String",
+          "default": "0",
+          "values": {
+            "Shape toolbar (Recommended)": "0",
+            "Button group": "1",
+            "Named tab": "2",
+            "Docked": "3",
+            "Glow": "4"
+          }
+        },
+        {
+          "key": "maglevInitialDynamicColor",
+          "title": "Starting Material You color",
+          "description": "Sets whether Expressive bars start with Android 12+ wallpaper colors on first launch.",
           "required": false,
           "type": "kotlin.String",
           "default": "true",
           "values": {
             "Wallpaper colors (Android 12+)": "true",
-            "Theme adaptive palette": "false"
+            "Material Green palette": "false"
           }
         },
         {
-          "key": "maglevM3NavBottomMargin",
-          "title": "Bottom float distance",
-          "description": "Vertical gap separating the floating capsule from the system navigation bar.",
+          "key": "maglevInitialIconStyle",
+          "title": "Starting tab icon style",
+          "description": "Sets whether tabs start with crisp rounded Material 3 Expressive vector icons or original Maglev pixel icons.",
           "required": false,
           "type": "kotlin.String",
-          "default": "12",
+          "default": "m3e",
           "values": {
-            "8 dp": "8",
-            "12 dp (Recommended)": "12",
-            "16 dp": "16",
-            "20 dp": "20"
-          }
-        },
-        {
-          "key": "maglevM3NavHorizontalMargin",
-          "title": "Side inset margin",
-          "description": "Horizontal margin detaching the capsule from the left and right screen edges.",
-          "required": false,
-          "type": "kotlin.String",
-          "default": "16",
-          "values": {
-            "12 dp": "12",
-            "16 dp (Recommended)": "16",
-            "24 dp": "24",
-            "28 dp": "28"
-          }
-        },
-        {
-          "key": "maglevM3NavAnimation",
-          "title": "Active pill animation",
-          "description": "Controls how the active capsule indicator moves between tabs.",
-          "required": false,
-          "type": "kotlin.String",
-          "default": "spring",
-          "values": {
-            "Expressive spring (Recommended)": "spring",
-            "Smooth ease": "smooth",
-            "None": "none"
-          }
-        },
-        {
-          "key": "maglevM3NavHideKeyboard",
-          "title": "Hide while keyboard is open",
-          "description": "Fades the floating bar out while typing in Search, Assistant, or Browser.",
-          "required": false,
-          "type": "kotlin.String",
-          "default": "true",
-          "values": {
-            "Enabled": "true",
-            "Disabled": "false"
-          }
-        },
-        {
-          "key": "maglevM3NavPressSquash",
-          "title": "Tactile press squash",
-          "description": "Adds an expressive spring scale-down feedback when tapping tab items.",
-          "required": false,
-          "type": "kotlin.String",
-          "default": "true",
-          "values": {
-            "Enabled": "true",
-            "Disabled": "false"
+            "Material 3 Expressive (Recommended)": "m3e",
+            "Bold M3 Expressive": "m3e_bold",
+            "Original Maglev": "pixel"
           }
         }
       ]
