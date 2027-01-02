@@ -337,6 +337,108 @@ final class MaglevBar {
         return null;
     }
 
+    /** On-demand diagnostic dump (only called when the user opens the diagnostic sheet). */
+    static String describeTree(Activity activity, View root) {
+        if (root == null) return "reactRoot=null\n";
+        float density = activity.getResources().getDisplayMetrics().density;
+        int screenW = root.getWidth();
+        int screenH = root.getHeight();
+        int bottomInset = getBottomInset(root, density);
+        int[] rootLoc = new int[2];
+        root.getLocationInWindow(rootLoc);
+        int rootBottom = rootLoc[1] + screenH;
+        StringBuilder sb = new StringBuilder();
+        sb.append("root=").append(root.getClass().getSimpleName())
+                .append(" ").append(screenW).append("x").append(screenH)
+                .append(" y=").append(rootLoc[1])
+                .append(" navInset=").append(bottomInset).append("px\n");
+
+        List<String> bottomRows = new ArrayList<>();
+        collectBottomCandidates(root, screenW, rootBottom, density, 0, bottomRows);
+        sb.append("bottomRows(").append(bottomRows.size()).append("):\n");
+        for (String line : bottomRows) sb.append("  ").append(line).append('\n');
+
+        List<String> topTexts = new ArrayList<>();
+        collectTopTexts(root, rootLoc[1], Math.round(220f * density), density, 0, topTexts);
+        sb.append("topTexts(").append(topTexts.size()).append("):\n");
+        for (String line : topTexts) sb.append("  ").append(line).append('\n');
+        return sb.toString();
+    }
+
+    private static void collectBottomCandidates(View node, int screenW, int rootBottom,
+                                                float density, int depth, List<String> out) {
+        if (!(node instanceof ViewGroup) || node.getVisibility() != View.VISIBLE || depth > MAX_TREE_DEPTH || out.size() >= 8) {
+            return;
+        }
+        ViewGroup vg = (ViewGroup) node;
+        for (int i = vg.getChildCount() - 1; i >= 0; i--) {
+            collectBottomCandidates(vg.getChildAt(i), screenW, rootBottom, density, depth + 1, out);
+        }
+        if (out.size() >= 8) return;
+        int count = vg.getChildCount();
+        if (count < 2 || count > 8) return;
+        int w = vg.getWidth(), h = vg.getHeight();
+        int minH = Math.round(28f * density), maxH = Math.round(220f * density);
+        if (w < screenW * 0.55f || h < minH || h > maxH) return;
+        int[] loc = new int[2];
+        vg.getLocationInWindow(loc);
+        int gap = rootBottom - (loc[1] + h);
+        if (gap > Math.round(160f * density) || gap < -Math.round(20f * density)) return;
+
+        StringBuilder descs = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            View c = vg.getChildAt(i);
+            if (i > 0) descs.append(" | ");
+            String d = findFirstDesc(c, 0);
+            descs.append(d == null ? "-" : d);
+        }
+        out.add("d" + depth + " n=" + count + " " + w + "x" + h + " gap=" + gap + " [" + descs + "]");
+    }
+
+    private static String findFirstDesc(View v, int depth) {
+        if (v == null || depth > MAX_TAB_DESCEND_DEPTH) return null;
+        CharSequence cd = v.getContentDescription();
+        if (cd != null && cd.length() > 0) {
+            return cd.toString().replace('\n', ' ') + (v.isSelected() ? "*" : "");
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                String f = findFirstDesc(vg.getChildAt(i), depth + 1);
+                if (f != null) return f;
+            }
+        }
+        return null;
+    }
+
+    private static void collectTopTexts(View node, int rootTop, int maxTop,
+                                        float density, int depth, List<String> out) {
+        if (node == null || node.getVisibility() != View.VISIBLE || depth > MAX_TREE_DEPTH || out.size() >= 10) {
+            return;
+        }
+        if (node instanceof TextView) {
+            TextView tv = (TextView) node;
+            CharSequence t = tv.getText();
+            if (t != null && t.length() > 0 && tv.isShown()) {
+                int[] loc = new int[2];
+                tv.getLocationInWindow(loc);
+                int rel = loc[1] - rootTop;
+                if (rel >= 0 && rel < maxTop) {
+                    String s = t.toString().trim().replace('\n', ' ');
+                    if (s.length() > 28) s = s.substring(0, 28) + "...";
+                    out.add("d" + depth + " y=" + rel + " " + tv.getWidth() + "x" + tv.getHeight()
+                            + " back=" + headerHasBackButton(tv) + " \"" + s + "\"");
+                }
+            }
+        }
+        if (node instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) node;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectTopTexts(vg.getChildAt(i), rootTop, maxTop, density, depth + 1, out);
+            }
+        }
+    }
+
     private MaglevBar() {
     }
 }

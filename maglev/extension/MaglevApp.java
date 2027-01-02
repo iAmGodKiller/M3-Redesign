@@ -108,4 +108,9 @@ final class MaglevApp extends BarApp {
         // React Native Modals render in their own Dialog windows above MainActivity.
         return false;
     }
+
+    @Override
+    public void report(String part, Throwable error) {
+        MaglevM3NavHelper.recordError("BarKit:" + part, error);
+    }
 }

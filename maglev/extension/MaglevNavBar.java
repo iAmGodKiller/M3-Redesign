@@ -2,9 +2,13 @@ package app.morphe.extension.maglev.patches.m3nav;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.pm.PackageInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -18,10 +22,15 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -31,7 +40,6 @@ import java.util.WeakHashMap;
 
 import app.southstar21.extension.shared.bar.BarBackdrop;
 import app.southstar21.extension.shared.bar.BarIcon;
-import app.southstar21.extension.shared.bar.BarKit;
 import app.southstar21.extension.shared.bar.BarSettings;
 import app.southstar21.extension.shared.bar.BarTab;
 import app.southstar21.extension.shared.bar.FloatingBar;
@@ -44,13 +52,16 @@ import app.southstar21.extension.shared.settings.Fluid;
  * Expressive bars + Glass/Expressive garages) inside a standalone FrameLayout overlay over
  * Maglev's ReactRootView, keeping React Native Fabric's Yoga tree completely untouched.
  *
- * Also integrates the Material 3 Expressive "Bar" tune button directly into the top-right
- * corner of Maglev's SETTINGS header so PatchesMenu is always one tap away.
+ * Also integrates the Material 3 Expressive "Bar" tune button into Maglev's SETTINGS header
+ * (decoupled from FloatingBar so it never gets suppressed by a bar error). If the bar has not
+ * appeared after 2.5s or hits an error, shows a fallback "Bar !" pill with a 1-tap copyable
+ * diagnostic report so issues can be diagnosed directly on-device without ADB.
  */
 @SuppressLint("ViewConstructor")
 final class MaglevNavBar implements FloatingBar.Listener {
     private static final String LOG_TAG = "MaglevM3Nav";
     private static final long SCAN_THROTTLE_MS = 180L;
+    private static final long FALLBACK_PILL_DELAY_MS = 2500L;
     private static final long[] BOOT_DELAYS_MS = {300L, 800L, 1600L, 2800L};
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -61,6 +72,7 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private final FrameLayout contentRoot;
     private final FrameLayout host;
     private final SettingsPillButton settingsButton;
+    private final long startedAtMs = SystemClock.uptimeMillis();
 
     private final Map<String, View> tabViews = new HashMap<>();
     private final Map<String, BarIcon> cachedIcons = new HashMap<>();
@@ -78,15 +90,18 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private boolean stopped;
     private boolean dispatchingTap;
     private long lastScanMs;
+    private long lastPeriodicScanMs;
+    private int scanCount;
+    private int lastTabMatchCount;
     private int lastIconStyle = -1;
     private String lastSignature = "";
     private boolean lastHeaderDark;
+    private boolean lastButtonWarning;
     private boolean headerStyled;
     private float appliedFabShift = 0f;
-
     private boolean loggedBarFound;
     private boolean loggedHeaderFound;
-    private long lastPeriodicScanMs;
+    private boolean showingFallback;
 
     private final Runnable scanTask = this::scan;
     private final ViewTreeObserver.OnGlobalLayoutListener layoutListener = this::onLayoutTick;
@@ -100,12 +115,22 @@ final class MaglevNavBar implements FloatingBar.Listener {
         this.host = new FrameLayout(activity);
         this.host.setClipChildren(false);
         this.host.setClipToPadding(false);
+        this.host.setTranslationZ(Dims.dp(density, 24));
 
         this.settingsButton = new SettingsPillButton(activity, density);
         this.settingsButton.setVisibility(View.GONE);
         this.settingsButton.setOnClickListener(v -> {
             if (!attached || activity.isFinishing() || activity.isDestroyed()) return;
-            PatchesMenu.open(activity, MaglevApp.MENU, settingsButton);
+            if (showingFallback && (stopped || MaglevM3NavHelper.lastError != null || floating == null)) {
+                showDiagnosticsDialog();
+            } else {
+                PatchesMenu.open(activity, MaglevApp.MENU, settingsButton);
+            }
+        });
+        this.settingsButton.setOnLongClickListener(v -> {
+            if (!attached || activity.isFinishing() || activity.isDestroyed()) return false;
+            showDiagnosticsDialog();
+            return true;
         });
         FrameLayout.LayoutParams btnLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -194,16 +219,15 @@ final class MaglevNavBar implements FloatingBar.Listener {
     }
 
     private boolean onPreDrawTick() {
-        if (!attached || stopped) return true;
+        if (!attached) return true;
         try {
             long now = SystemClock.uptimeMillis();
-            if (stockOuter != null && stockRow != null && stockOuter.isAttachedToWindow()) {
+            if (!stopped && stockOuter != null && stockRow != null && stockOuter.isAttachedToWindow()) {
                 if (floating != null && stockOuter.isShown() && !barHidden) {
                     if (stockOuter.getAlpha() != 0f) stockOuter.setAlpha(0f);
                 }
-                syncSettingsButtonPosition();
+                if (!showingFallback) syncSettingsButtonPosition();
             }
-            // Fallback periodic scan in case RN screen/tab transitions do not fire OnGlobalLayout.
             long interval = (barHidden || settingsHeaderRef.get() == null) ? 450L : 900L;
             if (now - lastPeriodicScanMs >= interval) {
                 lastPeriodicScanMs = now;
@@ -211,29 +235,44 @@ final class MaglevNavBar implements FloatingBar.Listener {
                 scan();
             }
         } catch (Throwable t) {
-            Log.w(LOG_TAG, "preDraw skipped: " + t.getMessage());
+            MaglevM3NavHelper.recordError("onPreDrawTick()", t);
         }
         return true;
     }
 
     private void scan() {
         if (!attached || activity.isFinishing() || activity.isDestroyed()) return;
+        scanCount++;
         try {
-            // Ensure host stays above ReactRootView if RN added sibling overlays.
             if (contentRoot.getChildCount() > 1 && contentRoot.getChildAt(contentRoot.getChildCount() - 1) != host) {
                 host.bringToFront();
             }
+        } catch (Throwable t) {
+            MaglevM3NavHelper.recordError("host.bringToFront()", t);
+        }
 
-            View candidateRoot = findReactRoot();
-            if (candidateRoot == null) return;
-            if (reactRoot != candidateRoot) {
-                reactRoot = candidateRoot;
-                if (floating != null) {
+        View candidateRoot = findReactRoot();
+        if (candidateRoot != null && reactRoot != candidateRoot) {
+            reactRoot = candidateRoot;
+            if (floating != null) {
+                try {
                     floating.setBackdrop(BarBackdrop.of(reactRoot));
+                } catch (Throwable t) {
+                    MaglevM3NavHelper.recordError("setBackdrop()", t);
                 }
             }
+        }
 
-            // Detect theme updates even before bar is found.
+        // Always update Settings/fallback button independently so a FloatingBar failure can never hide it.
+        try {
+            updateSettingsButton(reactRoot);
+        } catch (Throwable t) {
+            MaglevM3NavHelper.recordError("updateSettingsButton()", t);
+        }
+
+        if (reactRoot == null || stopped) return;
+
+        try {
             int pageColor = MaglevBar.findPageColor(stockOuter != null ? stockOuter : reactRoot);
             if (pageColor != 0 && MaglevApp.updateThemeFromPageColor(pageColor)) {
                 headerStyled = false;
@@ -247,19 +286,19 @@ final class MaglevNavBar implements FloatingBar.Listener {
                     floating.setHidden(true);
                     barHidden = true;
                 }
-                updateSettingsButton(reactRoot);
                 return;
             }
 
             MaglevBar.FoundBar found = MaglevBar.find(activity, reactRoot);
             if (found == null) {
+                lastTabMatchCount = 0;
                 barHidden = true;
                 if (floating != null) floating.setHidden(true);
                 restoreFab();
-                updateSettingsButton(reactRoot);
                 return;
             }
 
+            lastTabMatchCount = found.tabs.size();
             if (!loggedBarFound) {
                 loggedBarFound = true;
                 Log.i(LOG_TAG, "Found Maglev tab bar with " + found.tabs.size() + " tabs");
@@ -268,7 +307,6 @@ final class MaglevNavBar implements FloatingBar.Listener {
             stockOuter = found.outer;
             stockRow = found.row;
 
-            // Update theme from stock tab bar's opaque background (OLED / Dim / Light).
             int barBg = MaglevBar.findPageColor(stockOuter);
             if (barBg != 0 && MaglevApp.updateThemeFromPageColor(barBg)) {
                 headerStyled = false;
@@ -279,7 +317,6 @@ final class MaglevNavBar implements FloatingBar.Listener {
                 floating = FloatingBar.attach(host, this);
                 floating.setBackdrop(BarBackdrop.of(reactRoot));
                 floating.setEdgeBlur(true);
-                // Keep our integrated Settings pill button above the bar overlay.
                 settingsButton.bringToFront();
             }
 
@@ -292,21 +329,37 @@ final class MaglevNavBar implements FloatingBar.Listener {
                 }
                 adjustFab(reactRoot);
             }
-
-            updateSettingsButton(reactRoot);
         } catch (Throwable t) {
-            Log.e(LOG_TAG, "scan failed", t);
+            MaglevM3NavHelper.recordError("scan()", t);
+            restoreStockBar();
+            restoreFab();
+            try {
+                updateSettingsButton(reactRoot);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
+    /** Prefer ReactRootView/ReactSurfaceView; otherwise choose the largest visible child of contentRoot. */
     private View findReactRoot() {
+        View largest = null;
+        long largestArea = 0L;
         for (int i = 0; i < contentRoot.getChildCount(); i++) {
             View c = contentRoot.getChildAt(i);
-            if (c != host && c.getVisibility() == View.VISIBLE && c.getWidth() > 0 && c.getHeight() > 0) {
+            if (c == host || c.getVisibility() != View.VISIBLE) continue;
+            int w = c.getWidth(), h = c.getHeight();
+            if (w <= 0 || h <= 0) continue;
+            String cls = c.getClass().getName();
+            if (cls.contains("ReactRoot") || cls.contains("ReactSurface")) {
                 return c;
             }
+            long area = (long) w * h;
+            if (area > largestArea) {
+                largestArea = area;
+                largest = c;
+            }
         }
-        return null;
+        return largest;
     }
 
     private void syncTabs(List<MaglevBar.TabInfo> foundTabs) {
@@ -444,38 +497,80 @@ final class MaglevNavBar implements FloatingBar.Listener {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private int statusBarTopPx() {
+        try {
+            WindowInsets insets = host.getRootWindowInsets();
+            if (insets != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    return insets.getInsets(WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout()).top;
+                }
+                return insets.getSystemWindowInsetTop();
+            }
+        } catch (Throwable ignored) {
+        }
+        return Dims.dp(density, 36);
+    }
+
     private void updateSettingsButton(View root) {
-        if (!MaglevSettings.HEADER_BUTTON.get()) {
-            settingsHeaderRef = new WeakReference<>(null);
-            if (settingsButton.getVisibility() != View.GONE) settingsButton.setVisibility(View.GONE);
-            return;
-        }
-        TextView header = MaglevBar.findSettingsHeader(root, density);
-        if (header == null) {
-            settingsHeaderRef = new WeakReference<>(null);
-            if (settingsButton.getVisibility() != View.GONE) settingsButton.setVisibility(View.GONE);
-            return;
-        }
-        settingsHeaderRef = new WeakReference<>(header);
-        if (!loggedHeaderFound) {
-            loggedHeaderFound = true;
-            Log.i(LOG_TAG, "Found Maglev SETTINGS header button anchor");
-        }
+        boolean barBroken = stopped || MaglevM3NavHelper.lastError != null;
+        boolean elapsed = SystemClock.uptimeMillis() - startedAtMs >= FALLBACK_PILL_DELAY_MS;
+        boolean needFallback = barBroken || (elapsed && floating == null);
         boolean dark = MaglevApp.INSTANCE.dark(activity);
-        if (!headerStyled || dark != lastHeaderDark) {
+
+        TextView header = (root != null && MaglevSettings.HEADER_BUTTON.get())
+                ? MaglevBar.findSettingsHeader(root, density) : null;
+
+        if (header != null) {
+            showingFallback = false;
+            settingsHeaderRef = new WeakReference<>(header);
+            if (!loggedHeaderFound) {
+                loggedHeaderFound = true;
+                Log.i(LOG_TAG, "Found Maglev SETTINGS header button anchor");
+            }
+            applyButtonStyle(dark, barBroken);
+            positionSettingsButton(header);
+            if (settingsButton.getVisibility() != View.VISIBLE) {
+                settingsButton.setVisibility(View.VISIBLE);
+                settingsButton.bringToFront();
+            }
+            return;
+        }
+
+        settingsHeaderRef = new WeakReference<>(null);
+        if (needFallback) {
+            showingFallback = true;
+            applyButtonStyle(dark, true);
+            int targetTop = statusBarTopPx() + Dims.dp(density, 8);
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) settingsButton.getLayoutParams();
+            if (Math.abs(lp.topMargin - targetTop) > 1) {
+                lp.topMargin = targetTop;
+                settingsButton.setLayoutParams(lp);
+            }
+            if (settingsButton.getVisibility() != View.VISIBLE) {
+                settingsButton.setVisibility(View.VISIBLE);
+                settingsButton.bringToFront();
+            }
+            return;
+        }
+
+        showingFallback = false;
+        if (settingsButton.getVisibility() != View.GONE) {
+            settingsButton.setVisibility(View.GONE);
+        }
+    }
+
+    private void applyButtonStyle(boolean dark, boolean warning) {
+        if (!headerStyled || dark != lastHeaderDark || warning != lastButtonWarning) {
             headerStyled = true;
             lastHeaderDark = dark;
-            settingsButton.applyTheme(dark);
-        }
-        positionSettingsButton(header);
-        if (settingsButton.getVisibility() != View.VISIBLE) {
-            settingsButton.setVisibility(View.VISIBLE);
-            settingsButton.bringToFront();
+            lastButtonWarning = warning;
+            settingsButton.applyTheme(dark, warning);
         }
     }
 
     private void syncSettingsButtonPosition() {
-        if (settingsButton.getVisibility() != View.VISIBLE) return;
+        if (settingsButton.getVisibility() != View.VISIBLE || showingFallback) return;
         TextView header = settingsHeaderRef.get();
         if (header == null || !header.isAttachedToWindow() || !header.isShown()) {
             settingsButton.setVisibility(View.GONE);
@@ -493,6 +588,93 @@ final class MaglevNavBar implements FloatingBar.Listener {
         if (Math.abs(lp.topMargin - targetTop) > 1) {
             lp.topMargin = Math.max(Dims.dp(density, 4), targetTop);
             settingsButton.setLayoutParams(lp);
+        }
+    }
+
+    private void showDiagnosticsDialog() {
+        String report = buildDiagnosticReport();
+        ScrollView scroll = new ScrollView(activity);
+        TextView body = new TextView(activity);
+        body.setText(report);
+        body.setTextIsSelectable(true);
+        body.setTextSize(11.5f);
+        body.setTypeface(Typeface.MONOSPACE);
+        int pad = Dims.dp(density, 14);
+        body.setPadding(pad, pad, pad, pad);
+        scroll.addView(body);
+
+        new AlertDialog.Builder(activity)
+                .setTitle("M3-Redesign Maglev Diagnostics")
+                .setView(scroll)
+                .setPositiveButton("Open Bar Menu", (d, w) -> {
+                    if (!activity.isFinishing() && !activity.isDestroyed()) {
+                        PatchesMenu.open(activity, MaglevApp.MENU, settingsButton);
+                    }
+                })
+                .setNeutralButton("Copy", (d, w) -> {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("Maglev M3 Diagnostics", report));
+                            Toast.makeText(activity, "Copied diagnostics", Toast.LENGTH_SHORT).show();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private String buildDiagnosticReport() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            PackageInfo pi = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0);
+            sb.append("pkg=").append(activity.getPackageName())
+                    .append(" v=").append(pi.versionName)
+                    .append(" (").append(pi.getLongVersionCode()).append(")\n");
+        } catch (Throwable t) {
+            sb.append("pkg=").append(activity.getPackageName()).append('\n');
+        }
+        sb.append("sdk=").append(Build.VERSION.SDK_INT)
+                .append(" density=").append(density).append('\n');
+        sb.append("installCalled=").append(MaglevM3NavHelper.installCalled)
+                .append(" onActivityReady=").append(MaglevM3NavHelper.activityReadyCalled)
+                .append(" act=").append(MaglevM3NavHelper.lastActivityName).append('\n');
+        sb.append("barOn=").append(safeBarOn())
+                .append(" floating=").append(floating != null)
+                .append(" stopped=").append(stopped)
+                .append(" barHidden=").append(barHidden)
+                .append(" tabs=").append(lastTabMatchCount)
+                .append(" scans=").append(scanCount).append('\n');
+        sb.append("host=").append(host.getWidth()).append("x").append(host.getHeight())
+                .append(" z=").append(host.getZ())
+                .append(" contentChildren=").append(contentRoot.getChildCount()).append('\n');
+        for (int i = 0; i < contentRoot.getChildCount(); i++) {
+            View c = contentRoot.getChildAt(i);
+            sb.append("  [").append(i).append("] ").append(c.getClass().getSimpleName())
+                    .append(" ").append(c.getWidth()).append("x").append(c.getHeight())
+                    .append(" vis=").append(c.getVisibility())
+                    .append(" z=").append(c.getZ())
+                    .append(c == host ? " (HOST)" : "")
+                    .append(c == reactRoot ? " (ROOT)" : "").append('\n');
+        }
+        if (MaglevM3NavHelper.lastError != null) {
+            sb.append("\nLAST ERROR @ ").append(MaglevM3NavHelper.lastErrorWhere).append(":\n");
+            StringWriter sw = new StringWriter();
+            MaglevM3NavHelper.lastError.printStackTrace(new PrintWriter(sw));
+            String trace = sw.toString();
+            if (trace.length() > 1600) trace = trace.substring(0, 1600) + "...";
+            sb.append(trace).append('\n');
+        }
+        sb.append('\n').append(MaglevBar.describeTree(activity, reactRoot));
+        return sb.toString();
+    }
+
+    private static String safeBarOn() {
+        try {
+            return String.valueOf(BarSettings.ON.get());
+        } catch (Throwable t) {
+            return "ERR:" + t.getClass().getSimpleName();
         }
     }
 
@@ -531,11 +713,15 @@ final class MaglevNavBar implements FloatingBar.Listener {
         restoreStockBar();
         restoreFab();
         floating = null;
+        try {
+            updateSettingsButton(reactRoot);
+        } catch (Throwable ignored) {
+        }
     }
 
     // endregion
 
-    /** Crisp Material 3 Expressive pill button placed in Maglev's SETTINGS header. */
+    /** Crisp Material 3 Expressive pill button placed in Maglev's SETTINGS header (or fallback corner on error). */
     private static final class SettingsPillButton extends LinearLayout {
         private final TuneIconView iconView;
         private final TextView label;
@@ -562,14 +748,19 @@ final class MaglevNavBar implements FloatingBar.Listener {
             addView(label, labelLp);
 
             Fluid.press(this);
-            applyTheme(true);
+            applyTheme(true, false);
         }
 
-        void applyTheme(boolean dark) {
+        void applyTheme(boolean dark, boolean warning) {
+            label.setText(warning ? "Bar !" : "Bar");
             int bg;
             int fg;
             int border;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (warning) {
+                bg = dark ? 0xFF4B1D1D : 0xFFFFDAD6;
+                fg = dark ? 0xFFFFB4AB : 0xFF410002;
+                border = dark ? 0x80FFB4AB : 0x80BA1A1A;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 try {
                     bg = getContext().getColor(dark ? android.R.color.system_accent1_700 : android.R.color.system_accent1_100);
                     fg = getContext().getColor(dark ? android.R.color.system_accent1_100 : android.R.color.system_accent1_800);
