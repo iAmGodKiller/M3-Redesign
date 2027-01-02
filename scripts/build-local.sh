@@ -221,7 +221,11 @@ for cand in candidates:
     if has_maglev_ext:
         import io
         with zipfile.ZipFile(cand) as outer_zf:
-            with zipfile.ZipFile(io.BytesIO(outer_zf.read("extensions/maglevm3e.mpe"))) as mpe_zf:
+            raw_mpe = outer_zf.read("extensions/maglevm3e.mpe")
+        if raw_mpe.startswith(b"dex\n"):
+            dex_bytes = raw_mpe
+        else:
+            with zipfile.ZipFile(io.BytesIO(raw_mpe)) as mpe_zf:
                 dex_bytes = b"".join(
                     mpe_zf.read(n) for n in mpe_zf.namelist() if n.endswith(".dex")
                 )
