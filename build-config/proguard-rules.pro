@@ -16,3 +16,7 @@
 -keep class app.morphe.extension.youtube.patches.fullscreen.** { *; }
 -dontwarn app.morphe.extension.instagram.**
 -keep class app.morphe.extension.instagram.patches.layout.** { *; }
+-dontwarn app.morphe.extension.maglev.**
+-keep class app.morphe.extension.maglev.patches.m3nav.** { *; }
+-dontwarn app.southstar21.extension.shared.**
+-keep class app.southstar21.extension.shared.** { *; }

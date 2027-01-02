@@ -32,7 +32,7 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, **Insta
 | **YouTube** (`com.google.android.apps.youtube`) | `v21.49.127-secondary` (patches target all compatible versions) |
 | **Instagram** (`com.instagram.android`) | Any modern version (`minSdk = 28`, standalone or alongside HushGram) |
 | **Brave** (`com.brave.browser`) | Any modern version (`minSdk = 28`, standalone APK or split bundle) |
-| **Maglev** (`com.maglev`) | Any version (`minSdk = 24`, any ABI) |
+| **Maglev** (`com.maglev`) | Any version (`minSdk = 26`, any ABI) |
 
 ---
 
@@ -81,8 +81,8 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, **Insta
   Hides the Android status bar across Brave Browser on phones and tablets while keeping the navigation bar visible, drawing cleanly around display cutouts and reclaiming the top status-bar area so Brave's tab strip, toolbar, and web pages use the full screen height, and hides the minimal-ui top bar on Brave Home Screen shortcuts (web apps). Automatically re-hides after dialogs, focus changes, or exiting fullscreen video, while still allowing a swipe down from the top edge to temporarily reveal the status bar.
 
 ### Maglev (`com.maglev`)
-- **`M3 Expressive floating navigation bar`** *(standalone — `minSdk = 24`, configurable via Morphe Manager patch options)*  
-  Detaches Maglev's bottom navigation bar into a floating Material You / Material 3 Expressive capsule with dynamic wallpaper colors (Android 12+), staggered elastic sliding active pill animation, tactile press squash, subtle tonal outline and ambient shadow, and automatic hide while the keyboard is open. Works across versions and ABIs without touching Hermes bytecode.
+- **`Liquid Glass & M3E navigation bar`** *(standalone — `minSdk = 26`, full in-app settings menu via Settings header **Bar** button or long-press on **Settings** / **Transfers** tab)*  
+  Integrates the full [southstar21-patches](https://github.com/iAmGodKiller/southstar21-patches) floating navigation bar engine into Maglev: iOS 26 style **Liquid Glass** (live backdrop blur, AGSL edge refraction, rainbow dispersion, wobble drop, tilt light), **Frosted** & **Solid** presets, and all **5 Material 3 Expressive bars** (`Shape toolbar`, `Button group`, `Named tab`, `Docked`, `Glow`) with Material You wallpaper colors (Android 12+), 9 fixed tonal palettes + custom color wheel, 7 morphing shapes, rounded dual-state Material 3 Expressive vector tab icons (replacing Maglev's pixel glyphs), **Glass** & **Expressive** garages, saved looks, shareable `SS21-VG1` / `SS21-VE1` look codes, and automatic Transfers `+` FAB clearance. Works across versions and ABIs without touching Hermes bytecode.
 
 ---
 
@@ -97,7 +97,7 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, **Insta
 5. **For YouTube:** Select any combination of **Remove top black bar** *(tablets only)*, **Scroll away home toolbar**, **Glass navigation bar blur**, **Navigation bar icon outline shadow**, **Transparent status bar (YouTube)**, **Tablet landscape watch layout** *(not working properly)*, **Tablet video action bar layout**, **Portrait player aspect ratio**, **Fullscreen player layout**, and **Unified menus** alongside your usual YouTube patches and configure each patch inside its Morphe Settings submenu (**General**, **Navigation**, **Fullscreen**, and **Player**).
 6. **For Instagram:** Select **Replace profile photo with icon** and/or **Move Reels handle to top** (either standalone or alongside your HushGram patches) and patch Instagram. If patched alongside HushGram, both toggles can also be changed live inside **HushGram Settings → Tab bar**.
 7. **For Brave:** Select **Hide status bar** (and optionally customize its display cutout, top-space reclaim, Custom Tabs, and Settings options in Morphe Manager) and patch Brave Browser (`com.brave.browser`).
-8. **For Maglev:** Select **M3 Expressive floating navigation bar** (and optionally customize capsule style, Material You dynamic colors, margins, animation, keyboard auto-hide, and press squash in Morphe Manager) and patch Maglev (`com.maglev`).
+8. **For Maglev:** Select **Liquid Glass & M3E navigation bar** (patch options only set where in-app settings start on first launch) and patch Maglev (`com.maglev`). Open the full customization menu anytime by tapping the **Bar** pill in Maglev's **SETTINGS** header or holding the **Settings** / **Transfers** tab.
 
 ### Method 2 — Manual `.mpp` File
 1. Download the latest `M3-Redesign-v*.mpp` from the **[Releases](https://github.com/iAmGodKiller/M3-Redesign/releases)** page.
@@ -149,15 +149,15 @@ A standalone **Morphe** patch bundle for **YouTube Music**, **YouTube**, **Insta
 - **Hide in Custom Tabs**: Also hide the status bar inside Brave Custom Tabs
 - **Hide in Brave Settings**: Also hide the status bar inside Brave Settings screens
 
-### Maglev (Morphe Manager patch options)
-- **Enable floating M3E navigation bar**: Turn the detached floating capsule on or off at patch time
-- **Capsule style**: `Material You Tonal (Recommended)`, `Vibrant Accent`, or `Translucent Glass`
-- **Material You colors**: `Wallpaper colors (Android 12+)` or `Theme adaptive palette`
-- **Bottom float distance**: `8 dp`, `12 dp (Recommended)`, `16 dp`, or `20 dp`
-- **Side inset margin**: `12 dp`, `16 dp (Recommended)`, `24 dp`, or `28 dp`
-- **Active pill animation**: `Expressive spring (Recommended)`, `Smooth ease`, or `None`
-- **Hide while keyboard is open**: Fades the floating bar out while typing in Search, Assistant, or Browser
-- **Tactile press squash**: Adds spring scale-down feedback when tapping tab items
+### Maglev (In-app **Bar** menu + first-launch Morphe Manager options)
+- **Open in-app settings**: Tap the **Bar** pill in the top-right corner of Maglev's **SETTINGS** screen, or long-press the **Settings** / **Transfers** tab.
+- **In-app garages & behavior**: Switch between **Material 3 Expressive** (`Shape toolbar`, `Button group`, `Named tab`, `Docked`, `Glow`), **Liquid Glass** (`southstar21`, `iOS`, `Clear`, `Frosted`, `Bold`, `Minimal`, `Neon`), and **Solid** styles; customize blur, refraction, edge colors, tilt light, morphing shapes, Material You wallpaper colors / 9 tonal palettes / custom color wheel, saved looks, shareable `SS21-VG1` / `SS21-VE1` look codes, shrink/hide on scroll, frosted edge, haptics, **Icon style** (`Material 3 Expressive`, `Bold M3 Expressive`, `Original Maglev`), **Settings header button**, **Hold tab for settings**, and **Clear Transfers '+' button**.
+- **Morphe Manager patch options** *(set initial defaults on first launch only — never overwrite in-app choices)*:
+  - **Enable floating bar patch**: Master toggle
+  - **Starting bar style**: `Material 3 Expressive (Recommended)`, `Liquid Glass`, `Frosted Glass`, or `Solid Pill`
+  - **Starting Expressive bar**: `Shape toolbar (Recommended)`, `Button group`, `Named tab`, `Docked`, or `Glow`
+  - **Starting Material You color**: `Wallpaper colors (Android 12+)` or `Material Green palette`
+  - **Starting tab icon style**: `Material 3 Expressive (Recommended)`, `Bold M3 Expressive`, or `Original Maglev`
 
 ---
 
@@ -210,7 +210,10 @@ M3-Redesign/
 │   └── extension/                            # Brave Java extension (BraveHideStatusBarHelper)
 ├── maglev/
 │   ├── patch/                                # Maglev Kotlin patch (MaglevM3NavPatch)
-│   └── extension/                            # Maglev Java extension (MaglevM3NavHelper)
+│   ├── extension/                            # Maglev adapter & M3E icons (MaglevM3NavHelper, MaglevApp, MaglevBar, MaglevNavBar, MaglevSettings, MaglevIcons)
+│   ├── shared/java/                          # Vendored southstar21 shared bar, liquid glass, expressive & menu kits (135 Java files + TrData stub)
+│   ├── LICENSES/                             # Apache-2.0 notices (AndroidLiquidGlass, AndroidX)
+│   └── NOTICE-southstar21                    # Third-party attribution notice from southstar21-patches
 ├── prerelease/                               # Optional experimental patches & extensions for dev pre-release builds
 ├── scripts/
 │   ├── build-local.sh                        # One-command local build script (stable & pre-release)
@@ -227,3 +230,4 @@ M3-Redesign/
 
 - Licensed under **GPL-3.0-only** — see [`LICENSE`](LICENSE).
 - Built for the [Morphe](https://github.com/MorpheApp/morphe-patches) ecosystem.
+- Maglev's floating bar, Liquid Glass, Frosted/Solid presets, Material 3 Expressive bars, garages, look codes, and in-app settings menu are vendored from [southstar21-patches](https://github.com/iAmGodKiller/southstar21-patches) (GPL-3.0); see [`maglev/NOTICE-southstar21`](maglev/NOTICE-southstar21) and Apache-2.0 notices under [`maglev/LICENSES/`](maglev/LICENSES/) (`Kyant0/AndroidLiquidGlass` and `androidx` MaterialShapes).

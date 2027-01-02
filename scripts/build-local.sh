@@ -72,6 +72,8 @@ cp -r "$ROOT_DIR/brave/patch/." \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/brave/layout/hidestatusbar/"
 cp -r "$ROOT_DIR/maglev/extension/." \
   "$WORK_DIR/extensions/maglev/src/main/java/app/morphe/extension/maglev/patches/m3nav/"
+cp -r "$ROOT_DIR/maglev/shared/java/." \
+  "$WORK_DIR/extensions/maglev/src/main/java/"
 cp -r "$ROOT_DIR/maglev/patch/." \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/maglev/layout/m3nav/"
 
@@ -215,6 +217,20 @@ for cand in candidates:
     has_ig_ext = "extensions/iglayout.mpe" in names
     has_brave_ext = "extensions/bravehidestatusbar.mpe" in names
     has_maglev_ext = "extensions/maglevm3e.mpe" in names
+    has_maglev_dex_classes = False
+    if has_maglev_ext:
+        import io
+        with zipfile.ZipFile(cand) as outer_zf:
+            with zipfile.ZipFile(io.BytesIO(outer_zf.read("extensions/maglevm3e.mpe"))) as mpe_zf:
+                dex_bytes = b"".join(
+                    mpe_zf.read(n) for n in mpe_zf.namelist() if n.endswith(".dex")
+                )
+        has_maglev_dex_classes = (
+            b"app/morphe/extension/maglev/patches/m3nav/MaglevM3NavHelper;" in dex_bytes
+            and b"app/morphe/extension/maglev/patches/m3nav/MaglevNavBar;" in dex_bytes
+            and b"app/southstar21/extension/shared/bar/FloatingBar;" in dex_bytes
+            and b"app/southstar21/extension/shared/menu/PatchesMenu;" in dex_bytes
+        )
     has_patch_cls = any("M3NavigationPatch" in n and n.endswith(".class") for n in names)
     has_yt_patch_cls = any("YouTubeFullscreenPatch" in n and n.endswith(".class") for n in names)
     has_yt_nav_cls = any("YouTubeNavigationPatches" in n and n.endswith(".class") for n in names)
@@ -232,7 +248,7 @@ for cand in candidates:
     has_plb_cls = any("PlaylistLikeButtonPatch" in n and n.endswith(".class") for n in names)
     print(
         f"Candidate: {cand.name} (size={cand.stat().st_size}, "
-        f"root_classes_dex={has_root_dex}, m3_ext={has_ext}, yt_ext={has_yt_ext}, ig_ext={has_ig_ext}, brave_ext={has_brave_ext}, maglev_ext={has_maglev_ext}, "
+        f"root_classes_dex={has_root_dex}, m3_ext={has_ext}, yt_ext={has_yt_ext}, ig_ext={has_ig_ext}, brave_ext={has_brave_ext}, maglev_ext={has_maglev_ext}, maglev_dex={has_maglev_dex_classes}, "
         f"m3_patch_cls={has_patch_cls}, yt_patch_cls={has_yt_patch_cls}, yt_nav_cls={has_yt_nav_cls}, "
         f"yt_tab_cls={has_yt_tab_cls}, yt_actionbar_cls={has_yt_actionbar_cls}, yt_unified_cls={has_yt_unified_cls}, "
         f"yt_aspect_cls={has_yt_aspect_cls}, yt_fs_layout_cls={has_yt_fs_layout_cls}, "
@@ -241,7 +257,7 @@ for cand in candidates:
         file=sys.stderr,
     )
     if (
-        has_root_dex and has_ext and has_yt_ext and has_ig_ext and has_brave_ext and has_maglev_ext
+        has_root_dex and has_ext and has_yt_ext and has_ig_ext and has_brave_ext and has_maglev_ext and has_maglev_dex_classes
         and has_patch_cls and has_yt_patch_cls and has_yt_nav_cls and has_yt_tab_cls and has_yt_actionbar_cls
         and has_yt_unified_cls and has_yt_aspect_cls and has_yt_fs_layout_cls and has_ig_profile_cls and has_ig_reels_cls
         and has_brave_patch_cls and has_maglev_patch_cls and has_tsb_cls and has_asi_cls and has_plb_cls
