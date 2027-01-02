@@ -62,7 +62,7 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private static final String LOG_TAG = "MaglevM3Nav";
     private static final long SCAN_THROTTLE_MS = 180L;
     private static final long FALLBACK_PILL_DELAY_MS = 2500L;
-    private static final long[] BOOT_DELAYS_MS = {300L, 800L, 1600L, 2800L};
+    private static final long[] BOOT_DELAYS_MS = {250L, 650L, 1300L, 2600L};
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<Activity, MaglevNavBar> INSTANCES = new WeakHashMap<>();
@@ -142,11 +142,18 @@ final class MaglevNavBar implements FloatingBar.Listener {
     }
 
     static MaglevNavBar attach(Activity activity) {
-        MaglevNavBar existing = INSTANCES.get(activity);
-        if (existing != null && existing.attached) return existing;
         View rawContent = activity.findViewById(android.R.id.content);
         if (!(rawContent instanceof FrameLayout)) return null;
         FrameLayout content = (FrameLayout) rawContent;
+        MaglevNavBar existing = INSTANCES.get(activity);
+        if (existing != null && existing.attached) {
+            if (existing.contentRoot == content && existing.host.getParent() == content) {
+                return existing;
+            }
+            Log.w(LOG_TAG, "Overlay host detached or content root replaced; reattaching");
+            INSTANCES.remove(activity);
+            existing.detach();
+        }
         MaglevNavBar bar = new MaglevNavBar(activity, content);
         INSTANCES.put(activity, bar);
         bar.start();
@@ -160,6 +167,7 @@ final class MaglevNavBar implements FloatingBar.Listener {
     }
 
     void scheduleBootScans() {
+        MAIN.removeCallbacks(scanTask);
         for (long delay : BOOT_DELAYS_MS) {
             MAIN.postDelayed(scanTask, delay);
         }
@@ -168,15 +176,22 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private void start() {
         if (attached) return;
         attached = true;
-        contentRoot.addView(host, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-        ));
+        if (host.getParent() instanceof ViewGroup && host.getParent() != contentRoot) {
+            ((ViewGroup) host.getParent()).removeView(host);
+        }
+        if (host.getParent() != contentRoot) {
+            contentRoot.addView(host, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+            ));
+        }
         View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
         if (decor != null) {
             ViewTreeObserver vto = decor.getViewTreeObserver();
-            vto.addOnGlobalLayoutListener(layoutListener);
-            vto.addOnPreDrawListener(preDrawListener);
+            if (vto.isAlive()) {
+                vto.addOnGlobalLayoutListener(layoutListener);
+                vto.addOnPreDrawListener(preDrawListener);
+            }
         }
         PatchesMenu.afterRestart(activity, MaglevApp.MENU);
         MAIN.postDelayed(scanTask, 200L);
@@ -242,6 +257,14 @@ final class MaglevNavBar implements FloatingBar.Listener {
 
     private void scan() {
         if (!attached || activity.isFinishing() || activity.isDestroyed()) return;
+        View liveContent = activity.findViewById(android.R.id.content);
+        if (liveContent instanceof FrameLayout && (liveContent != contentRoot || host.getParent() != contentRoot)) {
+            MaglevNavBar rebound = attach(activity);
+            if (rebound != null && rebound != this) {
+                rebound.scheduleBootScans();
+            }
+            return;
+        }
         scanCount++;
         try {
             if (contentRoot.getChildCount() > 1 && contentRoot.getChildAt(contentRoot.getChildCount() - 1) != host) {
@@ -515,11 +538,26 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private void updateSettingsButton(View root) {
         boolean barBroken = stopped || MaglevM3NavHelper.lastError != null;
         boolean elapsed = SystemClock.uptimeMillis() - startedAtMs >= FALLBACK_PILL_DELAY_MS;
-        boolean needFallback = barBroken || (elapsed && floating == null);
-        boolean dark = MaglevApp.INSTANCE.dark(activity);
+        boolean dark = true;
+        try {
+            dark = MaglevApp.INSTANCE.dark(activity);
+        } catch (Throwable t) {
+            MaglevM3NavHelper.recordError("dark()", t);
+            barBroken = true;
+        }
 
-        TextView header = (root != null && MaglevSettings.HEADER_BUTTON.get())
-                ? MaglevBar.findSettingsHeader(root, density) : null;
+        TextView header = null;
+        if (root != null) {
+            try {
+                if (MaglevSettings.HEADER_BUTTON.get()) {
+                    header = MaglevBar.findSettingsHeader(root, density);
+                }
+            } catch (Throwable t) {
+                MaglevM3NavHelper.recordError("findSettingsHeader()", t);
+                barBroken = true;
+            }
+        }
+        boolean needFallback = barBroken || (elapsed && floating == null);
 
         if (header != null) {
             showingFallback = false;
@@ -646,8 +684,11 @@ final class MaglevNavBar implements FloatingBar.Listener {
                 .append(" barHidden=").append(barHidden)
                 .append(" tabs=").append(lastTabMatchCount)
                 .append(" scans=").append(scanCount).append('\n');
+        View liveContent = activity.findViewById(android.R.id.content);
         sb.append("host=").append(host.getWidth()).append("x").append(host.getHeight())
                 .append(" z=").append(host.getZ())
+                .append(" hostParent=").append(host.getParent() == null ? "null" : host.getParent().getClass().getSimpleName())
+                .append(" contentMatch=").append(liveContent == contentRoot)
                 .append(" contentChildren=").append(contentRoot.getChildCount()).append('\n');
         for (int i = 0; i < contentRoot.getChildCount(); i++) {
             View c = contentRoot.getChildAt(i);

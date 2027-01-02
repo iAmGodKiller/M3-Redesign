@@ -84,11 +84,14 @@ public final class MaglevM3NavHelper {
             app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                 @Override
                 public void onActivityCreated(@NonNull Activity activity, @Nullable Bundle savedInstanceState) {
-                    attachIfMain(activity);
+                    // Do NOT attach here: Activity.onCreate dispatches this callback inside super.onCreate()
+                    // BEFORE ReactActivityDelegate.loadApp() calls AppCompatActivity.setContentView(), which
+                    // replaces android.R.id.content (ensureSubDecor) and calls removeAllViews() on it.
                 }
 
                 @Override
                 public void onActivityStarted(@NonNull Activity activity) {
+                    attachIfMain(activity);
                 }
 
                 @Override
