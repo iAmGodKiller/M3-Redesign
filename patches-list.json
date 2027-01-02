@@ -1,6 +1,6 @@
 {
   "NOTE": "Do NOT manually edit this file. This file is automatically updated when semantic release (release.yml) runs. Manually editing this file can break your releases and break third party tools that use this file. If you are not using semantic release, then on every release regenerate this file by running \"./gradlew generatePatchesList\" and commit patches-list.json with patches-bundle.json",
-  "version": "1.0.277",
+  "version": "1.0.278",
   "patches": [
     {
       "name": "Audio stream info",
@@ -45,6 +45,13 @@
               "version": "9.44.56",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 26,
+              "description": null
+            },
+            {
+              "version": "9.40.51",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 26,
               "description": null
             },
@@ -100,6 +107,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -110,6 +124,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -186,6 +207,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -196,6 +224,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -272,6 +307,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -282,6 +324,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -428,7 +477,7 @@
     },
     {
       "name": "Liquid Glass & M3E navigation bar",
-      "description": "Replaces Maglev's bottom navigation bar with the full southstar21 floating bar engine: iOS 26 style Liquid Glass (live blur, edge refraction, rainbow dispersion, wobble drop), Frosted & Solid presets, and all 5 Material 3 Expressive bars (Shape toolbar, Button group, Named tab, Docked, Glow) with Material You wallpaper colors, morphing shapes, rounded Material 3 Expressive tab icons, Glass & Expressive garages, shareable look codes, and a full in-app settings menu inside Maglev's Settings header (or hold Settings/Transfers tab). Works across Maglev versions and ABIs without touching Hermes bytecode. Patch options only set initial defaults on first launch.",
+      "description": "Replaces Maglev's bottom navigation bar with the full southstar21 floating bar engine: iOS 26 style Liquid Glass (live blur, edge refraction, rainbow dispersion, wobble drop), Frosted & Solid presets, all 5 Material 3 Expressive bars (Shape toolbar, Button group, Named tab, Docked, Glow) with Material You wallpaper & Maglev neon colors (Lime, Cyan, Pink, Mint), integrated detached Add (+) button on Transfers, consistent rounded Material 3 tab icons, Glass & Expressive garages, shareable look codes, and a full in-app settings menu inside Maglev's Settings header (or hold Settings/Transfers tab). Works across Maglev versions and ABIs without touching Hermes bytecode. Patch options only set initial defaults on first launch.",
       "default": true,
       "category": null,
       "compatiblePackages": [
@@ -495,13 +544,17 @@
         },
         {
           "key": "maglevInitialDynamicColor",
-          "title": "Starting Material You color",
-          "description": "Sets whether Expressive bars start with Android 12+ wallpaper colors on first launch.",
+          "title": "Starting bar color",
+          "description": "Sets whether the bar starts with Android 12+ wallpaper colors, one of Maglev's neon accents (Lime, Cyan, Pink, Mint), or Material Green.",
           "required": false,
           "type": "kotlin.String",
           "default": "true",
           "values": {
             "Wallpaper colors (Android 12+)": "true",
+            "Maglev Neon Lime (#CCFF00)": "maglev_lime",
+            "Maglev Neon Cyan (#00E5FF)": "maglev_cyan",
+            "Maglev Neon Pink (#F864C8)": "maglev_pink",
+            "Maglev Neon Mint (#52F0B8)": "maglev_mint",
             "Material Green palette": "false"
           }
         },
@@ -563,6 +616,13 @@
               "version": "9.44.56",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 26,
+              "description": null
+            },
+            {
+              "version": "9.40.51",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 26,
               "description": null
             },
@@ -661,6 +721,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -671,6 +738,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -761,6 +835,13 @@
               "description": null
             },
             {
+              "version": "9.40.51",
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": 26,
+              "description": null
+            },
+            {
               "version": "9.35.54",
               "versionCodes": null,
               "isExperimental": false,
@@ -812,6 +893,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -822,6 +910,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -898,6 +993,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -908,6 +1010,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -1027,6 +1136,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -1037,6 +1153,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -1113,6 +1236,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -1123,6 +1253,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -1199,6 +1336,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -1209,6 +1353,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -1299,6 +1450,13 @@
               "description": null
             },
             {
+              "version": "9.40.51",
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": 26,
+              "description": null
+            },
+            {
               "version": "9.35.54",
               "versionCodes": null,
               "isExperimental": false,
@@ -1350,6 +1508,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -1360,6 +1525,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
@@ -1436,6 +1608,13 @@
               "description": null
             },
             {
+              "version": "21.51.370",
+              "versionCodes": null,
+              "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
               "version": "21.50.524",
               "versionCodes": null,
               "isExperimental": true,
@@ -1446,6 +1625,13 @@
               "version": "21.49.128",
               "versionCodes": null,
               "isExperimental": true,
+              "minSdk": 29,
+              "description": null
+            },
+            {
+              "version": "21.40.166",
+              "versionCodes": null,
+              "isExperimental": false,
               "minSdk": 29,
               "description": null
             },
