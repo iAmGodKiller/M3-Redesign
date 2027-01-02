@@ -125,7 +125,9 @@ final class MaglevBar {
         }
 
         int count = vg.getChildCount();
-        if (count < 2 || count > 6) return null;
+        // Maglev's BottomTabBar can include non-tab children (e.g., indicator/border/hidden routes):
+        // on v1.8 the tablist row has 7 children for 4 visible tabs.
+        if (count < 2 || count > 16) return null;
         int w = vg.getWidth(), h = vg.getHeight();
         if (w < screenW * 0.78f || h < minH || h > maxH) return null;
 
@@ -147,7 +149,15 @@ final class MaglevBar {
             }
         }
 
-        if (tabs.size() < 2 || known < 2 || !isHorizontalRow(tabs, loc)) return null;
+        if (tabs.size() > 6 && known >= 2) {
+            List<TabInfo> onlyKnown = new ArrayList<>();
+            for (TabInfo t : tabs) {
+                if (isKnownTabId(t.id)) onlyKnown.add(t);
+            }
+            tabs = onlyKnown;
+        }
+
+        if (tabs.size() < 2 || tabs.size() > 6 || known < 2 || !isHorizontalRow(tabs, loc)) return null;
 
         // Walk up to the outer Animated.View bar wrapper that carries backgroundColor and paddingBottom=insets.bottom.
         ViewGroup outer = vg;
