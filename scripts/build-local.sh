@@ -25,7 +25,7 @@ if [[ -f "$WORK_DIR/gradle/libs.versions.toml" ]]; then
   grep -Ei 'morphe|patcher|patches' "$WORK_DIR/gradle/libs.versions.toml" | head -n 20 || true
 fi
 
-echo "==> Overlaying M3-Redesign, YouTube, Instagram, and Brave sources and standalone build configuration"
+echo "==> Overlaying M3-Redesign, YouTube, Instagram, Brave, and Maglev sources and standalone build configuration"
 rm -rf \
   "$WORK_DIR/extensions/music/src/main/java/app/morphe/extension/music/patches/miniplayer" \
   "$WORK_DIR/extensions/youtube/src/main/java" \
@@ -33,10 +33,12 @@ rm -rf \
   "$WORK_DIR/extensions/youtube/src/test" \
   "$WORK_DIR/extensions/instagram" \
   "$WORK_DIR/extensions/brave" \
+  "$WORK_DIR/extensions/maglev" \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/music/layout/miniplayer/m3navigation" \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/youtube/layout/fullscreen" \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/instagram/layout" \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/brave/layout/hidestatusbar" \
+  "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/maglev/layout/m3nav" \
   "$WORK_DIR/patches/src/main/resources"
 
 mkdir -p \
@@ -44,10 +46,12 @@ mkdir -p \
   "$WORK_DIR/extensions/youtube/src/main/java/app/morphe/extension/youtube/patches/fullscreen" \
   "$WORK_DIR/extensions/instagram/src/main/java/app/morphe/extension/instagram/patches/layout" \
   "$WORK_DIR/extensions/brave/src/main/java/app/morphe/extension/brave/patches/hidestatusbar" \
+  "$WORK_DIR/extensions/maglev/src/main/java/app/morphe/extension/maglev/patches/m3nav" \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/music/layout/miniplayer/m3navigation" \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/youtube/layout/fullscreen" \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/instagram/layout" \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/brave/layout/hidestatusbar" \
+  "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/maglev/layout/m3nav" \
   "$WORK_DIR/patches/src/main/resources"
 
 cp -r "$ROOT_DIR/extension/." \
@@ -66,6 +70,10 @@ cp -r "$ROOT_DIR/brave/extension/." \
   "$WORK_DIR/extensions/brave/src/main/java/app/morphe/extension/brave/patches/hidestatusbar/"
 cp -r "$ROOT_DIR/brave/patch/." \
   "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/brave/layout/hidestatusbar/"
+cp -r "$ROOT_DIR/maglev/extension/." \
+  "$WORK_DIR/extensions/maglev/src/main/java/app/morphe/extension/maglev/patches/m3nav/"
+cp -r "$ROOT_DIR/maglev/patch/." \
+  "$WORK_DIR/patches/src/main/kotlin/app/morphe/patches/maglev/layout/m3nav/"
 
 cat > "$WORK_DIR/extensions/instagram/src/main/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
@@ -75,6 +83,13 @@ cat > "$WORK_DIR/extensions/instagram/src/main/AndroidManifest.xml" <<'EOF'
 EOF
 
 cat > "$WORK_DIR/extensions/brave/src/main/AndroidManifest.xml" <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:supportsRtl="true" />
+</manifest>
+EOF
+
+cat > "$WORK_DIR/extensions/maglev/src/main/AndroidManifest.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:supportsRtl="true" />
@@ -99,6 +114,7 @@ cp "$ROOT_DIR/build-config/extensions-music-build.gradle.kts" "$WORK_DIR/extensi
 cp "$ROOT_DIR/build-config/extensions-youtube-build.gradle.kts" "$WORK_DIR/extensions/youtube/build.gradle.kts"
 cp "$ROOT_DIR/build-config/extensions-instagram-build.gradle.kts" "$WORK_DIR/extensions/instagram/build.gradle.kts"
 cp "$ROOT_DIR/build-config/extensions-brave-build.gradle.kts" "$WORK_DIR/extensions/brave/build.gradle.kts"
+cp "$ROOT_DIR/build-config/extensions-maglev-build.gradle.kts" "$WORK_DIR/extensions/maglev/build.gradle.kts"
 cp "$ROOT_DIR/build-config/patches-build.gradle.kts" "$WORK_DIR/patches/build.gradle.kts"
 cp "$ROOT_DIR/build-config/proguard-rules.pro" "$WORK_DIR/extensions/proguard-rules.pro"
 cp "$ROOT_DIR/build-config/gradle.properties" "$WORK_DIR/gradle.properties"
@@ -169,7 +185,7 @@ echo "==> Generating patches list and building Android DEX .mpp bundle (buildAnd
 (
   cd "$WORK_DIR"
   chmod +x ./gradlew
-  run_gradle_with_retry :extensions:music:clean :extensions:youtube:clean :extensions:instagram:clean :extensions:brave:clean :patches:generatePatchesList "${GRADLE_COMMON_ARGS[@]}"
+  run_gradle_with_retry :extensions:music:clean :extensions:youtube:clean :extensions:instagram:clean :extensions:brave:clean :extensions:maglev:clean :patches:generatePatchesList "${GRADLE_COMMON_ARGS[@]}"
   run_gradle_with_retry :patches:buildAndroid "${GRADLE_COMMON_ARGS[@]}"
 )
 
@@ -198,6 +214,7 @@ for cand in candidates:
     has_yt_ext = "extensions/ytfullscreen.mpe" in names
     has_ig_ext = "extensions/iglayout.mpe" in names
     has_brave_ext = "extensions/bravehidestatusbar.mpe" in names
+    has_maglev_ext = "extensions/maglevm3e.mpe" in names
     has_patch_cls = any("M3NavigationPatch" in n and n.endswith(".class") for n in names)
     has_yt_patch_cls = any("YouTubeFullscreenPatch" in n and n.endswith(".class") for n in names)
     has_yt_nav_cls = any("YouTubeNavigationPatches" in n and n.endswith(".class") for n in names)
@@ -209,24 +226,25 @@ for cand in candidates:
     has_ig_profile_cls = any("InstagramProfileIconPatch" in n and n.endswith(".class") for n in names)
     has_ig_reels_cls = any("InstagramReelsTopHandlePatch" in n and n.endswith(".class") for n in names)
     has_brave_patch_cls = any("BraveHideStatusBarPatch" in n and n.endswith(".class") for n in names)
+    has_maglev_patch_cls = any("MaglevM3NavPatch" in n and n.endswith(".class") for n in names)
     has_tsb_cls = any("TransparentStatusBarPatch" in n and n.endswith(".class") for n in names)
     has_asi_cls = any("AudioStreamInfoPatch" in n and n.endswith(".class") for n in names)
     has_plb_cls = any("PlaylistLikeButtonPatch" in n and n.endswith(".class") for n in names)
     print(
         f"Candidate: {cand.name} (size={cand.stat().st_size}, "
-        f"root_classes_dex={has_root_dex}, m3_ext={has_ext}, yt_ext={has_yt_ext}, ig_ext={has_ig_ext}, brave_ext={has_brave_ext}, "
+        f"root_classes_dex={has_root_dex}, m3_ext={has_ext}, yt_ext={has_yt_ext}, ig_ext={has_ig_ext}, brave_ext={has_brave_ext}, maglev_ext={has_maglev_ext}, "
         f"m3_patch_cls={has_patch_cls}, yt_patch_cls={has_yt_patch_cls}, yt_nav_cls={has_yt_nav_cls}, "
         f"yt_tab_cls={has_yt_tab_cls}, yt_actionbar_cls={has_yt_actionbar_cls}, yt_unified_cls={has_yt_unified_cls}, "
         f"yt_aspect_cls={has_yt_aspect_cls}, yt_fs_layout_cls={has_yt_fs_layout_cls}, "
-        f"ig_profile_cls={has_ig_profile_cls}, ig_reels_cls={has_ig_reels_cls}, brave_patch_cls={has_brave_patch_cls}, "
+        f"ig_profile_cls={has_ig_profile_cls}, ig_reels_cls={has_ig_reels_cls}, brave_patch_cls={has_brave_patch_cls}, maglev_patch_cls={has_maglev_patch_cls}, "
         f"tsb_patch_cls={has_tsb_cls}, asi_patch_cls={has_asi_cls}, plb_patch_cls={has_plb_cls}, prerelease={include_prerelease})",
         file=sys.stderr,
     )
     if (
-        has_root_dex and has_ext and has_yt_ext and has_ig_ext and has_brave_ext
+        has_root_dex and has_ext and has_yt_ext and has_ig_ext and has_brave_ext and has_maglev_ext
         and has_patch_cls and has_yt_patch_cls and has_yt_nav_cls and has_yt_tab_cls and has_yt_actionbar_cls
         and has_yt_unified_cls and has_yt_aspect_cls and has_yt_fs_layout_cls and has_ig_profile_cls and has_ig_reels_cls
-        and has_brave_patch_cls and has_tsb_cls and has_asi_cls and has_plb_cls
+        and has_brave_patch_cls and has_maglev_patch_cls and has_tsb_cls and has_asi_cls and has_plb_cls
     ):
         chosen = cand
         break
@@ -248,6 +266,7 @@ with zipfile.ZipFile(chosen) as zf:
                 "app/morphe/patches/youtube/",
                 "app/morphe/patches/instagram/",
                 "app/morphe/patches/brave/",
+                "app/morphe/patches/maglev/",
             ))
         ):
             print(f"  {info.filename} ({info.file_size} bytes)", file=sys.stderr)

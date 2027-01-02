@@ -43,6 +43,7 @@ kotlin {
                     "app/morphe/patches/youtube/shared/Constants.kt",
                     "app/morphe/patches/instagram/layout/**",
                     "app/morphe/patches/brave/layout/hidestatusbar/**",
+                    "app/morphe/patches/maglev/layout/m3nav/**",
                     "app/morphe/patches/all/misc/version/**",
                     "app/morphe/util/**"
                 )
