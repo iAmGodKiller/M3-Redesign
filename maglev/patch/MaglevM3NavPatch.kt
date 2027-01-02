@@ -51,6 +51,10 @@ private val EXPRESSIVE_BAR_VALUES = mapOf(
 
 private val DYNAMIC_COLOR_VALUES = mapOf(
     "Wallpaper colors (Android 12+)" to "true",
+    "Maglev Neon Lime (#CCFF00)" to "maglev_lime",
+    "Maglev Neon Cyan (#00E5FF)" to "maglev_cyan",
+    "Maglev Neon Pink (#F864C8)" to "maglev_pink",
+    "Maglev Neon Mint (#52F0B8)" to "maglev_mint",
     "Material Green palette" to "false",
 )
 
@@ -98,7 +102,7 @@ private object InitialExpressiveBarFingerprint : Fingerprint(
 private object InitialDynamicColorFingerprint : Fingerprint(
     definingClass = EXTENSION_CLASS,
     name = "initialDynamicColor",
-    returnType = "Z",
+    returnType = STRING_TYPE,
     parameters = listOf(),
 )
 
@@ -112,7 +116,7 @@ private object InitialIconStyleFingerprint : Fingerprint(
 @Suppress("unused")
 val maglevM3NavPatch = patch(
     name = "Liquid Glass & M3E navigation bar",
-    description = "Replaces Maglev's bottom navigation bar with the full southstar21 floating bar engine: iOS 26 style Liquid Glass (live blur, edge refraction, rainbow dispersion, wobble drop), Frosted & Solid presets, and all 5 Material 3 Expressive bars (Shape toolbar, Button group, Named tab, Docked, Glow) with Material You wallpaper colors, morphing shapes, rounded Material 3 Expressive tab icons, Glass & Expressive garages, shareable look codes, and a full in-app settings menu inside Maglev's Settings header (or hold Settings/Transfers tab). Works across Maglev versions and ABIs without touching Hermes bytecode. Patch options only set initial defaults on first launch.",
+    description = "Replaces Maglev's bottom navigation bar with the full southstar21 floating bar engine: iOS 26 style Liquid Glass (live blur, edge refraction, rainbow dispersion, wobble drop), Frosted & Solid presets, all 5 Material 3 Expressive bars (Shape toolbar, Button group, Named tab, Docked, Glow) with Material You wallpaper & Maglev neon colors (Lime, Cyan, Pink, Mint), integrated detached Add (+) button on Transfers, consistent rounded Material 3 tab icons, Glass & Expressive garages, shareable look codes, and a full in-app settings menu inside Maglev's Settings header (or hold Settings/Transfers tab). Works across Maglev versions and ABIs without touching Hermes bytecode. Patch options only set initial defaults on first launch.",
     default = true,
 ) {
     compatibleWith(COMPATIBILITY_MAGLEV_ANY)
@@ -152,8 +156,8 @@ val maglevM3NavPatch = patch(
         key = "maglevInitialDynamicColor",
         default = "true",
         values = DYNAMIC_COLOR_VALUES,
-        title = "Starting Material You color",
-        description = "Sets whether Expressive bars start with Android 12+ wallpaper colors on first launch.",
+        title = "Starting bar color",
+        description = "Sets whether the bar starts with Android 12+ wallpaper colors, one of Maglev's neon accents (Lime, Cyan, Pink, Mint), or Material Green.",
     ) {
         it == null || DYNAMIC_COLOR_VALUES.containsValue(it)
     }
@@ -172,7 +176,7 @@ val maglevM3NavPatch = patch(
         val enabled = enabledOption != "false"
         val style = initialStyleOption ?: "expressive"
         val expressiveBar = initialExpressiveBarOption ?: "0"
-        val dynamicColor = initialDynamicColorOption != "false"
+        val dynamicColor = initialDynamicColorOption ?: "true"
         val iconStyle = initialIconStyleOption ?: "m3e"
 
         DefaultEnabledFingerprint.clearMatch()

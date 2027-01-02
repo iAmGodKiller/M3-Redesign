@@ -10,9 +10,9 @@ import android.view.ViewGroup;
 import app.southstar21.extension.shared.bar.BarIcon;
 
 /**
- * Crisp Material Symbols Rounded / Material 3 Expressive dual-state vector icons for every
- * Maglev tab (outlined when unselected, filled/bold when selected), drawn on a 24x24 grid so
- * they stay razor-sharp at every display density with zero bundled drawable resources.
+ * Crisp Material Symbols Rounded / Material 3 Expressive vector icons for every Maglev tab
+ * and the detached Add button, drawn on a 24x24 grid so they stay razor-sharp at every
+ * display density with zero bundled drawable resources. Icons remain consistent across tab switches.
  */
 final class MaglevIcons {
     static final int STYLE_M3E = 0;
@@ -33,6 +33,11 @@ final class MaglevIcons {
         return new M3EIcon(id, bold);
     }
 
+    /** Crisp rounded Material 3 "+" icon for the integrated detached Add button beside the bar. */
+    static BarIcon addIcon() {
+        return new M3EIcon("add", true);
+    }
+
     /** Header button icon: Material Symbols Rounded "tune" sliders glyph. */
     static void drawTuneIcon(Canvas canvas, float size, int color) {
         float scale = size / GRID;
@@ -44,10 +49,6 @@ final class MaglevIcons {
         stroke.setStyle(Paint.Style.STROKE);
         stroke.setStrokeWidth(2.0f);
         stroke.setStrokeCap(Paint.Cap.ROUND);
-
-        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        fill.setColor(color);
-        fill.setStyle(Paint.Style.FILL);
 
         // Top rail + knob on right
         canvas.drawLine(4f, 7f, 13f, 7f, stroke);
@@ -115,7 +116,8 @@ final class MaglevIcons {
         @Override
         public void draw(Canvas canvas, int size, int ink, boolean selected) {
             float scale = size / GRID;
-            float baseW = boldStyle ? (selected ? 2.65f : 2.15f) : (selected ? 2.35f : 1.75f);
+            // Consistent stroke weight and shape regardless of tab selection state.
+            float baseW = boldStyle ? 2.25f : 1.85f;
             stroke.setColor(ink);
             stroke.setStrokeWidth(baseW);
             fill.setColor(ink);
@@ -126,26 +128,29 @@ final class MaglevIcons {
             switch (id) {
                 case "index":
                 case "transfers":
-                    drawTransfers(canvas, selected);
+                    drawTransfers(canvas);
                     break;
                 case "search":
-                    drawSearch(canvas, selected);
+                    drawSearch(canvas);
                     break;
                 case "browse":
                 case "browser":
-                    drawBrowser(canvas, selected);
+                    drawBrowser(canvas);
                     break;
                 case "settings":
-                    drawSettings(canvas, selected);
+                    drawSettings(canvas);
                     break;
                 case "assistant":
-                    drawAssistant(canvas, selected);
+                    drawAssistant(canvas);
                     break;
                 case "feeds":
-                    drawFeeds(canvas, selected);
+                    drawFeeds(canvas);
+                    break;
+                case "add":
+                    drawAdd(canvas);
                     break;
                 default:
-                    drawFallbackDot(canvas, selected);
+                    drawFallbackDot(canvas);
                     break;
             }
 
@@ -153,38 +158,7 @@ final class MaglevIcons {
         }
 
         /** Rounded Material 3 swap-vert arrows (Transfers). */
-        private void drawTransfers(Canvas canvas, boolean selected) {
-            if (selected) {
-                // Expressive rounded filled arrow pills
-                path.rewind();
-                // Up arrow on left
-                path.moveTo(8.2f, 3.6f);
-                path.lineTo(12.2f, 8.0f);
-                path.lineTo(9.8f, 8.0f);
-                path.lineTo(9.8f, 15.2f);
-                path.quadTo(9.8f, 16.5f, 8.2f, 16.5f);
-                path.quadTo(6.6f, 16.5f, 6.6f, 15.2f);
-                path.lineTo(6.6f, 8.0f);
-                path.lineTo(4.2f, 8.0f);
-                path.close();
-                canvas.drawPath(path, fill);
-
-                // Down arrow on right
-                path.rewind();
-                path.moveTo(15.8f, 20.4f);
-                path.lineTo(11.8f, 16.0f);
-                path.lineTo(14.2f, 16.0f);
-                path.lineTo(14.2f, 8.8f);
-                path.quadTo(14.2f, 7.5f, 15.8f, 7.5f);
-                path.quadTo(17.4f, 7.5f, 17.4f, 8.8f);
-                path.lineTo(17.4f, 16.0f);
-                path.lineTo(19.8f, 16.0f);
-                path.close();
-                canvas.drawPath(path, fill);
-                return;
-            }
-
-            // Outlined rounded arrows
+        private void drawTransfers(Canvas canvas) {
             canvas.drawLine(8.2f, 16.2f, 8.2f, 5.2f, stroke);
             path.rewind();
             path.moveTo(4.8f, 8.6f);
@@ -201,44 +175,14 @@ final class MaglevIcons {
         }
 
         /** Rounded Material 3 magnifying glass (Search). */
-        private void drawSearch(Canvas canvas, boolean selected) {
-            if (selected) {
-                Paint thick = new Paint(stroke);
-                thick.setStrokeWidth(boldStyle ? 3.2f : 2.85f);
-                canvas.drawCircle(10.6f, 10.6f, 6.2f, thick);
-                // Soft inner lens wash
-                Paint tint = new Paint(fill);
-                tint.setAlpha(46);
-                canvas.drawCircle(10.6f, 10.6f, 5.0f, tint);
-                // Bold rounded handle
-                thick.setStrokeWidth(boldStyle ? 3.4f : 3.0f);
-                canvas.drawLine(15.4f, 15.4f, 19.8f, 19.8f, thick);
-                return;
-            }
+        private void drawSearch(Canvas canvas) {
             canvas.drawCircle(10.6f, 10.6f, 6.3f, stroke);
             canvas.drawLine(15.2f, 15.2f, 19.8f, 19.8f, stroke);
         }
 
         /** Rounded Material 3 globe / language icon (Browser). */
-        private void drawBrowser(Canvas canvas, boolean selected) {
+        private void drawBrowser(Canvas canvas) {
             float cx = 12f, cy = 12f, r = 8.8f;
-            if (selected) {
-                canvas.drawCircle(cx, cy, r, fill);
-                // Punch translucent/clear latitude & longitude curves using stroke tint difference via even-odd paths
-                Paint cut = new Paint(stroke);
-                cut.setColor(0x00000000);
-                cut.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR));
-                cut.setStrokeWidth(1.55f);
-                int layer = canvas.saveLayer(0f, 0f, GRID, GRID, null);
-                canvas.drawCircle(cx, cy, r, fill);
-                canvas.drawLine(cx - r, cy, cx + r, cy, cut);
-                rect.set(cx - 3.9f, cy - r, cx + 3.9f, cy + r);
-                canvas.drawOval(rect, cut);
-                canvas.drawArc(cx - r * 1.15f, cy - 11.4f, cx + r * 1.15f, cy - 3.3f, 20f, 140f, false, cut);
-                canvas.drawArc(cx - r * 1.15f, cy + 3.3f, cx + r * 1.15f, cy + 11.4f, 200f, 140f, false, cut);
-                canvas.restoreToCount(layer);
-                return;
-            }
             canvas.drawCircle(cx, cy, r, stroke);
             canvas.drawLine(cx - r + 0.3f, cy, cx + r - 0.3f, cy, stroke);
             rect.set(cx - 3.8f, cy - r + 0.3f, cx + 3.8f, cy + r - 0.3f);
@@ -246,18 +190,9 @@ final class MaglevIcons {
         }
 
         /** Rounded Material 3 8-lobed gear/cog (Settings). */
-        private void drawSettings(Canvas canvas, boolean selected) {
+        private void drawSettings(Canvas canvas) {
             float cx = 12f, cy = 12f;
             buildGearPath(cx, cy, 8.9f, 6.95f, 8);
-            if (selected) {
-                int layer = canvas.saveLayer(0f, 0f, GRID, GRID, null);
-                canvas.drawPath(path, fill);
-                Paint punch = new Paint(fill);
-                punch.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR));
-                canvas.drawCircle(cx, cy, 3.3f, punch);
-                canvas.restoreToCount(layer);
-                return;
-            }
             canvas.drawPath(path, stroke);
             canvas.drawCircle(cx, cy, 3.0f, stroke);
         }
@@ -285,19 +220,11 @@ final class MaglevIcons {
         }
 
         /** Material 3 Expressive 4-point Gemini/AI sparkle (Assistant). */
-        private void drawAssistant(Canvas canvas, boolean selected) {
-            // Main star
+        private void drawAssistant(Canvas canvas) {
             buildSparklePath(10.8f, 12.6f, 7.6f, 2.05f);
-            if (selected) {
-                canvas.drawPath(path, fill);
-                // Accent micro sparkle top-right
-                buildSparklePath(18.6f, 6.2f, 3.1f, 0.9f);
-                canvas.drawPath(path, fill);
-            } else {
-                canvas.drawPath(path, stroke);
-                buildSparklePath(18.6f, 6.2f, 2.7f, 0.78f);
-                canvas.drawPath(path, stroke);
-            }
+            canvas.drawPath(path, stroke);
+            buildSparklePath(18.6f, 6.2f, 2.7f, 0.78f);
+            canvas.drawPath(path, stroke);
         }
 
         private void buildSparklePath(float cx, float cy, float outer, float waist) {
@@ -311,18 +238,8 @@ final class MaglevIcons {
         }
 
         /** Rounded Material 3 RSS/broadcast waves (Feeds). */
-        private void drawFeeds(Canvas canvas, boolean selected) {
+        private void drawFeeds(Canvas canvas) {
             float ox = 5.6f, oy = 18.4f;
-            if (selected) {
-                Paint wave = new Paint(stroke);
-                wave.setStrokeWidth(boldStyle ? 3.1f : 2.7f);
-                canvas.drawCircle(ox + 0.4f, oy - 0.4f, 2.3f, fill);
-                rect.set(ox - 6.8f, oy - 6.8f, ox + 6.8f, oy + 6.8f);
-                canvas.drawArc(rect, -90f, 90f, false, wave);
-                rect.set(ox - 12.6f, oy - 12.6f, ox + 12.6f, oy + 12.6f);
-                canvas.drawArc(rect, -90f, 90f, false, wave);
-                return;
-            }
             canvas.drawCircle(ox + 0.4f, oy - 0.4f, 1.9f, fill);
             rect.set(ox - 6.8f, oy - 6.8f, ox + 6.8f, oy + 6.8f);
             canvas.drawArc(rect, -90f, 90f, false, stroke);
@@ -330,9 +247,17 @@ final class MaglevIcons {
             canvas.drawArc(rect, -90f, 90f, false, stroke);
         }
 
-        private void drawFallbackDot(Canvas canvas, boolean selected) {
-            if (selected) canvas.drawCircle(12f, 12f, 6.2f, fill);
-            else canvas.drawCircle(12f, 12f, 6.2f, stroke);
+        /** Rounded Material 3 plus icon (detached Add a link button). */
+        private void drawAdd(Canvas canvas) {
+            float prev = stroke.getStrokeWidth();
+            stroke.setStrokeWidth(2.4f);
+            canvas.drawLine(12f, 5.2f, 12f, 18.8f, stroke);
+            canvas.drawLine(5.2f, 12f, 18.8f, 12f, stroke);
+            stroke.setStrokeWidth(prev);
+        }
+
+        private void drawFallbackDot(Canvas canvas) {
+            canvas.drawCircle(12f, 12f, 6.2f, stroke);
         }
     }
 }

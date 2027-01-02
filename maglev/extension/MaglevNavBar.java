@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -21,6 +22,7 @@ import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
@@ -41,6 +43,7 @@ import java.util.WeakHashMap;
 import app.southstar21.extension.shared.bar.BarBackdrop;
 import app.southstar21.extension.shared.bar.BarIcon;
 import app.southstar21.extension.shared.bar.BarSettings;
+import app.southstar21.extension.shared.bar.BarSide;
 import app.southstar21.extension.shared.bar.BarTab;
 import app.southstar21.extension.shared.bar.FloatingBar;
 import app.southstar21.extension.shared.menu.PatchesMenu;
@@ -52,10 +55,9 @@ import app.southstar21.extension.shared.settings.Fluid;
  * Expressive bars + Glass/Expressive garages) inside a standalone FrameLayout overlay over
  * Maglev's ReactRootView, keeping React Native Fabric's Yoga tree completely untouched.
  *
- * Also integrates the Material 3 Expressive "Bar" tune button into Maglev's SETTINGS header
- * (decoupled from FloatingBar so it never gets suppressed by a bar error). If the bar has not
- * appeared after 2.5s or hits an error, shows a fallback "Bar !" pill with a 1-tap copyable
- * diagnostic report so issues can be diagnosed directly on-device without ADB.
+ * Also integrates Maglev's Transfers '+' FAB as a matching detached round button beside the bar
+ * (via FloatingBar.setSide), extends the active screen container beneath the hidden stock bar so
+ * no black strip remains, and places the "Bar" tune button in Maglev's SETTINGS header.
  */
 @SuppressLint("ViewConstructor")
 final class MaglevNavBar implements FloatingBar.Listener {
@@ -72,11 +74,16 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private final FrameLayout contentRoot;
     private final FrameLayout host;
     private final SettingsPillButton settingsButton;
+    private final View sideTapView;
+    private final BarSide addSide = new BarSide(MaglevIcons.addIcon());
+    private final RectF sideRect = new RectF();
     private final long startedAtMs = SystemClock.uptimeMillis();
 
     private final Map<String, View> tabViews = new HashMap<>();
     private final Map<String, BarIcon> cachedIcons = new HashMap<>();
     private final WeakHashMap<View, Boolean> guardedTabViews = new WeakHashMap<>();
+    private final WeakHashMap<View, Boolean> guardedFabViews = new WeakHashMap<>();
+    private final WeakHashMap<View, Integer> originalBottoms = new WeakHashMap<>();
     private final int[] tmpLoc = new int[2];
 
     private FloatingBar floating;
@@ -84,11 +91,14 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private ViewGroup stockOuter;
     private ViewGroup stockRow;
     private WeakReference<View> fabRef = new WeakReference<>(null);
+    private WeakReference<View> stockFabWrapRef = new WeakReference<>(null);
     private WeakReference<TextView> settingsHeaderRef = new WeakReference<>(null);
     private boolean attached;
     private boolean barHidden = true;
     private boolean stopped;
     private boolean dispatchingTap;
+    private boolean dispatchingFabTap;
+    private boolean sideRequested;
     private long lastScanMs;
     private long lastPeriodicScanMs;
     private int scanCount;
@@ -116,6 +126,18 @@ final class MaglevNavBar implements FloatingBar.Listener {
         this.host.setClipChildren(false);
         this.host.setClipToPadding(false);
         this.host.setTranslationZ(Dims.dp(density, 24));
+
+        // Transparent hit target laid directly over FloatingBar's drawn detached '+' side button.
+        this.sideTapView = new View(activity);
+        this.sideTapView.setVisibility(View.GONE);
+        this.sideTapView.setClickable(true);
+        this.sideTapView.setFocusable(true);
+        this.sideTapView.setContentDescription("Add a link or torrent");
+        this.sideTapView.setOnClickListener(v -> {
+            if (!attached || activity.isFinishing() || activity.isDestroyed()) return;
+            clickStockFab();
+        });
+        this.host.addView(this.sideTapView, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.START));
 
         this.settingsButton = new SettingsPillButton(activity, density);
         this.settingsButton.setVisibility(View.GONE);
@@ -211,7 +233,9 @@ final class MaglevNavBar implements FloatingBar.Listener {
             } catch (Throwable ignored) {
             }
         }
+        restoreScreenBounds();
         restoreStockBar();
+        restoreSideButton();
         restoreFab();
         if (floating != null) {
             try {
@@ -240,6 +264,8 @@ final class MaglevNavBar implements FloatingBar.Listener {
             if (!stopped && stockOuter != null && stockRow != null && stockOuter.isAttachedToWindow()) {
                 if (floating != null && stockOuter.isShown() && !barHidden) {
                     if (stockOuter.getAlpha() != 0f) stockOuter.setAlpha(0f);
+                    extendScreenUnderBar();
+                    syncSideTapPosition();
                 }
                 if (!showingFallback) syncSettingsButtonPosition();
             }
@@ -303,7 +329,9 @@ final class MaglevNavBar implements FloatingBar.Listener {
             }
 
             if (!BarSettings.ON.get()) {
+                restoreScreenBounds();
                 restoreStockBar();
+                restoreSideButton();
                 restoreFab();
                 if (floating != null) {
                     floating.setHidden(true);
@@ -317,6 +345,7 @@ final class MaglevNavBar implements FloatingBar.Listener {
                 lastTabMatchCount = 0;
                 barHidden = true;
                 if (floating != null) floating.setHidden(true);
+                restoreSideButton();
                 restoreFab();
                 return;
             }
@@ -340,21 +369,25 @@ final class MaglevNavBar implements FloatingBar.Listener {
                 floating = FloatingBar.attach(host, this);
                 floating.setBackdrop(BarBackdrop.of(reactRoot));
                 floating.setEdgeBlur(true);
+                sideTapView.bringToFront();
                 settingsButton.bringToFront();
             }
 
             if (floating != null && !stopped) {
                 hideStockBar();
+                extendScreenUnderBar();
                 syncTabs(found.tabs);
                 if (barHidden) {
                     barHidden = false;
                     floating.setHidden(false);
                 }
-                adjustFab(reactRoot);
+                syncSideButton(reactRoot);
             }
         } catch (Throwable t) {
             MaglevM3NavHelper.recordError("scan()", t);
+            restoreScreenBounds();
             restoreStockBar();
+            restoreSideButton();
             restoreFab();
             try {
                 updateSettingsButton(reactRoot);
@@ -435,6 +468,80 @@ final class MaglevNavBar implements FloatingBar.Listener {
         }
     }
 
+    /**
+     * Maglev's BottomTabBar is in-flow (not position:absolute), so hiding stockOuter leaves a blank
+     * dark band below the screen scene. Extend full-width scene/scroll containers down to the bottom
+     * of BottomTabView without mutating Yoga children so content flows cleanly behind the floating bar.
+     */
+    private void extendScreenUnderBar() {
+        if (stockOuter == null) return;
+        ViewParent parent = stockOuter.getParent();
+        if (!(parent instanceof ViewGroup)) return;
+        ViewGroup tabHost = (ViewGroup) parent;
+        int hostH = tabHost.getHeight();
+        int stockH = stockOuter.getHeight();
+        int stockTop = stockOuter.getTop();
+        if (hostH <= 0 || stockH <= 0 || stockTop <= 0) return;
+
+        int minW = Math.round(stockOuter.getWidth() * 0.88f);
+        if (tabHost.getClipChildren()) tabHost.setClipChildren(false);
+        if (tabHost.getClipToPadding()) tabHost.setClipToPadding(false);
+
+        for (int i = 0; i < tabHost.getChildCount(); i++) {
+            View child = tabHost.getChildAt(i);
+            if (child == stockOuter || child.getVisibility() != View.VISIBLE) continue;
+            if (child.getWidth() < minW) continue;
+            if (child.getTop() > stockTop - 200) continue;
+            int b = child.getBottom();
+            // Extend only full-screen scene siblings that currently stop at the stock bar (or were already extended).
+            if ((Math.abs(b - stockTop) <= 16 || originalBottoms.containsKey(child)) && b != hostH) {
+                extendViewAndDescendants(child, hostH, 0, stockH, minW, 0);
+            }
+        }
+    }
+
+    private void extendViewAndDescendants(View view, int hostH, int parentTopInHost, int stockH, int minW, int depth) {
+        if (view == null || view.getVisibility() != View.VISIBLE || depth > 8) return;
+        if (view.getWidth() < minW) return;
+        int targetBottom = hostH - parentTopInHost;
+        int curBottom = view.getBottom();
+        if (curBottom >= targetBottom - stockH - 20 && curBottom < targetBottom) {
+            if (!originalBottoms.containsKey(view)) {
+                originalBottoms.put(view, curBottom);
+            }
+            view.setBottom(targetBottom);
+        } else if (curBottom != targetBottom) {
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            if (vg.getClipChildren()) vg.setClipChildren(false);
+            if (vg.getClipToPadding()) vg.setClipToPadding(false);
+            int nextParentTop = parentTopInHost + vg.getTop();
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View child = vg.getChildAt(i);
+                if (child != stockOuter && child.getVisibility() == View.VISIBLE && child.getWidth() >= minW) {
+                    extendViewAndDescendants(child, hostH, nextParentTop, stockH, minW, depth + 1);
+                }
+            }
+        }
+    }
+
+    private void restoreScreenBounds() {
+        if (originalBottoms.isEmpty()) return;
+        for (Map.Entry<View, Integer> entry : originalBottoms.entrySet()) {
+            View v = entry.getKey();
+            Integer orig = entry.getValue();
+            if (v != null && orig != null && v.isAttachedToWindow()) {
+                try {
+                    v.setBottom(orig);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        originalBottoms.clear();
+    }
+
     private void restoreStockBar() {
         if (stockOuter != null) {
             stockOuter.setAlpha(1f);
@@ -449,7 +556,13 @@ final class MaglevNavBar implements FloatingBar.Listener {
         tabView.setOnTouchListener((v, e) -> !dispatchingTap && floating != null && !barHidden && !stopped);
     }
 
-    /** Synthesizes a real down/up MotionEvent at reactRoot coordinates so RN Fabric Pressable triggers navigation & haptics. */
+    @SuppressLint("ClickableViewAccessibility")
+    private void guardStockFabTouch(View fabView) {
+        if (guardedFabViews.containsKey(fabView)) return;
+        guardedFabViews.put(fabView, Boolean.TRUE);
+        fabView.setOnTouchListener((v, e) -> !dispatchingFabTap && sideRequested && floating != null && !barHidden && !stopped);
+    }
+
     private void clickStockTab(String id) {
         View target = tabViews.get(id);
         if (target == null || !target.isAttachedToWindow()) {
@@ -457,7 +570,23 @@ final class MaglevNavBar implements FloatingBar.Listener {
             target = tabViews.get(id);
         }
         if (target == null) return;
+        dispatchSyntheticTap(target, false);
+        MAIN.postDelayed(scanTask, 90L);
+    }
 
+    private void clickStockFab() {
+        View fab = fabRef.get();
+        if ((fab == null || !fab.isAttachedToWindow() || !fab.isShown()) && reactRoot != null) {
+            fab = MaglevBar.findAddFab(reactRoot, reactRoot.getHeight(), tmpLoc, 0);
+            if (fab != null) fabRef = new WeakReference<>(fab);
+        }
+        if (fab == null) return;
+        dispatchSyntheticTap(fab, true);
+        MAIN.postDelayed(scanTask, 120L);
+    }
+
+    /** Synthesizes a real down/up MotionEvent at reactRoot coordinates so RN Fabric Pressable triggers navigation & haptics. */
+    private void dispatchSyntheticTap(View target, boolean isFab) {
         View dispatchTarget = reactRoot != null ? reactRoot : target;
         int[] tLoc = new int[2];
         int[] rLoc = new int[2];
@@ -470,7 +599,8 @@ final class MaglevNavBar implements FloatingBar.Listener {
         MotionEvent up = MotionEvent.obtain(downTime, downTime + 20L, MotionEvent.ACTION_UP, x, y, 0);
         down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        dispatchingTap = true;
+        if (isFab) dispatchingFabTap = true;
+        else dispatchingTap = true;
         try {
             boolean handled = dispatchTarget.dispatchTouchEvent(down);
             dispatchTarget.dispatchTouchEvent(up);
@@ -481,11 +611,93 @@ final class MaglevNavBar implements FloatingBar.Listener {
             } catch (Throwable ignored) {
             }
         } finally {
-            dispatchingTap = false;
+            if (isFab) dispatchingFabTap = false;
+            else dispatchingTap = false;
             down.recycle();
             up.recycle();
         }
-        MAIN.postDelayed(scanTask, 90L);
+    }
+
+    private void syncSideButton(View root) {
+        if (floating == null || barHidden || stopped || !MaglevSettings.INTEGRATED_ADD_BUTTON.get() || !floating.hasRoomForSide()) {
+            restoreSideButton();
+            adjustFab(root);
+            return;
+        }
+        View fab = MaglevBar.findAddFab(root, root.getHeight(), tmpLoc, 0);
+        if (fab == null) {
+            restoreSideButton();
+            restoreFab();
+            return;
+        }
+        restoreFab();
+        fabRef = new WeakReference<>(fab);
+        guardStockFabTouch(fab);
+
+        View wrap = MaglevBar.findAddFabWrapper(fab);
+        View prevWrap = stockFabWrapRef.get();
+        if (prevWrap != null && prevWrap != wrap) {
+            prevWrap.setAlpha(1f);
+            prevWrap.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        }
+        stockFabWrapRef = new WeakReference<>(wrap);
+        if (wrap.getAlpha() != 0f) wrap.setAlpha(0f);
+        if (wrap.getImportantForAccessibility() != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) {
+            wrap.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        }
+
+        if (!sideRequested) {
+            sideRequested = true;
+            floating.setSide(addSide);
+            sideTapView.bringToFront();
+        }
+        syncSideTapPosition();
+    }
+
+    private void syncSideTapPosition() {
+        if (!sideRequested || floating == null || barHidden || stopped || !floating.side(sideRect)) {
+            if (sideTapView.getVisibility() != View.GONE) {
+                sideTapView.setVisibility(View.GONE);
+            }
+            return;
+        }
+        int left = Math.round(sideRect.left);
+        int top = Math.round(sideRect.top);
+        int w = Math.max(1, Math.round(sideRect.width()));
+        int h = Math.max(1, Math.round(sideRect.height()));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) sideTapView.getLayoutParams();
+        if (lp.leftMargin != left || lp.topMargin != top || lp.width != w || lp.height != h) {
+            lp.leftMargin = left;
+            lp.topMargin = top;
+            lp.width = w;
+            lp.height = h;
+            sideTapView.setLayoutParams(lp);
+        }
+        if (sideTapView.getVisibility() != View.VISIBLE) {
+            sideTapView.setVisibility(View.VISIBLE);
+            sideTapView.bringToFront();
+        }
+    }
+
+    private void restoreSideButton() {
+        if (sideRequested) {
+            sideRequested = false;
+            if (floating != null) {
+                try {
+                    floating.setSide(null);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (sideTapView.getVisibility() != View.GONE) {
+            sideTapView.setVisibility(View.GONE);
+        }
+        View wrap = stockFabWrapRef.get();
+        if (wrap != null) {
+            wrap.setAlpha(1f);
+            wrap.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            stockFabWrapRef = new WeakReference<>(null);
+        }
     }
 
     private void adjustFab(View root) {
@@ -744,14 +956,16 @@ final class MaglevNavBar implements FloatingBar.Listener {
     @Override
     public void onReserve(int px, boolean floats) {
         if (reactRoot != null && !barHidden) {
-            adjustFab(reactRoot);
+            syncSideButton(reactRoot);
         }
     }
 
     @Override
     public void onStopped() {
         stopped = true;
+        restoreScreenBounds();
         restoreStockBar();
+        restoreSideButton();
         restoreFab();
         floating = null;
         try {

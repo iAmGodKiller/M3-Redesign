@@ -163,7 +163,7 @@ final class MaglevBar {
         ViewGroup outer = vg;
         int maxOuterH = maxH + bottomInset + Math.round(48f * density);
         ViewParent p = vg.getParent();
-        for (int hop = 0; hop < 2 && p instanceof ViewGroup; hop++) {
+        for (int hop = 0; hop < 4 && p instanceof ViewGroup; hop++) {
             ViewGroup pg = (ViewGroup) p;
             if (pg.getWidth() >= screenW * 0.85f && pg.getHeight() >= minH && pg.getHeight() <= maxOuterH) {
                 outer = pg;
@@ -329,13 +329,15 @@ final class MaglevBar {
         return null;
     }
 
-    /** Finds Maglev's Transfers '+' FloatingActionButton wrapper so we can lift it above taller bars. */
+    /** Finds Maglev's Transfers '+' FloatingActionButton Pressable so we can integrate it beside the bar or lift it. */
     static View findAddFab(View root, int screenH, int[] loc, int depth) {
         if (root == null || root.getVisibility() != View.VISIBLE || depth > MAX_TREE_DEPTH) return null;
         CharSequence desc = root.getContentDescription();
         if (desc != null && "add a link or torrent".equals(desc.toString().trim().toLowerCase(Locale.ROOT))) {
-            root.getLocationOnScreen(loc);
-            if (loc[1] > screenH * 0.45f && root.getHeight() > 0) return root;
+            if (root.isShown() && root.getWidth() > 0 && root.getHeight() > 0) {
+                root.getLocationOnScreen(loc);
+                if (loc[1] > screenH * 0.45f) return root;
+            }
         }
         if (root instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) root;
@@ -345,6 +347,23 @@ final class MaglevBar {
             }
         }
         return null;
+    }
+
+    /** Returns the tight Animated.View wrapper around the '+' FAB if present, else the FAB itself. */
+    static View findAddFabWrapper(View fab) {
+        if (fab == null) return null;
+        View cur = fab;
+        int w = fab.getWidth();
+        int h = fab.getHeight();
+        ViewParent p = fab.getParent();
+        if (p instanceof ViewGroup) {
+            ViewGroup pg = (ViewGroup) p;
+            if (pg.getChildCount() == 1 && pg.getWidth() > 0 && pg.getHeight() > 0
+                    && pg.getWidth() <= Math.round(w * 1.4f) && pg.getHeight() <= Math.round(h * 1.4f)) {
+                cur = pg;
+            }
+        }
+        return cur;
     }
 
     /** On-demand diagnostic dump (only called when the user opens the diagnostic sheet). */

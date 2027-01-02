@@ -14,10 +14,14 @@ import app.southstar21.extension.shared.settings.SystemColors;
 public final class ExpressiveColors {
     /** Stored by index: add new ones at the end so a saved choice keeps its color. */
     static final String[] NAMES = {"Wallpaper", "Green", "Blue", "Purple", "Pink", "Orange", "Red", "Yellow",
-            "Teal", "Grey", "Custom"};
+            "Teal", "Grey", "Custom", "Maglev Lime", "Maglev Cyan", "Maglev Pink", "Maglev Mint"};
     static final int[] SWATCHES = {0, SystemColors.GREEN, SystemColors.BLUE, SystemColors.PURPLE,
             SystemColors.PINK, SystemColors.ORANGE, SystemColors.RED_LIGHT, SystemColors.YELLOW, SystemColors.TEAL_LIGHT,
-            0xFF8E8E93, ChoiceSetting.CUSTOM_COLOR};
+            0xFF8E8E93, ChoiceSetting.CUSTOM_COLOR, 0xFFCCFF00, 0xFF00E5FF, 0xFFF864C8, 0xFF52F0B8};
+    static final int MAGLEV_LIME = 11;
+    static final int MAGLEV_CYAN = 12;
+    static final int MAGLEV_PINK = 13;
+    static final int MAGLEV_MINT = 14;
     private static final int PURPLE = 3;
 
     final int primary, onPrimary, primaryContainer, onPrimaryContainer, secondaryContainer,
@@ -101,10 +105,61 @@ public final class ExpressiveColors {
             }
         }
         int fixed = choice <= 0 || choice >= NAMES.length ? PURPLE : choice;
+        if (fixed >= MAGLEV_LIME && fixed <= MAGLEV_MINT) return maglevNeon(fixed, dark);
         if (fixed * 2 > FIXED.length) return from(BarSettings.EXPRESSIVE_COLORS.isCustom(fixed) ? custom : SWATCHES[fixed], dark);
         int[] night = FIXED[(fixed - 1) * 2], day = FIXED[(fixed - 1) * 2 + 1];
         return new ExpressiveColors(dark ? night : day,
                 new int[]{night[0], night[1], ColorMath.mix(night[0], day[0], 0.5f)}, dark);
+    }
+
+    /** Authentic high-contrast neon palettes from Maglev's theme (constants/theme.ts). */
+    private static ExpressiveColors maglevNeon(int index, boolean dark) {
+        int neon;
+        int deep;
+        int tertNeon;
+        int tertDeep;
+        switch (index) {
+            case MAGLEV_CYAN:
+                neon = 0xFF00E5FF;
+                deep = 0xFF00697A;
+                tertNeon = 0xFFCCFF00;
+                tertDeep = 0xFF4D7C0F;
+                break;
+            case MAGLEV_PINK:
+                neon = 0xFFF864C8;
+                deep = 0xFFA8137F;
+                tertNeon = 0xFF52F0B8;
+                tertDeep = 0xFF0A7452;
+                break;
+            case MAGLEV_MINT:
+                neon = 0xFF52F0B8;
+                deep = 0xFF0A7452;
+                tertNeon = 0xFFF864C8;
+                tertDeep = 0xFFA8137F;
+                break;
+            default: // MAGLEV_LIME (Maglev's default brand accent)
+                neon = 0xFFCCFF00;
+                deep = 0xFF4D7C0F;
+                tertNeon = 0xFF00E5FF;
+                tertDeep = 0xFF00697A;
+                break;
+        }
+        int[] roles = dark
+                ? new int[]{
+                        neon, 0xFF05070A,
+                        ColorMath.mix(0xFF0D1117, neon, 0.24f), neon,
+                        ColorMath.mix(0xFF161B22, neon, 0.16f), 0xFFF3F4F6,
+                        0xFF0D1117, 0xFF161B22,
+                        0xFFF3F4F6, 0xFF9CA3AF,
+                        ColorMath.mix(0xFF0D1117, tertNeon, 0.22f), tertNeon}
+                : new int[]{
+                        deep, 0xFFFFFFFF,
+                        ColorMath.mix(0xFFF5F5F0, neon, 0.28f), deep,
+                        ColorMath.mix(0xFFECECE4, deep, 0.14f), 0xFF15171A,
+                        0xFFF5F5F0, 0xFFECECE4,
+                        0xFF15171A, 0xFF52555C,
+                        ColorMath.mix(0xFFF5F5F0, tertNeon, 0.22f), tertDeep};
+        return new ExpressiveColors(roles, new int[]{neon, 0xFF05070A, ColorMath.mix(neon, deep, 0.5f)}, dark);
     }
 
     /** Material's tonal spot scheme made from one color, in the roles' order above. */

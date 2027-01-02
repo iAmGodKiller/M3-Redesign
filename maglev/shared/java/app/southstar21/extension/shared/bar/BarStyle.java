@@ -42,13 +42,14 @@ final class BarStyle {
     // Stored by index: add new options at the end so a saved choice keeps its color.
     private static final int[] TINT_COLORS = {
             0, SystemColors.BLUE, SystemColors.PURPLE, SystemColors.PINK, SystemColors.ORANGE, SystemColors.GREEN, 0xFF40C8E0, 0xFFFFFFFF,
-            ChoiceSetting.CUSTOM_COLOR};
+            ChoiceSetting.CUSTOM_COLOR, 0xFFCCFF00, 0xFF00E5FF, 0xFFF864C8, 0xFF52F0B8};
     static final ChoiceSetting TINT = new ChoiceSetting("liquid_glass_tint",
             "Tint", "A color mixed into the bar.", false,
-            new String[]{"None", "Blue", "Purple", "Pink", "Orange", "Green", "Teal", "White", "Custom"},
+            new String[]{"None", "Blue", "Purple", "Pink", "Orange", "Green", "Teal", "White", "Custom",
+                    "Maglev Lime", "Maglev Cyan", "Maglev Pink", "Maglev Mint"},
             TINT_COLORS, 0, SystemColors.INDIGO)
             .help("Mixes a color into the bar: subtle in light mode, stronger in dark mode. White frosts "
-                    + "the bar a lighter grey in dark mode. The last swatch opens a color wheel to pick any color.");
+                    + "the bar a lighter grey in dark mode. Swatch 9 opens a color wheel to pick any color.");
 
     static final IntSetting HEIGHT = new IntSetting("liquid_glass_height",
             "Height", "How tall the bar is.", false,

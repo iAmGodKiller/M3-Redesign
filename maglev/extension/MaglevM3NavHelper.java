@@ -54,8 +54,8 @@ public final class MaglevM3NavHelper {
     }
 
     // Patched at build time by MaglevM3NavPatch via returnEarly(...).
-    private static boolean initialDynamicColor() {
-        return true;
+    private static String initialDynamicColor() {
+        return "true";
     }
 
     // Patched at build time by MaglevM3NavPatch via returnEarly(...).
