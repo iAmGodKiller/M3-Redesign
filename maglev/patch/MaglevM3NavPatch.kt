@@ -13,6 +13,8 @@ import app.morphe.patcher.patch.stringOption
 import app.morphe.patcher.util.returnEarly
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 private const val EXTENSION_CLASS =
     "Lapp/morphe/extension/maglev/patches/m3nav/MaglevM3NavHelper;"
@@ -254,7 +256,13 @@ private fun hookBeforeReturnVoidInHierarchy(
                     }
                     if (inserted) return true
                 } else {
-                    method.addInstruction(0, instruction)
+                    // Insert right after super.onCreate(...) when present so Application/Activity state is initialized.
+                    val superIndex = instructions.indexOfFirst { insn ->
+                        insn.opcode == Opcode.INVOKE_SUPER &&
+                            ((insn as? ReferenceInstruction)?.reference as? MethodReference)?.name == methodName
+                    }
+                    val insertAt = if (superIndex >= 0) superIndex + 1 else 0
+                    method.addInstruction(insertAt, instruction)
                     return true
                 }
             }

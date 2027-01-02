@@ -84,6 +84,10 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private boolean headerStyled;
     private float appliedFabShift = 0f;
 
+    private boolean loggedBarFound;
+    private boolean loggedHeaderFound;
+    private long lastPeriodicScanMs;
+
     private final Runnable scanTask = this::scan;
     private final ViewTreeObserver.OnGlobalLayoutListener layoutListener = this::onLayoutTick;
     private final ViewTreeObserver.OnPreDrawListener preDrawListener = this::onPreDrawTick;
@@ -121,6 +125,7 @@ final class MaglevNavBar implements FloatingBar.Listener {
         MaglevNavBar bar = new MaglevNavBar(activity, content);
         INSTANCES.put(activity, bar);
         bar.start();
+        Log.i(LOG_TAG, "Attached overlay host to " + activity.getClass().getName());
         return bar;
     }
 
@@ -191,12 +196,19 @@ final class MaglevNavBar implements FloatingBar.Listener {
     private boolean onPreDrawTick() {
         if (!attached || stopped) return true;
         try {
-            // Keep theme, settings button placement, and selection snappy without deep scanning every frame.
+            long now = SystemClock.uptimeMillis();
             if (stockOuter != null && stockRow != null && stockOuter.isAttachedToWindow()) {
                 if (floating != null && stockOuter.isShown() && !barHidden) {
                     if (stockOuter.getAlpha() != 0f) stockOuter.setAlpha(0f);
                 }
                 syncSettingsButtonPosition();
+            }
+            // Fallback periodic scan in case RN screen/tab transitions do not fire OnGlobalLayout.
+            long interval = (barHidden || settingsHeaderRef.get() == null) ? 450L : 900L;
+            if (now - lastPeriodicScanMs >= interval) {
+                lastPeriodicScanMs = now;
+                lastScanMs = now;
+                scan();
             }
         } catch (Throwable t) {
             Log.w(LOG_TAG, "preDraw skipped: " + t.getMessage());
@@ -246,6 +258,11 @@ final class MaglevNavBar implements FloatingBar.Listener {
                 restoreFab();
                 updateSettingsButton(reactRoot);
                 return;
+            }
+
+            if (!loggedBarFound) {
+                loggedBarFound = true;
+                Log.i(LOG_TAG, "Found Maglev tab bar with " + found.tabs.size() + " tabs");
             }
 
             stockOuter = found.outer;
@@ -440,6 +457,10 @@ final class MaglevNavBar implements FloatingBar.Listener {
             return;
         }
         settingsHeaderRef = new WeakReference<>(header);
+        if (!loggedHeaderFound) {
+            loggedHeaderFound = true;
+            Log.i(LOG_TAG, "Found Maglev SETTINGS header button anchor");
+        }
         boolean dark = MaglevApp.INSTANCE.dark(activity);
         if (!headerStyled || dark != lastHeaderDark) {
             headerStyled = true;
